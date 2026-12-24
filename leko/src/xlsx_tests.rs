@@ -153,7 +153,7 @@ fn values_and_styles_are_read() {
             r#"<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>99</v></c></row>"#,
             r#"<row r="3"><c r="B3" s="1"><v>46387</v></c><c r="C3" s="2"><v>1.5</v></c><c r="D3" s="3"><v>46387.75</v></c><c r="E3" s="4"><v>10</v></c></row>"#,
             r#"<row r="4"><c r="A4" t="b"><v>1</v></c><c r="B4" t="e"><v>#N/A</v></c><c r="C4" t="inlineStr"><is><t>two&#10;lines</t></is></c></row>"#,
-            r#"<row r="5"><c r="AA5"><v>1</v></c><c r="A5"/></row><row r="1001"><c r="A1001"><v>1</v></c><c r="B1001"/></row>"#,
+            r#"<row r="5"><c r="AA5"><v>1</v></c><c r="A5"/></row><row r="10001"><c r="A10001"><v>1</v></c><c r="B10001"/></row>"#,
             r#"</sheetData><mergeCells><mergeCell ref="A1:B1"/></mergeCells>"#,
         )],
     };
@@ -169,7 +169,7 @@ fn values_and_styles_are_read() {
     assert_eq!((st.align, st.format), (Some(HAlign::Center), Format::Date));
     assert_eq!(docs[0].body.widths[1..4], [140.0, 140.0, 104.0]);
     assert_eq!(notes, [
-        "2 cells beyond column Z or row 1000 were left out.",
+        "2 cells beyond column Z or row 10,000 were left out.",
         "1 cell had line breaks, now spaces.",
         "1 amount lost its currency symbol.",
         "2 times became text.",
@@ -203,12 +203,12 @@ fn formulas_stay_only_while_they_agree_with_excel() {
 
 #[test]
 fn whole_columns_become_full_height_ranges() {
-    assert_eq!(whole_columns("SUM(B:B,$C:D,B2:B3)&\"A:A\""), "SUM(B$1:B$1000,$C$1:D$1000,B2:B3)&\"A:A\"");
+    assert_eq!(whole_columns("SUM(B:B,$C:D,B2:B3)&\"A:A\""), "SUM(B$1:B$10000,$C$1:D$10000,B2:B3)&\"A:A\"");
     let (s, notes) = File::sheet(
         r#"<sheetData><row><c><v>1</v></c><c><f>SUM(A:A)</f><v>3</v></c></row><row><c><v>2</v></c></row></sheetData>"#,
     )
     .one();
-    assert_eq!((s.input(at("B1")), notes.len()), ("=SUM(A$1:A$1000)", 0));
+    assert_eq!((s.input(at("B1")), notes.len()), ("=SUM(A$1:A$10000)", 0));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! Leko: таблицы на Rust и Rune.
 
+mod csv;
 mod format;
 mod formula;
 mod samples;

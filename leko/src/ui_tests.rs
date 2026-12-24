@@ -233,7 +233,7 @@ fn keyboard_moves_scroll_the_grid_and_clear_cells() {
     assert_eq!(ui.selection(), "A11", "⌘↓ останавливается на краю данных");
     ui.key_mods(Key::Down, cmd);
     ui.settle();
-    assert_eq!(ui.selection(), "A1000");
+    assert_eq!(ui.selection(), "A10000");
     let (_, y) = ui.0.scroll_offset_f64(GRID).unwrap();
     assert!(y > 25_000.0, "сетка прокрутилась к выделению: {y}");
     ui.key_mods(Key::Up, cmd);
@@ -341,9 +341,19 @@ fn a_sheet_goes_out_to_a_file_and_comes_back_by_drop() {
     assert_eq!(lib.doc().title, "Out");
     assert_eq!((ui.shown("A1"), ui.input("D2")), ("Category".into(), "=B2-C2".into()));
 
+    ui.click_key("menu-more");
+    ui.click_key("item-Export…");
+    let formats: Vec<_> = ui.0.file_dialog().unwrap().1.filters.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(formats, ["Excel Workbook", "CSV"]);
+    ui.0.resolve_file_dialog(Some(dir.join("Budget.CSV"))).unwrap();
+    ui.settle();
+    assert!(std::fs::read_to_string(dir.join("Budget.CSV")).unwrap().starts_with("Category,Budget,Actual,Left,Used,,Summary,\r\nRent,2400,"));
+    ui.0.drop_files(vec![dir.join("Budget.CSV")], Some((700.0, 400.0)));
+    ui.settle();
+    assert_eq!((ui.0.state.doc().title.as_str(), ui.shown("D2"), ui.input("B11")), ("Budget", "0".into(), "4289".into()));
     ui.0.drop_files(vec![dir.join("photo.png")], Some((700.0, 400.0)));
     ui.settle();
-    assert_eq!(ui.0.state.library.notice.as_ref().unwrap().lines, ["Leko opens .xlsx files."]);
+    assert_eq!(ui.0.state.library.notice.as_ref().unwrap().lines, ["Leko opens .xlsx and .csv files."]);
     ui.click_key("close-notice");
     assert!(ui.0.state.library.notice.is_none());
     std::fs::remove_dir_all(dir).unwrap();

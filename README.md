@@ -31,11 +31,13 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 | App | Opens and saves | Opens as a copy | Works with |
 | --- | --- | --- | --- |
 | **Nimi** | `.docx` | `.pages` from iCloud Drive | iCloud Drive, Google Docs |
-| **Leko** | `.xlsx` | `.numbers` from iCloud Drive | iCloud Drive, Google Sheets |
+| **Leko** | `.xlsx` | `.csv`, `.numbers` from iCloud Drive | iCloud Drive, Google Sheets |
 | **Pona** | `.md`, `.markdown`, `.mdown`, `.txt` | – | iCloud Drive |
 
 Pages and Numbers files are converted by Apple's own apps, so Pages or Numbers
-must be installed. `.csv`, `.xls` and `.doc` files aren't supported.
+must be installed. A CSV file can't hold formatting or formulas, so Leko opens it
+as a copy, and File → **Export…** saves a sheet back as `.csv`. `.xls` and `.doc`
+files aren't supported.
 
 ## Highlights
 
@@ -73,8 +75,12 @@ A word count and the reading time are always in view.
 
 Spreadsheets with formulas and number, dollar, percent and date formats.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
-cells to see their sum, average and count. A sheet holds up to 1,000 rows
+cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 26 columns. Leko says so when a file has more.
+
+CSV files from Excel, Google Sheets and other programs open with the right columns
+and letters: Leko works out the separator and the encoding. Values such as `007`,
+long card numbers or `03/04/2026` stay as they are in the file.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/leko-dark.png">

@@ -7,7 +7,9 @@ use std::fmt;
 /// из вставленного текста не должна переполнять стек.
 const MAX_DEPTH: usize = 64;
 
-pub const ROWS: usize = 1000;
+pub const ROWS: usize = 10_000;
+/// Сколько строк было на листе до версии 0.1.6. В сохранённых тогда документах высоты нет.
+pub const OLD_ROWS: usize = 1000;
 pub const COLS: usize = 26;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -657,6 +659,15 @@ pub fn whole_columns(src: &str) -> String {
         } else {
             before.ends_with("$1:").then(|| format!("{word}${ROWS}"))
         }
+    })
+}
+
+/// Переводит столбцы целиком с листа высотой `from` на нынешний: `B$1:B$1000` это `B$1:B$10000`.
+pub fn taller(src: &str, from: usize) -> String {
+    map_words(src, |before, word, _| {
+        let column = word.strip_suffix(&from.to_string())?.strip_suffix('$')?;
+        let bare = column.strip_prefix('$').unwrap_or(column);
+        (before.ends_with("$1:") && bare.len() == 1).then(|| format!("{column}${ROWS}"))
     })
 }
 

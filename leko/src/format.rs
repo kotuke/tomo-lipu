@@ -133,6 +133,12 @@ fn date(n: f64) -> Option<String> {
     Some(format!("{} {d}, {y}", MONTHS[(m - 1) as usize]))
 }
 
+/// Дата в виде `2027-04-10`.
+pub fn iso(n: f64) -> Option<String> {
+    let (y, m, d) = civil_from_days(n.floor() as i64);
+    (1000..=9999).contains(&y).then(|| format!("{y}-{m:02}-{d:02}"))
+}
+
 /// Понимает `Apr 10, 2027`, `2027-04-10` и `4/10/2027`.
 fn parse_date(s: &str) -> Option<f64> {
     let (y, m, d): (i64, i64, i64) = if let Some((head, year)) = s.split_once(", ") {

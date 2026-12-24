@@ -94,13 +94,13 @@ pub struct Patch {
 }
 
 impl Patch {
-    fn apply(&self, cells: &mut Cells, p: Pos) {
+    fn apply(&self, cell: &mut Cell) {
         if let Some(input) = &self.input {
-            let style = cells.get(&p).map(|c| c.style).unwrap_or_default();
-            write(cells, p, input.clone());
-            cells.entry(p).or_default().style = style;
+            let style = cell.style;
+            cell.write(input.clone());
+            cell.style = style;
         }
-        let st = &mut cells.entry(p).or_default().style;
+        let st = &mut cell.style;
         st.format = self.format.unwrap_or(st.format);
         st.bold = self.bold.unwrap_or(st.bold);
         st.italic = self.italic.unwrap_or(st.italic);
@@ -112,6 +112,10 @@ impl Patch {
 
 type Cells = BTreeMap<Pos, Cell>;
 
+/// Шаг отмены: какими были ячейки, которые он изменил. `None`, если ячейки не было.
+/// Копия всего листа на каждый шаг не годится: на десяти тысячах строк это сотни мегабайт.
+type Step = BTreeMap<Pos, Option<Cell>>;
+
 /// То же ли в ячейке, что видел Google.
 fn is_same(cell: Option<&Cell>, entry: Option<&Entry>) -> bool {
     match (cell.map(|c| (&c.content, &c.input)), entry.unwrap_or(&Entry::Empty)) {
@@ -122,24 +126,25 @@ fn is_same(cell: Option<&Cell>, entry: Option<&Entry>) -> bool {
     }
 }
 
-fn write(cells: &mut Cells, p: Pos, input: String) {
-    let cell = cells.entry(p).or_default();
-    cell.content = match input.strip_prefix('=') {
-        _ if input.trim().is_empty() => Content::Empty,
-        Some(src) => match Expr::parse(src) {
-            Ok(e) => Content::Formula(Rc::new(e)),
-            Err(e) => Content::Broken(e),
-        },
-        None => {
-            let (value, format) = format::parse_input(&input);
-            // Введённое «$5» или «10%» задаёт формат, только если его ещё не выбрали.
-            if cell.style.format == Format::General {
-                cell.style.format = format;
+impl Cell {
+    fn write(&mut self, input: String) {
+        self.content = match input.strip_prefix('=') {
+            _ if input.trim().is_empty() => Content::Empty,
+            Some(src) => match Expr::parse(src) {
+                Ok(e) => Content::Formula(Rc::new(e)),
+                Err(e) => Content::Broken(e),
+            },
+            None => {
+                let (value, format) = format::parse_input(&input);
+                // Введённое «$5» или «10%» задаёт формат, только если его ещё не выбрали.
+                if self.style.format == Format::General {
+                    self.style.format = format;
+                }
+                Content::Const(value)
             }
-            Content::Const(value)
-        }
-    };
-    cell.input = input;
+        };
+        self.input = input;
+    }
 }
 
 #[derive(Default)]
@@ -148,8 +153,8 @@ pub struct Sheet {
     values: HashMap<Pos, Value>,
     /// Что показывает Google, если лист связан с ним.
     given: HashMap<Pos, Given>,
-    undo: Vec<Cells>,
-    redo: Vec<Cells>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// Растёт с каждой правкой: по нему автосохранение узнаёт, что лист изменился.
     revision: u64,
 }
@@ -260,7 +265,7 @@ impl Sheet {
     pub fn restyle(&mut self, r: Range, f: impl Fn(&mut Style)) {
         self.checkpoint();
         for p in r.cells() {
-            f(&mut self.cells.entry(p).or_default().style);
+            f(&mut self.cell_mut(p).style);
         }
     }
 
@@ -300,7 +305,7 @@ impl Sheet {
         self.checkpoint();
         for (p, input, style) in out {
             self.write(p, input);
-            self.cells.entry(p).or_default().style = style;
+            self.cell_mut(p).style = style;
         }
         self.recalc();
     }
@@ -341,7 +346,7 @@ impl Sheet {
         self.checkpoint();
         for (p, input, format) in cells {
             self.write(p, input);
-            let style = &mut self.cells.entry(p).or_default().style;
+            let style = &mut self.cell_mut(p).style;
             if style.format == Format::General {
                 style.format = format;
             }
@@ -354,7 +359,7 @@ impl Sheet {
         self.checkpoint();
         for (p, input, style) in cells {
             if let Some(style) = style {
-                self.cells.entry(p).or_default().style = style;
+                self.cell_mut(p).style = style;
             }
             self.write(p, input);
         }
@@ -371,19 +376,34 @@ impl Sheet {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::replace(&mut self.cells, prev));
-        self.revision += 1;
-        self.recalc();
+        let Some(step) = self.undo.pop() else { return false };
+        let back = self.travel(step);
+        self.redo.push(back);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.cells, next));
+        let Some(step) = self.redo.pop() else { return false };
+        let back = self.travel(step);
+        self.undo.push(back);
+        true
+    }
+
+    /// Возвращает ячейки к записанному в шаге и отдаёт обратный шаг.
+    fn travel(&mut self, step: Step) -> Step {
+        let back = step
+            .into_iter()
+            .map(|(p, old)| {
+                let now = match old {
+                    Some(cell) => self.cells.insert(p, cell),
+                    None => self.cells.remove(&p),
+                };
+                (p, now)
+            })
+            .collect();
         self.revision += 1;
         self.recalc();
-        true
+        back
     }
 
     /// Забывает историю: начальные данные листа отменять нельзя.
@@ -405,25 +425,35 @@ impl Sheet {
     pub fn from_cells(cells: impl IntoIterator<Item = (Pos, String, Style)>) -> Self {
         let mut s = Self::default();
         for (p, input, style) in cells {
-            s.write(p, input);
+            let cell = s.cells.entry(p).or_default();
+            cell.write(input);
             // После записи: иначе «$5» вернуло бы денежный формат ячейке, где его сняли.
-            s.cells.entry(p).or_default().style = style;
+            cell.style = style;
         }
         s.recalc();
         s
     }
 
+    /// Начинает шаг отмены. Дальше ячейки меняются только через [`Self::cell_mut`].
     fn checkpoint(&mut self) {
         self.revision += 1;
         self.redo.clear();
         if self.undo.len() == UNDO_LIMIT {
             self.undo.remove(0);
         }
-        self.undo.push(self.cells.clone());
+        self.undo.push(Step::new());
+    }
+
+    /// Ячейка для правки. Прежнее содержимое попадает в текущий шаг отмены.
+    fn cell_mut(&mut self, p: Pos) -> &mut Cell {
+        if let Some(step) = self.undo.last_mut() {
+            step.entry(p).or_insert_with(|| self.cells.get(&p).cloned());
+        }
+        self.cells.entry(p).or_default()
     }
 
     fn write(&mut self, p: Pos, input: String) {
-        write(&mut self.cells, p, input);
+        self.cell_mut(p).write(input);
     }
 
     /// Содержимое ячейки для сравнения с Google.
@@ -438,9 +468,11 @@ impl Sheet {
     /// Принимает чужие правки и свежие результаты Google. В историю они не попадают, но и прежние
     /// состояния получают их же: иначе отмена своей правки откатила бы чужую.
     pub fn adopt(&mut self, patches: &[(Pos, Patch)], given: HashMap<Pos, Given>) {
-        for cells in [&mut self.cells].into_iter().chain(&mut self.undo).chain(&mut self.redo) {
-            for (p, patch) in patches {
-                patch.apply(cells, *p);
+        for (p, patch) in patches {
+            patch.apply(self.cells.entry(*p).or_default());
+            // Шаг, который ячейку не трогал, вернёт её уже с чужой правкой.
+            for old in self.undo.iter_mut().chain(&mut self.redo).filter_map(|step| step.get_mut(p)) {
+                patch.apply(old.get_or_insert_default());
             }
         }
         self.revision += u64::from(!patches.is_empty());
@@ -673,5 +705,69 @@ mod tests {
         let sum = s.summary(range("A1", "A9")).unwrap();
         assert_eq!((sum.sum, sum.average, sum.count), (30.0, 15.0, 2));
         assert!(s.summary(range("B1", "B9")).is_none());
+    }
+
+    /// Шаги отмены хранят только изменённое. Сверяем их с полными копиями листа, в том числе когда
+    /// между правками приходят чужие.
+    #[test]
+    fn undo_steps_match_full_copies() {
+        type Copy = Vec<(Pos, String, Style)>;
+        let copy = |s: &Sheet| -> Copy {
+            let used = s.cells().filter(|(_, i, st)| !i.is_empty() || *st != Style::default());
+            used.map(|(p, i, st)| (p, i.to_owned(), st)).collect()
+        };
+        let mut seed = 7_u64;
+        let mut roll = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut s = Sheet::default();
+        let (mut past, mut future): (Vec<Copy>, Vec<Copy>) = (Vec::new(), Vec::new());
+        for _ in 0..3000 {
+            let p = Pos::new(roll(4) as usize, roll(3) as usize);
+            let r = Range::new(p, Pos::new(roll(4) as usize, roll(3) as usize));
+            let n = roll(100);
+            let before = copy(&s);
+            let revision = s.revision();
+            match roll(8) {
+                0 => s.set(p, n.to_string()),
+                1 => s.set_many([(p, format!("=A1+{n}")), (r.hi, "$5".into()), (p, "10%".into())]),
+                2 => s.restyle(r, |st| st.fill = (n > 50).then_some(n as u32)),
+                3 => s.clear(r),
+                4 => s.paste(vec![(p, "x".into(), Some(Style { bold: n > 50, ..Style::default() }))]),
+                5 => {
+                    let patch = Patch { input: (n > 30).then(|| format!("theirs {n}")), italic: Some(n > 50), ..Patch::default() };
+                    s.adopt(&[(p, patch.clone())], HashMap::new());
+                    for old in past.iter_mut().chain(&mut future) {
+                        let mut one = Sheet::from_cells(old.drain(..));
+                        one.adopt(&[(p, patch.clone())], HashMap::new());
+                        *old = copy(&one);
+                    }
+                    continue;
+                }
+                6 => {
+                    assert_eq!(s.undo(), !past.is_empty());
+                    if let Some(old) = past.pop() {
+                        future.push(before);
+                        assert_eq!(copy(&s), old);
+                    }
+                    continue;
+                }
+                _ => {
+                    assert_eq!(s.redo(), !future.is_empty());
+                    if let Some(new) = future.pop() {
+                        past.push(before);
+                        assert_eq!(copy(&s), new);
+                    }
+                    continue;
+                }
+            }
+            // Очистка пустого места шага не создаёт.
+            if s.revision() != revision {
+                past.push(before);
+                past.drain(..past.len().saturating_sub(UNDO_LIMIT));
+                future.clear();
+            }
+        }
     }
 }

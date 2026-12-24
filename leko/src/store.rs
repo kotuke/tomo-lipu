@@ -5,8 +5,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use rune::rune_json::{Value, json};
 use shelf::{Body, Foreign, Imported};
 
+use crate::csv;
 use crate::format::Format;
-use crate::formula::{COLS, Pos, ROWS};
+use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
 use crate::sheets::Grid;
 use crate::sheet::{Alert, HAlign, Sheet, Style};
 use crate::state::{Book, MIN_COL};
@@ -26,7 +27,7 @@ impl Body for Book {
         let widths: Vec<Value> = self.widths.iter().map(|w| f64::from(*w).into()).collect();
         let cells: Vec<Value> =
             self.sheet.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
-        json!({ "widths": widths, "cells": cells })
+        json!({ "rows": self.rows as i64, "widths": widths, "cells": cells })
     }
 
     fn load(v: &Value) -> Option<Self> {
@@ -40,7 +41,15 @@ impl Body for Book {
         for (w, v) in book.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
             *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
         }
+        book.rows = match v.get("rows") {
+            Some(n) => usize::try_from(n.as_i64()?).ok()?,
+            None => OLD_ROWS,
+        };
         Some(book)
+    }
+
+    fn is_outdated(&self) -> bool {
+        self.rows < ROWS
     }
 
     fn preview(&self) -> String {
@@ -60,6 +69,16 @@ impl Body for Book {
 
     fn export(&self, title: &str) -> Result<Vec<u8>, String> {
         xlsx::write(self, title)
+    }
+
+    const COPIES: &'static [(&'static str, &'static str)] = &[("csv", "CSV")];
+
+    fn import_copy(_ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        csv::read(&bytes)
+    }
+
+    fn export_copy(&self, _ext: &str) -> Result<Vec<u8>, String> {
+        Ok(csv::write(self))
     }
 
     const FOREIGN: Option<Foreign> = Some(Foreign {
@@ -194,7 +213,7 @@ mod tests {
         for bad in [
             r#"{"widths":[]}"#,
             r#"{"widths":[],"cells":[["A1","x"]]}"#,
-            r#"{"widths":[],"cells":[["A9999","x",{}]]}"#,
+            r#"{"widths":[],"cells":[["A10001","x",{}]]}"#,
             r#"{"widths":[],"cells":[["A1","x",{"format":"roman"}]]}"#,
             r#"{"widths":[],"cells":[["A1","x",{"blink":true}]]}"#,
         ] {

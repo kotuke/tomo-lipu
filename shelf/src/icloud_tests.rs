@@ -97,7 +97,7 @@ fn folders_show_only_our_files() {
         fs::create_dir_all(base.join(p).parent().unwrap()).unwrap();
         fs::write(base.join(p), "").unwrap();
     }
-    let names: Vec<_> = list(&base, &["txt"], Some(pages)).unwrap().into_iter().filter(|f| !f.folder).map(|f| f.name).collect();
+    let names: Vec<_> = list(&base, &["txt"], &[], Some(pages)).unwrap().into_iter().filter(|f| !f.folder).map(|f| f.name).collect();
     assert!(names.contains(&"plan.pages".to_owned()) && names.contains(&"One.pages".to_owned()));
 }
 
@@ -235,4 +235,50 @@ fn apple_formats_are_converted() {
     let gone = Foreign { ext: "x", app: "Nothing", bundle: "com.example.nothing", format: "Microsoft Word" };
     let why = convert(&dir.join("plan.pages"), gone, "docx").unwrap_err();
     assert!(why.contains("Install Nothing"), "{why}");
+}
+
+#[test]
+fn a_document_from_an_older_version_is_read_again() {
+    let mut d = Disk::new("cloud-old", &[(A, "one")]);
+    d.open(A);
+    d.lib.save_now(9);
+    let reopen = |d: &mut Disk, file: &str| {
+        // Прежняя версия видела не весь файл, хотя сам он с тех пор не менялся.
+        d.lib.save_now(9);
+        let saved = d.dir.0.join("home").join(format!("{}.json", d.lib.doc().id));
+        let text = fs::read_to_string(&saved).unwrap();
+        fs::write(&saved, text.replace(&format!("\"{file}\""), "\"old\"")).unwrap();
+        d.lib = Disk::open_library(&d.dir);
+        assert_eq!(d.lib.doc().0, "old");
+    };
+    reopen(&mut d, "one");
+    d.settle(0.0);
+    assert_eq!((d.lib.doc().0.as_str(), d.lib.doc().modified), ("one", 9));
+
+    // Правка, начатая до ответа, важнее: спора с тем же самым файлом нет.
+    reopen(&mut d, "one");
+    d.lib.follow(0.0);
+    d.lib.doc_mut().0.push_str(" mine");
+    d.settle(0.0);
+    assert!(!d.lib.has_file_clash() && d.lib.doc().0 == "old mine");
+    d.settle(IDLE);
+    assert_eq!(d.text(A), "old mine");
+    d.settle(100.0);
+    assert_eq!((d.lib.doc().0.as_str(), d.lib.has_file_clash()), ("old mine", false));
+}
+
+#[test]
+fn simple_formats_open_as_a_copy() {
+    const LOG: &str = "com~apple~CloudDocs/Work/x.LOG";
+    let mut d = Disk::new("cloud-copy", &[(LOG, "one")]);
+    assert_eq!(d.tree(), ["Work/", "x.LOG"], "расширение видно");
+    d.open(LOG);
+    let doc = d.lib.doc();
+    assert_eq!((doc.title.as_str(), doc.0.as_str(), doc.file.is_none()), ("x", "log: one", true));
+    let said = d.lib.notice.take().unwrap();
+    assert!(said.title == "Opened as a copy" && said.lines[0].starts_with("Log files can’t be edited here"));
+    d.lib.doc_mut().0.push('!');
+    d.settle(1.0);
+    d.settle(10.0);
+    assert_eq!(d.text(LOG), "one");
 }

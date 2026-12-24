@@ -248,7 +248,7 @@ fn notes(sheet: &Json) -> Vec<String> {
     let (_, rows, cols) = size_of(sheet);
     let mut out = Vec::new();
     if rows > ROWS || cols > COLS {
-        out.push(format!("Only columns A–Z and the first {ROWS} rows are shown. The rest stays in Google."));
+        out.push("Only columns A–Z and the first 10,000 rows are shown. The rest stays in Google.".into());
     }
     if list(sheet, "charts").next().is_some() {
         out.push("Charts aren’t shown here. They stay in Google.".into());

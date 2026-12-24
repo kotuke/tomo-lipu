@@ -18,7 +18,7 @@ use rune::{Tx, WakeKey};
 
 use crate::google::drive::{Drive, Item, Listing, ROOT};
 use crate::google::{Side, Status, wake};
-use crate::library::{Body, Foreign, Library, Notice};
+use crate::library::{Body, Foreign, Imported, Library, Notice};
 use crate::shell::file_name;
 
 /// Как раздел называется в окне.
@@ -93,6 +93,8 @@ pub struct FileLink {
     /// Прежняя версия уже отложена.
     kept: bool,
     stamp: Stamp,
+    /// Прочитать файл заново, даже если он не менялся.
+    pub(crate) reread: bool,
     /// Версия документа, которая лежит в файле.
     clean: Option<u64>,
     busy: bool,
@@ -117,6 +119,7 @@ impl FileLink {
             sole,
             kept: false,
             stamp,
+            reread: false,
             clean: None,
             busy: false,
             first_edit: None,
@@ -291,12 +294,12 @@ fn trouble(e: &io::Error) -> Trouble {
     if e.kind() == io::ErrorKind::NotFound { Trouble::Missing } else { Trouble::Disk(said(e)) }
 }
 
-fn extension(name: &str) -> String {
+pub(crate) fn extension(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-/// Обходит папки. `kinds` это расширения, которые приложение открывает само.
-fn list(base: &Path, kinds: &[&str], foreign: Option<Foreign>) -> Result<Vec<Item>, String> {
+/// Обходит папки. `kinds` это расширения, которые приложение правит на месте, `copies` — открывает копией.
+fn list(base: &Path, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     let mut queue = vec![(DRIVE.to_owned(), ROOT.to_owned(), 0)];
     if let Some(f) = foreign {
@@ -327,7 +330,7 @@ fn list(base: &Path, kinds: &[&str], foreign: Option<Foreign>) -> Result<Vec<Ite
             }
             let path = format!("{folder}/{name}");
             let ext = extension(&name);
-            let theirs = foreign.is_some_and(|f| f.ext == ext);
+            let theirs = foreign.is_some_and(|f| f.ext == ext) || kind.is_file() && copies.contains(&ext.as_str());
             if kind.is_dir() && !PACKAGES.contains(&ext.as_str()) {
                 if depth < DEEPEST {
                     out.push(Item::new(path.clone(), name, id.clone(), true));
@@ -353,8 +356,11 @@ fn read(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
 }
 
 fn sheets<B: Body>(bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
-    let docs = B::import(bytes)?;
-    Ok(docs.into_iter().map(|d| Sheet { place: d.place, name: d.name, body: d.body.save(), notes: d.notes }).collect())
+    Ok(pack(B::import(bytes)?))
+}
+
+fn pack<B: Body>(docs: Vec<Imported<B>>) -> Vec<Sheet> {
+    docs.into_iter().map(|d| Sheet { place: d.place, name: d.name, body: d.body.save(), notes: d.notes }).collect()
 }
 
 fn open<B: Body>(path: &Path) -> Result<Found, String> {
@@ -567,7 +573,10 @@ impl<B: Body> Library<B> {
             if t >= d.next {
                 d.busy = true;
                 let base = c.base.clone();
-                c.work(move || Event::Listed(list(&base, &B::extensions(), B::FOREIGN)));
+                c.work(move || {
+                    let copies: Vec<_> = B::COPIES.iter().map(|(ext, _)| *ext).collect();
+                    Event::Listed(list(&base, &[&[B::EXT], B::ALSO].concat(), &copies, B::FOREIGN))
+                });
             } else {
                 next = d.next;
             }
@@ -627,7 +636,7 @@ impl<B: Body> Library<B> {
             return l.next;
         }
         l.busy = true;
-        let old = l.stamp;
+        let old = if l.reread { Stamp::default() } else { l.stamp };
         c.work(move || Event::Looked { doc: id, got: look::<B>(&file, old) });
         NEVER
     }
@@ -758,7 +767,8 @@ impl<B: Body> Library<B> {
                 let Some(l) = &mut self.docs[i].file else { return };
                 if l.clean == Some(seen) {
                     self.reload(i, found, t, now);
-                } else {
+                } else if found.stamp.hash != l.stamp.hash {
+                    // Тот же файл перечитывали, а его успели поправить здесь: спорить не о чем.
                     l.held = Some(found);
                     l.asking = true;
                 }
@@ -787,7 +797,7 @@ impl<B: Body> Library<B> {
         if let Some(d) = self.icloud.as_mut().and_then(|c| c.tree.as_mut()).filter(|_| !sole && !copy) {
             d.unfold(&path);
         }
-        let app = B::FOREIGN.map_or("", |f| f.app);
+        let app = B::copy_format(&extension(&path)).or(B::FOREIGN.map(|f| f.app)).unwrap_or_default();
         if copy {
             let first = format!("{app} files can’t be edited here, so the one in iCloud stays as it is. This copy is on this Mac.");
             lines.insert(0, first);
@@ -809,15 +819,19 @@ impl<B: Body> Library<B> {
             return;
         };
         let Some(body) = B::load(&s.body) else { return };
+        let same = l.stamp.hash == found.stamp.hash;
         l.place = s.place;
         l.stamp = found.stamp;
+        l.reread = false;
         l.trouble = None;
         l.refused = None;
-        l.kept = false;
+        l.kept &= same;
         d.body = body;
         d.seen = d.body.revision();
         l.clean = Some(d.seen);
-        d.modified = now;
+        if !same {
+            d.modified = now;
+        }
         d.dirty = true;
         self.refreshed |= current;
         self.due.get_or_insert(t);
@@ -883,13 +897,18 @@ impl<B: Body> Library<B> {
         }
         c.opening.push(path.to_owned());
         let (file, path) = (c.file(path), path.to_owned());
-        let foreign = B::FOREIGN.filter(|f| f.ext == extension(&path));
+        let ext = extension(&path);
+        let foreign = B::FOREIGN.filter(|f| f.ext == ext);
+        let simple = B::copy_format(&ext).is_some();
         c.work(move || {
             let got = match foreign {
                 Some(f) => convert(&file, f, B::EXT).and_then(|b| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(b)? })),
+                None if simple => read(&file)
+                    .map_err(|e| said(&e))
+                    .and_then(|(_, b)| Ok(Found { stamp: Stamp::default(), docs: pack(B::import_copy(&ext, b)?) })),
                 None => open::<B>(&file),
             };
-            Event::Opened { path, copy: foreign.is_some(), got }
+            Event::Opened { path, copy: foreign.is_some() || simple, got }
         });
     }
 

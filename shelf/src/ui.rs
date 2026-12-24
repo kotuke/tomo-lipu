@@ -81,9 +81,15 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .on_drop_rejected(|s: &mut S, _, _| {
             s.library_mut().notice = Some(Notice {
                 title: "Can’t open this kind of file".into(),
-                lines: vec![format!("{} opens .{} files.", S::NAME, S::Body::EXT)],
+                lines: vec![format!("{} opens {} files.", S::NAME, kinds::<S>())],
             });
         })
+}
+
+/// «.xlsx and .csv»: форматы, которые приложение создаёт само.
+fn kinds<S: Shell>() -> String {
+    let all: Vec<_> = [S::Body::EXT].into_iter().chain(S::Body::COPIES.iter().map(|(ext, _)| *ext)).map(|e| format!(".{e}")).collect();
+    all.join(" and ")
 }
 
 pub fn icon_button<S: 'static>(
