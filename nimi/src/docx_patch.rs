@@ -7,12 +7,22 @@ use std::ops::Range;
 
 use shelf::diff::align;
 use shelf::ooxml::{Splices, append, parse};
+use shelf::tr;
 
 use super::*;
 
-const LOCKED: &str = "This change touches a table, field, equation or tracked change, and those can only be changed in Word.";
-const HIDDEN: &str = "This change would remove a picture, footnote, comment or page setting that Nimi doesn’t show.";
-const UNKNOWN: &str = "This file is built in a way that can’t be changed safely.";
+fn locked() -> String {
+    tr!("This change touches a table, field, equation or tracked change, and those can only be changed in Word.").to_owned()
+}
+
+fn hidden() -> String {
+    tr!("This change would remove a picture, footnote, comment or page setting that Nimi doesn’t show.").to_owned()
+}
+
+fn unknown() -> String {
+    tr!("This file is built in a way that can’t be changed safely.").to_owned()
+}
+
 const MAIN: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
 /// Знак вместе с начертаниями: так сравниваются абзацы.
@@ -192,21 +202,21 @@ struct Patcher<'a> {
 pub fn patch(now: &Text, original: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut pkg = Package::open(original)?;
     if pkg.is_signed() {
-        return Err("The file is digitally signed, and any change would break the signature.".into());
+        return Err(tr!("The file is digitally signed, and any change would break the signature.").into());
     }
     let im = import(&mut pkg, true)?;
     let settings = pkg.main().and_then(|m| pkg.rels(&m))?.into_iter().find(|r| r.kind == "settings" && !r.external);
     let settings = settings.map(|r| pkg.part(&r.target)).transpose()?.flatten();
     if settings.and_then(|s| Some(s.child("documentProtection")?.attr("enforcement")? != "0")).unwrap_or(false) {
-        return Err("The document is protected from changes in Word.".into());
+        return Err(tr!("The document is protected from changes in Word.").into());
     }
     let was = im.units.unwrap_or_default();
     let now = paragraphs(now);
     let main = pkg.main()?;
-    let xml = pkg.text(&main)?.ok_or(UNKNOWN)?;
+    let xml = pkg.text(&main)?.ok_or_else(unknown)?;
     let root = parse(&xml)?;
     if !xml[root.range.start..root.inner.start].contains(&format!("xmlns:w=\"{MAIN}\"")) {
-        return Err(UNKNOWN.into());
+        return Err(unknown());
     }
     let rels = pkg.rels(&main)?;
     let mut p = Patcher { xml: &xml, pkg, main, rels, links: Vec::new(), changes: BTreeMap::new() };
@@ -238,7 +248,7 @@ impl Patcher<'_> {
             if let Some(j) = pairs.next().flatten() {
                 partner[j] = Some(i);
                 let (block, text) = &new[j];
-                let segs = u.segs.as_ref().ok_or(LOCKED)?;
+                let segs = u.segs.as_ref().ok_or_else(locked)?;
                 let props = self.props(u, *block, was, i)?;
                 let body = self.runs(segs, text)?;
                 // Открывающий тег хранит метки Word, по которым он узнаёт абзац.
@@ -246,9 +256,9 @@ impl Patcher<'_> {
                 let open = open.trim_end_matches('>').trim_end_matches('/').trim_end();
                 edits.replace(u.range.clone(), format!("{open}>{props}{body}</w:p>"));
             } else if u.row {
-                return Err(LOCKED.into());
+                return Err(locked());
             } else if u.precious {
-                return Err(HIDDEN.into());
+                return Err(hidden());
             } else {
                 edits.replace(u.range.clone(), "");
             }
@@ -264,10 +274,10 @@ impl Patcher<'_> {
             }
             let before = above.checked_sub(1).map(|i| &was[i]);
             let at = match (before, was.get(above)) {
-                (Some(b), Some(a)) if b.row && a.row && b.outer == a.outer => return Err(LOCKED.into()),
+                (Some(b), Some(a)) if b.row && a.row && b.outer == a.outer => return Err(locked()),
                 (Some(b), _) => b.outer.end,
                 (None, Some(a)) => a.outer.start,
-                (None, None) => return Err(UNKNOWN.into()),
+                (None, None) => return Err(unknown()),
             };
             let like = before.filter(|b| b.segs.is_some() && b.block == *block && last == Some(*block));
             let props = match like.and_then(|b| b.props.clone()) {
@@ -336,10 +346,10 @@ impl Patcher<'_> {
                 out += raw;
             } else if !s.plain {
                 if !kept.is_empty() {
-                    return Err(LOCKED.into());
+                    return Err(locked());
                 }
                 if s.precious {
-                    return Err(HIDDEN.into());
+                    return Err(hidden());
                 }
             } else {
                 close(&mut out, &mut open);
@@ -478,7 +488,7 @@ impl Patcher<'_> {
     }
 
     fn styled(&mut self, name: &str, id: &str) -> Result<String, String> {
-        let (path, xml) = self.part("styles")?.ok_or(UNKNOWN)?;
+        let (path, xml) = self.part("styles")?.ok_or_else(unknown)?;
         let root = parse(&xml)?;
         let alike = |n: &str| n == name || (name == "code" && matches!(n, "sourcecode" | "htmlpreformatted"));
         let found = root.all("style").find(|s| {
@@ -489,7 +499,7 @@ impl Patcher<'_> {
             None => {
                 let ours = format!("<w:styles xmlns:w=\"{MAIN}\">{}</w:styles>", styles_xml());
                 let list = parse(&ours)?;
-                let own = list.all("style").find(|s| s.attr("styleId") == Some(id)).ok_or(UNKNOWN)?;
+                let own = list.all("style").find(|s| s.attr("styleId") == Some(id)).ok_or_else(unknown)?;
                 // Основа у стиля своя в каждом документе, на языке автора.
                 let normal = root.all("style").find(|s| s.attr("default").is_some() && s.attr("type") == Some("paragraph"));
                 let normal = normal.and_then(|s| s.attr("styleId")).unwrap_or("Normal");
@@ -516,7 +526,7 @@ impl Patcher<'_> {
             let id = self.fresh_id("nimiLists", 0);
             self.rels.push(shelf::ooxml::Rel { id, kind: "numbering".into(), target: path, external: false });
         }
-        let (path, xml) = self.part("numbering")?.ok_or(UNKNOWN)?;
+        let (path, xml) = self.part("numbering")?.ok_or_else(unknown)?;
         let root = parse(&xml)?;
         let free = |list: &str, attr: &str| {
             root.all(list).filter_map(|n| n.attr_as::<u32>(attr)).max().map_or(0, |n| n + 1).max(1)
@@ -524,7 +534,7 @@ impl Patcher<'_> {
         let (kind, num) = (free("abstractNum", "abstractNumId"), free("num", "numId"));
         let ours = format!("<w:numbering xmlns:w=\"{MAIN}\">{}</w:numbering>", numbering_xml(&[]));
         let list = parse(&ours)?;
-        let own = list.all("abstractNum").nth(usize::from(numbered)).ok_or(UNKNOWN)?;
+        let own = list.all("abstractNum").nth(usize::from(numbered)).ok_or_else(unknown)?;
         let own = ours[own.range.clone()]
             .replacen(&format!("w:abstractNumId=\"{}\"", u8::from(numbered)), &format!("w:abstractNumId=\"{kind}\""), 1);
         let mut e = Splices::default();
@@ -565,7 +575,7 @@ impl Patcher<'_> {
         if let Some((id, target)) = lists.filter(|(id, _)| !xml.contains(&format!("\"{id}\""))) {
             let _ = write!(rels, r#"<Relationship Id="{id}" Type="{RELS}/numbering" Target="/{target}"/>"#);
             let types = "[Content_Types].xml";
-            let list = self.pkg.text(types)?.ok_or(UNKNOWN)?;
+            let list = self.pkg.text(types)?.ok_or_else(unknown)?;
             let kind = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
             let line = format!(r#"<Override PartName="/{target}" ContentType="{kind}"/>"#);
             let mut e = Splices::default();

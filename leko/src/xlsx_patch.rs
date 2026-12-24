@@ -5,12 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use shelf::ooxml::{Splices, append, parse, retag};
+use shelf::tr;
 
 use super::*;
 use crate::formula::taller;
 use crate::sheet::Entry;
 
-const UNKNOWN: &str = "This file is built in a way that can’t be changed safely.";
+fn unknown() -> String {
+    tr!("This file is built in a way that can’t be changed safely.").to_owned()
+}
 
 /// Содержимое без разницы в записи: для Excel `sum(a1)` и `SUM(A1)` одно и то же.
 fn content_of(book: &Book, p: Pos) -> Entry {
@@ -183,7 +186,7 @@ impl Looks {
 
     fn font(&mut self, base: usize, from: Style, to: Style) -> Result<usize, String> {
         let old = self.group("fonts");
-        let n = old.get(base).ok_or(UNKNOWN)?;
+        let n = old.get(base).ok_or_else(unknown)?;
         let changed = |name: &str| match name {
             "b" => from.bold != to.bold,
             "i" => from.italic != to.italic,
@@ -237,7 +240,7 @@ impl Looks {
         if from == to && !reformat {
             return Ok(base);
         }
-        let xf = self.group("cellXfs").get(base).copied().ok_or(UNKNOWN)?;
+        let xf = self.group("cellXfs").get(base).copied().ok_or_else(unknown)?;
         let id = |name: &str| xf.attr_as::<usize>(name).unwrap_or(0);
         let (font, inner) = (id("fontId"), xf.inner.clone());
         let mut tag = self.xml[xf.range.start..xf.inner.start].trim_end_matches('>').trim_end_matches('/').to_owned() + ">";
@@ -291,7 +294,7 @@ impl Looks {
                 continue;
             };
             if g.inner.start == g.range.end {
-                return Err(UNKNOWN.into());
+                return Err(unknown());
             }
             let count = (g.nodes().count() + new.len()).to_string();
             e.replace(g.range.start..g.inner.start, retag(&self.xml[g.range.start..g.inner.start], &[("count", Some(&count))]));
@@ -337,25 +340,25 @@ fn locked(pkg: &mut Package, path: &str, root: &Node) -> Result<Vec<(Range, &'st
         let Some(n) = (if r.kind == "table" || r.kind == "pivotTable" { pkg.part(&r.target)? } else { None }) else { continue };
         if r.kind == "pivotTable" {
             let area = n.child("location").and_then(|l| l.attr("ref")).unwrap_or("");
-            out.extend(areas(area).map(|a| (a, "This cell belongs to a pivot table.")));
+            out.extend(areas(area).map(|a| (a, tr!("This cell belongs to a pivot table."))));
             continue;
         }
-        const HEADER: &str = "Headers and totals of an Excel table can only be changed in Excel.";
+        let header = tr!("Headers and totals of an Excel table can only be changed in Excel.");
         let whole = n.attr("ref").unwrap_or("");
         let count = |name: &str, usual: usize| n.attr_as::<usize>(name).unwrap_or(usual);
         for a in areas(whole) {
             if count("headerRowCount", 1) > 0 {
-                out.push((Range::new(a.lo, Pos::new(a.lo.row, a.hi.col)), HEADER));
+                out.push((Range::new(a.lo, Pos::new(a.lo.row, a.hi.col)), header));
             }
             if count("totalsRowCount", 0) > 0 {
-                out.push((Range::new(Pos::new(a.hi.row, a.lo.col), a.hi), HEADER));
+                out.push((Range::new(Pos::new(a.hi.row, a.lo.col), a.hi), header));
             }
         }
     }
     for f in rows(root).iter().flat_map(|r| &r.cells).filter_map(|(_, c)| c.child("f")) {
         if matches!(f.attr("t"), Some("array" | "dataTable")) {
             let area = f.attr("ref").unwrap_or("");
-            out.extend(areas(area).map(|a| (a, "This cell belongs to an array formula, which can only be changed in Excel.")));
+            out.extend(areas(area).map(|a| (a, tr!("This cell belongs to an array formula, which can only be changed in Excel."))));
         }
     }
     Ok(out)
@@ -364,21 +367,21 @@ fn locked(pkg: &mut Package, path: &str, root: &Node) -> Result<Vec<(Range, &'st
 pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String> {
     let mut file = Opened::new(original)?;
     if file.pkg.is_signed() {
-        return Err("The file is digitally signed, and any change would break the signature.".into());
+        return Err(tr!("The file is digitally signed, and any change would break the signature.").into());
     }
     let at = file.sheets(&mut Losses::default()).into_iter().find(|s| s.name == place);
-    let at = at.ok_or_else(|| format!("The sheet “{place}” is no longer in the file."))?;
+    let at = at.ok_or_else(|| tr!("The sheet “{}” is no longer in the file.", place))?;
     let (was, _) = read_sheet(&mut file.pkg, &at.path, &file.cx)?;
     let whole = grown(now, &was);
     let now = whole.as_ref().unwrap_or(now);
-    let xml = file.pkg.text(&at.path)?.ok_or(UNKNOWN)?;
+    let xml = file.pkg.text(&at.path)?.ok_or_else(unknown)?;
     let root = parse(&xml)?;
     // Префиксы имён встречаются у редких программ, а новые элементы мы пишем без них.
     if !xml[root.range.clone()].starts_with("<worksheet") {
-        return Err(UNKNOWN.into());
+        return Err(unknown());
     }
     if root.child("sheetProtection").is_some_and(|p| is_on(p, "sheet")) {
-        return Err("The sheet is protected from changes in Excel.".into());
+        return Err(tr!("The sheet is protected from changes in Excel.").into());
     }
     let mut changes = BTreeMap::new();
     let mut edits = Splices::default();
@@ -458,11 +461,11 @@ fn cells(
         }
         let hidden = |m: &&Range| m.contains(*p) && m.lo != *p;
         if merged.iter().any(|m| hidden(&m)) && content_of(now, *p) != Entry::Empty {
-            return Err(format!("{p}: Excel hides this cell, because it is part of a merged area."));
+            return Err(tr!("{}: Excel hides this cell, because it is part of a merged area.", p));
         }
         let Some((_, c)) = raw.get(p) else { continue };
         if c.attr("cm").is_some() || c.attr("vm").is_some() {
-            return Err(format!("{p}: this kind of cell can only be changed in Excel."));
+            return Err(tr!("{}: this kind of cell can only be changed in Excel.", p));
         }
         if let Some(f) = c.child("f") {
             *formulas = true;
@@ -504,7 +507,7 @@ fn cells(
         // Стили дописываются, только если файл устроен привычно.
         let reformat = time && content_changed && content_of(now, p) != Entry::Empty;
         if (from != to || reformat) && !plain {
-            return Err(UNKNOWN.into());
+            return Err(unknown());
         }
         let style = looks.cell(style, from, to, reformat)?;
         touched |= content_changed || recount;
@@ -519,7 +522,7 @@ fn cells(
             if !recount && orphan.is_none() {
                 retag(tag, &[("s", Some(&id))]) + &xml[c.inner.start..c.range.end]
             } else {
-                let f = c.child("f").ok_or(UNKNOWN)?;
+                let f = c.child("f").ok_or_else(unknown)?;
                 let source = match orphan {
                     Some(from) => own_formula(from, p)?,
                     None => xml[f.range.clone()].to_owned(),
@@ -554,7 +557,7 @@ fn cells(
     for p in fresh {
         lines.entry(p.row).or_default().push(p);
     }
-    let data = root.child("sheetData").ok_or(UNKNOWN)?;
+    let data = root.child("sheetData").ok_or_else(unknown)?;
     let mut last_rows = String::new();
     for (line, list) in &lines {
         let Some(r) = rows.iter().find(|r| r.number == line + 1) else {
@@ -601,7 +604,7 @@ fn cells(
 /// Собственный текст формулы, которую ячейка `p` раньше делила с ячейкой `from`.
 fn own_formula((from, src): &(Pos, String), p: Pos) -> Result<String, String> {
     let own = slide(src, p.row as isize - from.row as isize, p.col as isize - from.col as isize);
-    Ok(format!("<f>{}</f>", esc(&own.ok_or(UNKNOWN)?)))
+    Ok(format!("<f>{}</f>", esc(&own.ok_or_else(unknown)?)))
 }
 
 /// Ширина столбцов. Столбцы с одной шириной записаны вместе, поэтому группу приходится делить.
@@ -653,9 +656,9 @@ fn widths(now: &Book, was: &Book, xml: &str, root: &Node, edits: &mut Splices) {
 /// Значения на других листах и в формулах, которых Leko не знает, пересчитает Excel, когда откроет файл.
 fn recalculate(file: &mut Opened, formulas: bool, changes: &mut Changes) -> Result<(), String> {
     let main = file.main.clone();
-    let xml = file.pkg.text(&main)?.ok_or(UNKNOWN)?;
+    let xml = file.pkg.text(&main)?.ok_or_else(unknown)?;
     if !xml[file.book.range.clone()].starts_with("<workbook") {
-        return Err(UNKNOWN.into());
+        return Err(unknown());
     }
     let mut e = Splices::default();
     match file.book.child("calcPr") {
@@ -665,7 +668,7 @@ fn recalculate(file: &mut Opened, formulas: bool, changes: &mut Changes) -> Resu
         }
         None => {
             let before = ["sheets", "functionGroups", "externalReferences", "definedNames"];
-            let last = file.book.nodes().filter(|n| before.contains(&n.name.as_str())).last().ok_or(UNKNOWN)?;
+            let last = file.book.nodes().filter(|n| before.contains(&n.name.as_str())).last().ok_or_else(unknown)?;
             e.insert(last.range.end, r#"<calcPr fullCalcOnLoad="1"/>"#);
         }
     }
@@ -693,7 +696,7 @@ fn recalculate(file: &mut Opened, formulas: bool, changes: &mut Changes) -> Resu
         for (path, tag, key, value) in
             [(rels.as_str(), "Relationship", "Id", chain.id.as_str()), ("[Content_Types].xml", "Override", "PartName", &part)]
         {
-            let xml = file.pkg.text(path)?.ok_or(UNKNOWN)?;
+            let xml = file.pkg.text(path)?.ok_or_else(unknown)?;
             let mut e = Splices::default();
             for n in parse(&xml)?.all(tag).filter(|n| n.attr(key) == Some(value)) {
                 e.replace(n.range.clone(), "");

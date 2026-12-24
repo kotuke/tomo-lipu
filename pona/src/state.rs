@@ -2,10 +2,11 @@
 
 use std::rc::Rc;
 
-use rune::{Color, Key, KeyEvent, TextEdit, Tx};
+use rune::{Color, Key, KeyEvent, MenuItem, TextEdit, Tx};
 use shelf::ui::{LINK_FIELD, Theme};
 use shelf::words::link_url;
 use shelf::{Library, Notice, Shell, library_folder};
+use shelf::tr;
 
 use crate::edit::{self, Kind};
 use crate::note::Note;
@@ -31,6 +32,7 @@ pub const KINDS: [(&str, Kind); 4] = [
 ];
 
 const TABLE: &str = "| Column | Column |\n|--------|--------|\n|        |        |";
+const TABLE_RU: &str = "| Столбец | Столбец |\n|---------|---------|\n|         |         |";
 
 pub struct App {
     pub library: Library<Note>,
@@ -140,7 +142,9 @@ impl App {
 
     pub fn table(&mut self, tx: &mut Tx) {
         // Выделен заголовок первого столбца: его сразу можно назвать.
-        self.change(tx, |e, _| edit::insert_block(e, TABLE, 2..8));
+        // Выделен первый заголовок: его и переименуют первым.
+        let (table, first) = if shelf::lang::is_russian() { (TABLE_RU, 2..16) } else { (TABLE, 2..8) };
+        self.change(tx, |e, _| edit::insert_block(e, table, first));
     }
 
     pub fn divider(&mut self, tx: &mut Tx) {
@@ -216,10 +220,10 @@ impl App {
         let failed = if web {
             tx.open_url_redacted(url).err().map(|e| e.to_string())
         } else {
-            Some("Pona opens only web and email links.".into())
+            Some(tr!("Pona opens only web and email links.").into())
         };
         if let Some(why) = failed {
-            self.library.notice = Some(Notice { title: "Can’t open the link".into(), lines: vec![url.into(), why] });
+            self.library.notice = Some(Notice { title: tr!("Can’t open the link").into(), lines: vec![url.into(), why] });
         }
     }
 
@@ -245,6 +249,11 @@ impl Shell for App {
     const NAME: &'static str = "Pona";
     const NOUN: &'static str = "Note";
     const NEW_DOC: &'static str = "New Note";
+
+    fn own_menu() -> Vec<MenuItem<Self>> {
+        let item = MenuItem::new(tr!("Reading View"), Self::toggle_reading).id("reading").menu("View");
+        vec![item.key_equivalent("cmd+e".parse().expect("сочетание задано верно"))]
+    }
 
     fn theme() -> Theme {
         Theme {

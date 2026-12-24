@@ -114,7 +114,8 @@ impl Currency {
     /// Что печатается перед числом и после него.
     pub fn around(self) -> (&'static str, String) {
         let i = self.info();
-        if i.after { ("", format!("\u{A0}{}", i.sign)) } else { (i.sign, String::new()) }
+        // По-русски знак любой валюты стоит после числа.
+        if i.after || shelf::lang::is_russian() { ("", format!("\u{A0}{}", i.sign)) } else { (i.sign, String::new()) }
     }
 
     /// Числовой формат для Excel и Google.

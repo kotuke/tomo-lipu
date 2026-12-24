@@ -14,6 +14,7 @@ use rune::credentials::Credentials;
 use rune::rune_json::{self, Value};
 
 use super::net::{ApiError, Hosts, agent, escape, finish, unescape};
+use crate::tr;
 
 /// Вместе с окном выбора Google не даёт просить ничего другого.
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
@@ -30,14 +31,14 @@ pub struct Client {
 impl Client {
     /// Разбирает файл, который отдаёт Google Cloud. Ошибка это текст для пользователя.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let v = rune_json::parse_owned(text).map_err(|_| "This isn’t a Google client file.".to_owned())?;
+        let v = rune_json::parse_owned(text).map_err(|_| tr!("This isn’t a Google client file.").to_owned())?;
         if v.get("web").is_some() {
-            return Err("This client is for a website. Create one with the type “Desktop app”.".into());
+            return Err(tr!("This client is for a website. Create one with the type “Desktop app”.").into());
         }
         let field = |key: &str| v.get("installed")?.get(key)?.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         match (field("client_id"), field("client_secret")) {
             (Some(id), Some(secret)) => Ok(Self { id, secret }),
-            _ => Err("This isn’t a Google client file.".into()),
+            _ => Err(tr!("This isn’t a Google client file.").into()),
         }
     }
 }
@@ -95,7 +96,7 @@ pub(super) fn sign_in(ask: &Ask, stop: &Arc<AtomicBool>, browse: impl FnOnce(Str
     };
     let listener = match TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.set_nonblocking(true).map(|()| l)) {
         Ok(l) => l,
-        Err(e) => return Some(Err(format!("Can’t wait for the browser: {e}"))),
+        Err(e) => return Some(Err(tr!("Can’t wait for the browser: {}", e))),
     };
     let port = listener.local_addr().map_or(0, |a| a.port());
     let back = format!("http://127.0.0.1:{port}");
@@ -106,7 +107,7 @@ pub(super) fn sign_in(ask: &Ask, stop: &Arc<AtomicBool>, browse: impl FnOnce(Str
             return None;
         }
         if Instant::now() > deadline {
-            return Some(Err("The sign-in page wasn’t finished in time.".into()));
+            return Some(Err(tr!("The sign-in page wasn’t finished in time.").into()));
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -177,9 +178,9 @@ fn receive(mut stream: TcpStream, state: &str, app: &str) -> Option<Received> {
     let head = String::from_utf8_lossy(&head);
     let answer = parse_return(head.lines().next().unwrap_or_default(), state);
     let (status, title, text) = match &answer {
-        Some(Ok(_)) => ("200 OK", "You’re connected", format!("You can close this page and return to {app}.")),
-        Some(Err(why)) => ("200 OK", "Google wasn’t connected", format!("{why} Return to {app} to try again.")),
-        None => ("404 Not Found", "Nothing here", String::new()),
+        Some(Ok(_)) => ("200 OK", tr!("You’re connected"), tr!("You can close this page and return to {}.", app)),
+        Some(Err(why)) => ("200 OK", tr!("Google wasn’t connected"), format!("{why} {}", tr!("Return to {} to try again.", app))),
+        None => ("404 Not Found", tr!("Nothing here"), String::new()),
     };
     let page = format!(
         "<!doctype html><meta charset=utf-8><title>{title}</title><body style=\"font:16px -apple-system,sans-serif;\
@@ -204,7 +205,7 @@ fn parse_return(line: &str, state: &str) -> Option<Received> {
         return None;
     }
     if let Some(e) = get("error") {
-        let why = if e == "access_denied" { "Access wasn’t allowed.".into() } else { format!("Google answered “{e}”.") };
+        let why = if e == "access_denied" { tr!("Access wasn’t allowed.").into() } else { tr!("Google answered “{}”.", e) };
         return Some(Err(why.chars().filter(|c| !"<>&".contains(*c)).collect()));
     }
     let files = get("picked_file_ids").unwrap_or_default();
@@ -222,22 +223,22 @@ fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<(), Str
         ("redirect_uri", back),
     ];
     let (_, answer) = finish(agent().post(&ask.hosts.token).send_form(form)).map_err(|e| match e {
-        ApiError::Offline => "Can’t reach Google.".to_owned(),
-        _ => "Google didn’t finish the sign-in.".to_owned(),
+        ApiError::Offline => tr!("Can’t reach Google.").to_owned(),
+        _ => tr!("Google didn’t finish the sign-in.").to_owned(),
     })?;
     let text = |key: &str| answer.get(key).and_then(Value::as_str);
     // Человек мог снять галочку с доступом, а без него вход бесполезен.
     if text("scope").is_some_and(|s| !s.split(' ').any(|s| s == SCOPE)) {
-        return Err("Access to files wasn’t allowed.".into());
+        return Err(tr!("Access to files wasn’t allowed.").into());
     }
     if !ask.account.is_empty()
         && let Some(other) = text("access_token").and_then(|t| account(ask, t)).filter(|a| !a.eq_ignore_ascii_case(&ask.account))
     {
-        return Err(format!("You signed in as {other}, but {} is connected to {}. To change the account, sign out of Google first.", ask.app, ask.account));
+        return Err(tr!("You signed in as {}, but {} is connected to {}. To change the account, sign out of Google first.", other, ask.app, ask.account));
     }
     match text("refresh_token") {
-        Some(refresh) => ask.keys.write(refresh).map_err(|e| format!("Can’t save the sign-in to the Keychain: {e}")),
-        None => Err(text("error_description").unwrap_or("Google didn’t finish the sign-in.").to_owned()),
+        Some(refresh) => ask.keys.write(refresh).map_err(|e| tr!("Can’t save the sign-in to the Keychain: {}", e)),
+        None => Err(text("error_description").unwrap_or(tr!("Google didn’t finish the sign-in.")).to_owned()),
     }
 }
 
@@ -300,7 +301,7 @@ mod tests {
         ask.account = "Alex@example.com".into();
         assert!(sign_in(&ask, &stop, browse).unwrap().is_ok());
         google.lock(|g| g.withheld = true);
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Err("Access to files wasn’t allowed.".into())));
+        assert_eq!(sign_in(&ask, &stop, browse), Some(Err(tr!("Access to files wasn’t allowed.").into())));
         ask.client.secret = "wrong".into();
         assert!(matches!(sign_in(&ask, &stop, browse), Some(Err(_))));
         stop.store(true, Ordering::Relaxed);

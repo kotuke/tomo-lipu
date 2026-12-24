@@ -6,8 +6,7 @@
 
 use shelf::Imported;
 use shelf::ooxml::Losses;
-
-use crate::currency::Currency;
+use shelf::tr;
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Value};
@@ -50,7 +49,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     lost.add(OUTSIDE.0, OUTSIDE.1, outside);
     lost.add("cell had line breaks, now spaces.", "cells had line breaks, now spaces.", breaks);
     if let Some(name) = legacy {
-        lost.say(format!("The file isn’t Unicode, so its text was read as {name}. Check that it looks right."));
+        lost.say(tr!("The file isn’t Unicode, so its text was read as {}. Check that it looks right.", name));
     }
     let mut body = Book::new(Sheet::from_cells(cells));
     let mut longest = [0; COLS];
@@ -106,7 +105,7 @@ fn quote(s: &str) -> String {
 fn decode(bytes: &[u8]) -> Result<(String, Option<&'static str>), String> {
     let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = rest.as_chunks().0.iter().map(|b| unit(*b)).collect();
-        String::from_utf16(&units).map_err(|_| "The file isn’t readable text.".to_owned())
+        String::from_utf16(&units).map_err(|_| tr!("The file isn’t readable text.").to_owned())
     };
     match bytes {
         [0xFF, 0xFE, rest @ ..] => return Ok((wide(rest, u16::from_le_bytes)?, None)),
@@ -115,7 +114,7 @@ fn decode(bytes: &[u8]) -> Result<(String, Option<&'static str>), String> {
     }
     let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if body.contains(&0) {
-        return Err("The file isn’t readable text.".into());
+        return Err(tr!("The file isn’t readable text.").into());
     }
     if let Ok(s) = std::str::from_utf8(body) {
         return Ok((s.to_owned(), None));
@@ -221,36 +220,11 @@ fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
     if s.starts_with(['=', '\'']) || s.contains('/') || digits > DIGITS || padded {
         return text();
     }
-    let number = if decimal_comma { with_point(s) } else { None }.or_else(|| scientific(s));
+    let number = if decimal_comma { format::with_point(s) } else { None }.or_else(|| scientific(s));
     let s = number.as_deref().unwrap_or(s);
     match format::parse_input(s) {
         (Value::Text(_) | Value::Empty, _) => text(),
         (_, format) => (s.to_owned(), format),
-    }
-}
-
-/// `1 234,5` это `1234.5`: такие числа пишут программы там, где поля делит точка с запятой.
-fn with_point(s: &str) -> Option<String> {
-    if let Some((amount, c)) = Currency::strip(s) {
-        return Some(with_point(amount)? + c.sign());
-    }
-    let (body, percent) = s.strip_suffix('%').map_or((s, ""), |b| (b.trim_end(), "%"));
-    let (sign, body) = body.strip_prefix('-').map_or(("", body), |b| ("-", b));
-    let (int, frac) = body.split_once(',').map_or((body, None), |(i, f)| (i, Some(f)));
-    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let mut groups = int.split([' ', '\u{A0}', '\u{202F}']);
-    let first = groups.next().filter(|g| number(g))?;
-    let mut whole = first.to_owned();
-    for g in groups {
-        if first.len() > 3 || g.len() != 3 || !number(g) {
-            return None;
-        }
-        whole += g;
-    }
-    match frac {
-        Some(f) if number(f) => Some(format!("{sign}{whole}.{f}{percent}")),
-        Some(_) => None,
-        None => Some(format!("{sign}{whole}{percent}")),
     }
 }
 
@@ -265,6 +239,7 @@ fn scientific(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::currency::Currency;
 
     fn open(bytes: &[u8]) -> (Book, Vec<String>) {
         let one = read(bytes).unwrap().remove(0);

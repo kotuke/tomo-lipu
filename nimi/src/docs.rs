@@ -9,6 +9,7 @@ use rune::rune_json::{Value as Json, json};
 use rune::{Block, Mark, MarkRange, TextEdit};
 use shelf::diff::align;
 use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, escape};
+use shelf::tr;
 
 use crate::text::{Text, block_name, parse_block};
 
@@ -396,17 +397,17 @@ fn read_object(kind: &str, v: &Json) -> (String, String) {
         (format!("{kind}:{}", string(v, id)), if label.is_empty() { spare.to_owned() } else { label.to_owned() })
     };
     match kind {
-        "inlineObjectElement" => named("inlineObjectId", String::new(), "Image"),
-        "footnoteReference" => named("footnoteId", format!("Footnote {}", string(v, "footnoteNumber")), "Footnote"),
-        "horizontalRule" => named("", String::new(), "Horizontal line"),
-        "pageBreak" => named("", String::new(), "Page break"),
-        "columnBreak" => named("", String::new(), "Column break"),
-        "equation" => named("", String::new(), "Equation"),
-        "autoText" => named("type", String::new(), "Page number"),
-        "person" => named("personId", string(v, "personProperties.name"), "Person"),
-        "richLink" => named("richLinkId", string(v, "richLinkProperties.title"), "Link"),
-        "dateElement" => named("dateId", string(v, "dateElementProperties.displayText"), "Date"),
-        _ => named("", String::new(), "Item"),
+        "inlineObjectElement" => named("inlineObjectId", String::new(), tr!("Image")),
+        "footnoteReference" => named("footnoteId", tr!("Footnote {}", string(v, "footnoteNumber")), tr!("Footnote")),
+        "horizontalRule" => named("", String::new(), tr!("Horizontal line")),
+        "pageBreak" => named("", String::new(), tr!("Page break")),
+        "columnBreak" => named("", String::new(), tr!("Column break")),
+        "equation" => named("", String::new(), tr!("Equation")),
+        "autoText" => named("type", String::new(), tr!("Page number")),
+        "person" => named("personId", string(v, "personProperties.name"), tr!("Person")),
+        "richLink" => named("richLinkId", string(v, "richLinkProperties.title"), tr!("Link")),
+        "dateElement" => named("dateId", string(v, "dateElementProperties.displayText"), tr!("Date")),
+        _ => named("", String::new(), tr!("Item")),
     }
 }
 
@@ -446,13 +447,13 @@ fn read_tab(tab: &Json, revision: &str) -> Paper {
                 continue;
             }
             let (id, label) = if let Some(t) = element.get("table") {
-                ("table", format!("Table {} × {}", int(t, "rows"), int(t, "columns")))
+                ("table", tr!("Table {} × {}", int(t, "rows"), int(t, "columns")))
             } else if element.get("tableOfContents").is_some() {
-                ("contents", "Table of contents".into())
+                ("contents", tr!("Table of contents").into())
             } else if element.get("sectionBreak").is_some() {
-                ("section", "Section break".into())
+                ("section", tr!("Section break").into())
             } else {
-                ("other", "Item".into())
+                ("other", tr!("Item").into())
             };
             units.push(Unit::new(Kind::Lock(Item { id: id.into(), label, len })));
             continue;
@@ -470,7 +471,7 @@ fn read_tab(tab: &Json, revision: &str) -> Paper {
                 let suggested = ["suggestedInsertionIds", "suggestedDeletionIds"];
                 if let Some(ids) = suggested.iter().find_map(|k| run.get(k)) {
                     let id = format!("suggestion:{ids}").replace('#', "");
-                    let label = format!("Suggestion: {}", content.replace(['\n', '\u{B}'], " "));
+                    let label = tr!("Suggestion: {}", content.replace(['\n', '\u{B}'], " "));
                     let len = content.encode_utf16().count();
                     units.push(Unit::new(Kind::Object(Item { id, label, len })));
                     continue;
@@ -1010,7 +1011,7 @@ impl Cloud<Text> for Paper {
             .map(|t| {
                 let state = read_tab(t, &revision);
                 let pinned = state.units.iter().any(Unit::is_pinned);
-                let note = "Tables, images and other special items appear as labels. Change them in Google Docs.";
+                let note = tr!("Tables, images and other special items appear as labels. Change them in Google Docs.");
                 Tab {
                     id: string(t, "tabProperties.tabId"),
                     title: string(t, "tabProperties.title"),
@@ -1167,6 +1168,18 @@ mod tests {
         s.text = Text::load(&saved).unwrap();
         assert_eq!(s.push(), Vec::<Json>::new());
         assert_eq!(Paper::load(&parse_owned(&s.base.save().to_string()).unwrap()).unwrap(), s.base);
+    }
+
+    /// Подписи особых элементов переводятся, но сам документ от языка не меняется.
+    #[test]
+    fn labels_follow_the_language_and_nothing_is_sent() {
+        let (_google, mut s) = sample();
+        shelf::lang::in_russian(|| {
+            assert!(s.pull());
+            assert!(s.text.edit.text.contains("Изображение Paint") && s.text.edit.text.contains("\nТаблица 2 × 3\n"), "{}", s.text.edit.text);
+            assert_eq!(s.push(), Vec::<Json>::new());
+        });
+        assert!(s.pull() && s.text.edit.text.contains("Image Paint"));
     }
 
     #[test]

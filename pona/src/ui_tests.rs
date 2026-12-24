@@ -243,3 +243,22 @@ fn a_long_title_never_covers_the_toolbar() {
         check(&ui);
     }
 }
+
+/// Меню и окошки на русском: без перевода отладочная сборка падает.
+#[test]
+fn everything_is_shown_in_russian() {
+    shelf::lang::in_russian(|| {
+        let mut ui = Ui::blank();
+        assert_eq!(ui.0.state.library.doc().title, "Без названия");
+        for menu in ["menu-style", "menu-more", "reading"] {
+            ui.click_key(menu);
+            ui.settle();
+            ui.key(Key::Escape);
+            ui.settle();
+        }
+        ui.click_key("menu-more");
+        ui.settle();
+        ui.click_key("item-Move to Trash…");
+        ui.settle();
+    });
+}

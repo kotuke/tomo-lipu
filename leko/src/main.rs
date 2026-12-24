@@ -23,6 +23,7 @@ fn window() -> rune::App<App> {
 
 fn main() {
     if rune::single_instance("app.leko.Leko") {
+        shelf::lang::init();
         shelf::restore(window().init(App::open)).run();
     }
 }

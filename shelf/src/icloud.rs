@@ -21,6 +21,7 @@ use crate::google::{Side, Status, wake};
 use crate::library::{Body, Foreign, Imported, Library, Notice};
 use crate::ooxml::Losses;
 use crate::shell::file_name;
+use crate::tr;
 
 /// Как раздел называется в окне.
 pub const NAME: &str = "iCloud";
@@ -283,10 +284,10 @@ impl Icloud {
 fn said(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::PermissionDenied => {
-            "macOS doesn’t let this app read iCloud Drive. Allow it in System Settings, Privacy & Security, Files & Folders.".into()
+            tr!("macOS doesn’t let this app read iCloud Drive. Allow it in System Settings, Privacy & Security, Files & Folders.").into()
         }
-        io::ErrorKind::TimedOut => "The file didn’t download from iCloud. Check the internet connection.".into(),
-        io::ErrorKind::StorageFull => "The disk is full.".into(),
+        io::ErrorKind::TimedOut => tr!("The file didn’t download from iCloud. Check the internet connection.").into(),
+        io::ErrorKind::StorageFull => tr!("The disk is full.").into(),
         _ => e.to_string(),
     }
 }
@@ -317,7 +318,7 @@ fn list(base: &Path, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) 
             // Без корня показывать нечего, а недоступная папка внутри остальным не мешает.
             Err(e) if folder == DRIVE => {
                 return Err(match e.kind() {
-                    io::ErrorKind::NotFound => "iCloud Drive is turned off on this Mac. Turn it on in System Settings, Apple Account, iCloud.".into(),
+                    io::ErrorKind::NotFound => tr!("iCloud Drive is turned off on this Mac. Turn it on in System Settings, Apple Account, iCloud.").into(),
                     _ => said(&e),
                 });
             }
@@ -393,7 +394,7 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     if stamp.hash != s.old.hash {
         return Err(Fail::Changed);
     }
-    let body = B::load(&s.body).ok_or_else(|| Fail::Refused("The document can’t be read back.".into()))?;
+    let body = B::load(&s.body).ok_or_else(|| Fail::Refused(tr!("The document can’t be read back.").into()))?;
     let new = body.update(bytes.clone(), &s.place).map_err(Fail::Refused)?;
     if new == bytes {
         return Ok(stamp);
@@ -401,7 +402,7 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     // Перечитываем то, что получилось: в файл попадает только то, что видно в окне.
     let back = B::import(new.clone()).map_err(Fail::Refused)?.into_iter().find(|d| d.place == s.place);
     if !body.is_same(&back.map(|d| d.body).unwrap_or_default()) {
-        return Err(Fail::Refused("This change can’t be saved in this file without damaging it.".into()));
+        return Err(Fail::Refused(tr!("This change can’t be saved in this file without damaging it.").into()));
     }
     if !s.kept {
         let name = s.file.file_name().unwrap_or_default().to_string_lossy();
@@ -444,7 +445,7 @@ fn rename(from: &Path, title: &str) -> Result<String, String> {
     let old = from.file_name().unwrap_or_default().to_string_lossy();
     // Для macOS `a.md` и `A.md` это один файл, и такое переименование законно.
     if to.exists() && old.to_lowercase() != name.to_lowercase() {
-        return Err(format!("There is already a file named “{name}” in this folder."));
+        return Err(tr!("There is already a file named “{}” in this folder.", name));
     }
     fs::rename(from, &to).map_err(|e| said(&e))?;
     Ok(name)
@@ -470,11 +471,11 @@ fn convert(file: &Path, f: Foreign, ext: &str) -> Result<Vec<u8>, String> {
     let _ = fs::remove_dir_all(&folder);
     made.map_err(|why| {
         if why.contains("-1743") {
-            format!("Allow this app to control {} in System Settings, Privacy & Security, Automation. Then open the file again.", f.app)
+            tr!("Allow this app to control {} in System Settings, Privacy & Security, Automation. Then open the file again.", f.app)
         } else if why.contains("Unable to find application") || why.contains("-1728") && why.contains("application id") {
-            format!("Only {0} can read this file. Install {0} from the App Store and open the file again.", f.app)
+            tr!("Only {0} can read this file. Install {0} from the App Store and open the file again.", f.app)
         } else if why.contains("-1712") {
-            format!("{0} didn’t answer. If macOS asks whether this app may control {0}, allow it. Then open the file again.", f.app)
+            tr!("{0} didn’t answer. If macOS asks whether this app may control {0}, allow it. Then open the file again.", f.app)
         } else {
             // `osascript` начинает с места в тексте команды, пользователю оно ни о чём не говорит.
             why.split_once("execution error: ").map_or(why.as_str(), |(_, e)| e).to_owned()
@@ -487,6 +488,7 @@ fn convert(file: &Path, f: Foreign, ext: &str) -> Result<Vec<u8>, String> {
 /// открыть файл: иначе он остался бы открытым.
 fn script(f: Foreign) -> String {
     let (id, format) = (f.bundle, f.format);
+    let failed = tr!("{} didn’t open the file.", f.app);
     // Иначе первым листом стало бы оглавление, которое Numbers добавляет от себя.
     let options = if f.app == "Numbers" { " with properties {exclude summary worksheet:true}" } else { "" };
     format!(
@@ -508,7 +510,7 @@ fn script(f: Foreign) -> String {
 				if found is not missing value then exit repeat
 				delay 0.25
 			end repeat
-			if found is missing value then error "{app} didn’t open the file."
+			if found is missing value then error "{failed}"
 			try
 				export found to (POSIX file target) as {format}{options}
 			on error why number n
@@ -519,8 +521,7 @@ fn script(f: Foreign) -> String {
 			if not wasRunning and (count documents) is 0 then quit
 		end tell
 	end timeout
-end run"#,
-        app = f.app
+end run"#
     )
 }
 
@@ -652,7 +653,7 @@ impl<B: Body> Library<B> {
                     Err(why) => {
                         // О неудаче говорим один раз, а не при каждом обновлении.
                         if was.is_none() {
-                            self.notice = notice("Can’t open iCloud", why.clone());
+                            self.notice = notice(tr!("Can’t open iCloud"), why.clone());
                         }
                         c.trouble = Some(why);
                     }
@@ -668,7 +669,7 @@ impl<B: Body> Library<B> {
                 c.opening.retain(|p| *p != path);
                 match got {
                     Ok(found) => c.arrived.push(Arrival::Opened { path, copy, found }),
-                    Err(why) => self.notice = notice("Can’t open the file", why),
+                    Err(why) => self.notice = notice(tr!("Can’t open the file"), why),
                 }
                 true
             }
@@ -744,7 +745,7 @@ impl<B: Body> Library<B> {
                     }
                     Err(why) => {
                         d.title.clone_from(&l.name);
-                        self.notice = notice("Can’t rename the file", why);
+                        self.notice = notice(tr!("Can’t rename the file"), why);
                     }
                 }
                 d.dirty = true;
@@ -798,13 +799,13 @@ impl<B: Body> Library<B> {
         let app = B::copy_format(&extension(&path)).or(B::FOREIGN.map(|f| f.app)).unwrap_or_default();
         if copy {
             if !lines.is_empty() {
-                lines.insert(0, "What’s different in the copy:".into());
+                lines.insert(0, tr!("What’s different in the copy:").into());
             }
-            lines.insert(0, format!("Edits stay in this copy on your Mac. The {app} file in iCloud doesn’t change."));
-            self.notice = Some(Notice { title: "Opened as a copy".into(), lines });
+            lines.insert(0, tr!("Edits stay in this copy on your Mac. The {} file in iCloud doesn’t change.", app));
+            self.notice = Some(Notice { title: tr!("Opened as a copy").into(), lines });
         } else if !lines.is_empty() {
-            lines.insert(0, "They stay in the file when you save.".into());
-            self.notice = Some(Notice { title: "Some things aren’t shown here".into(), lines });
+            lines.insert(0, tr!("They stay in the file when you save.").into());
+            self.notice = Some(Notice { title: tr!("Some things aren’t shown here").into(), lines });
         }
     }
 
@@ -981,12 +982,12 @@ impl<B: Body> Library<B> {
         let act = |text: &str| Some(Status { text: text.into(), bad: true, more: true });
         let ahead = l.clean != Some(d.seen);
         match &l.trouble {
-            _ if l.held.is_some() => act("Choose which changes to keep"),
-            _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act("Change isn’t in iCloud"),
-            Some(Trouble::Missing | Trouble::NoPlace) => act("Not found in iCloud"),
-            Some(Trouble::Disk(_)) => act("Can’t reach the file"),
-            None if ahead => calm("Saving to iCloud…"),
-            None => calm("Saved in iCloud"),
+            _ if l.held.is_some() => act(tr!("Choose which changes to keep")),
+            _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act(tr!("Change isn’t in iCloud")),
+            Some(Trouble::Missing | Trouble::NoPlace) => act(tr!("Not found in iCloud")),
+            Some(Trouble::Disk(_)) => act(tr!("Can’t reach the file")),
+            None if ahead => calm(tr!("Saving to iCloud…")),
+            None => calm(tr!("Saved in iCloud")),
         }
     }
 
@@ -998,23 +999,23 @@ impl<B: Body> Library<B> {
             l.asking = true;
             return;
         }
-        const KEPT: &str = "Your version is safe on this Mac.";
+        let kept = tr!("Your version is safe on this Mac.");
         if let Some((_, why)) = l.refused.as_ref().filter(|(r, _)| *r == seen) {
-            let title = "This change can’t be saved to iCloud";
-            let lines = vec![why.clone(), format!("{KEPT} Undo the change, or export the document as a new file.")];
+            let title = tr!("This change can’t be saved to iCloud");
+            let lines = vec![why.clone(), format!("{kept} {}", tr!("Undo the change, or export the document as a new file."))];
             self.notice = Some(Notice { title: title.into(), lines });
             return;
         }
         let (title, line) = match &l.trouble {
             Some(Trouble::Missing) => {
-                ("Not found in iCloud", format!("The file “{}” was moved, renamed or deleted. {KEPT}", stem(&l.path)))
+                (tr!("Not found in iCloud"), tr!("The file “{}” was moved, renamed or deleted.", stem(&l.path)))
             }
-            Some(Trouble::NoPlace) => ("Not found in iCloud", format!("The sheet “{}” is no longer in the file. {KEPT}", l.place)),
-            Some(Trouble::Disk(why)) => ("Can’t reach the file", format!("{why} {KEPT}")),
+            Some(Trouble::NoPlace) => (tr!("Not found in iCloud"), tr!("The sheet “{}” is no longer in the file.", l.place)),
+            Some(Trouble::Disk(why)) => (tr!("Can’t reach the file"), why.clone()),
             None => return,
         };
         l.next = 0.0;
-        self.notice = notice(title, line);
+        self.notice = notice(title, format!("{line} {kept}"));
     }
 }
 

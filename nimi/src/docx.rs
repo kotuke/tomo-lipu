@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use rune::{Block, Mark, MarkRange, TextEdit};
 use shelf::Imported;
 use shelf::ooxml::{self, Child, Losses, Node, Package, Part, RELS, RelMap, esc, hex_color};
+use shelf::tr;
 
 use crate::text::Text;
 
@@ -627,7 +628,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Text>>, String> {
 
 fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {
     let main = pkg.main()?;
-    let root = pkg.part(&main)?.filter(|n| n.name == "document").ok_or("The file isn’t a Word document.")?;
+    let root = pkg.part(&main)?.filter(|n| n.name == "document").ok_or(tr!("The file isn’t a Word document."))?;
     let rels = pkg.rels(&main)?;
     let mut part = |kind: &str| match rels.iter().find(|r| r.kind == kind && !r.external) {
         Some(r) => pkg.part(&r.target),
@@ -658,7 +659,7 @@ fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {
         marks: Vec::new(),
         units: units.then(Vec::new),
     };
-    im.body(root.child("body").ok_or("The document has no text.")?);
+    im.body(root.child("body").ok_or(tr!("The document has no text."))?);
     Ok(im)
 }
 

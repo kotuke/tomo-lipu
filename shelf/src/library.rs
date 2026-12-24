@@ -16,6 +16,7 @@ use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
 use crate::icloud::{FileLink, Icloud, extension};
 use crate::ooxml::Losses;
+use crate::tr;
 use crate::updates::Updates;
 
 const VERSION: i64 = 1;
@@ -360,11 +361,10 @@ impl<B: Body> Library<B> {
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => docs = samples(),
-            Err(e) => problem = Some(format!("Can’t open library: {e}")),
+            Err(e) => problem = Some(tr!("Can’t open library: {}", e)),
         }
         if unreadable > 0 {
-            let files = if unreadable == 1 { "file" } else { "files" };
-            problem = Some(format!("Can’t read {unreadable} {files}"));
+            problem = Some(if unreadable == 1 { tr!("Can’t read 1 file").into() } else { tr!("Can’t read {} files", unreadable) });
         }
         docs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
         let mut lib = Self::new(docs);
@@ -391,7 +391,7 @@ impl<B: Body> Library<B> {
         let Some(folder) = &self.folder else { return };
         let names: String = self.hidden_offers.iter().map(|o| format!("{}\n", o.name())).collect();
         if let Err(e) = write_state(folder, &names) {
-            self.problem = Some(format!("Can’t save: {e}"));
+            self.problem = Some(tr!("Can’t save: {}", e));
         }
     }
 
@@ -421,7 +421,7 @@ impl<B: Body> Library<B> {
 
     fn never_empty(&mut self, now: i64) {
         if self.docs.is_empty() {
-            let mut doc = Doc::new(self.free_id(now), "Untitled", now, B::default());
+            let mut doc = Doc::new(self.free_id(now), tr!("Untitled"), now, B::default());
             // Пустая замена не стоит файла, пока в ней ничего не написали.
             doc.dirty = false;
             self.docs.push(doc);
@@ -431,7 +431,7 @@ impl<B: Body> Library<B> {
     /// Новый пустой документ в начале списка. Становится текущим.
     pub fn add(&mut self, now: i64) {
         let title = (1..)
-            .map(|n| if n == 1 { "Untitled".to_owned() } else { format!("Untitled {n}") })
+            .map(|n| if n == 1 { tr!("Untitled").to_owned() } else { format!("{} {n}", tr!("Untitled")) })
             .find(|t| self.docs.iter().all(|d| d.title != *t))
             .unwrap_or_default();
         self.insert(title, B::default(), now);
@@ -470,9 +470,9 @@ impl<B: Body> Library<B> {
             }
         }
         let title = match (failed.len(), opened) {
-            (0, _) => "Some things didn’t carry over",
-            (1, _) => "Can’t open the file",
-            _ => "Can’t open some files",
+            (0, _) => tr!("Some things didn’t carry over"),
+            (1, _) => tr!("Can’t open the file"),
+            _ => tr!("Can’t open some files"),
         };
         failed.append(&mut notes.into_notes());
         if !failed.is_empty() {
@@ -603,12 +603,12 @@ impl<B: Body> Library<B> {
         if let Some(c) = &mut self.icloud {
             c.keep();
         }
-        const FAILED: &str = "Can’t save";
-        let ours = self.problem.as_ref().is_some_and(|p| p.starts_with(FAILED));
+        let failure = tr!("Can’t save");
+        let ours = self.problem.as_ref().is_some_and(|p| p.starts_with(failure));
         let next = match failed {
             Some(e) => {
                 self.due = Some(t + RETRY);
-                Some(format!("{FAILED}: {e}"))
+                Some(format!("{failure}: {e}"))
             }
             None if ours => None,
             None => return false,
@@ -691,9 +691,9 @@ pub(crate) mod tests {
                 place: s.chars().take(1).collect(),
                 body: Self(s.into()),
                 notes: {
-                    let mut lost = Losses::default();
-                    lost.add("sign was lost.", "signs were lost.", s.matches('!').count());
-                    lost
+                    let mut l = Losses::default();
+                    l.add("sign was lost.", "signs were lost.", s.matches('!').count());
+                    l
                 },
             };
             Ok(text.split('|').map(doc).collect())

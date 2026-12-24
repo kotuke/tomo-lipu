@@ -104,6 +104,8 @@ def run(app, folder, events, args, google=False):
             "SHELF_ICLOUD": str(home / "icloud"),
             # Сервера обновлений на этом порту нет, поэтому кнопка обновления в кадре не появится.
             "SHELF_UPDATE_PORT": "1",
+            # README английский, а macOS может быть на другом языке.
+            "SHELF_LANG": "en",
         }
         if google:
             env["SHELF_GOOGLE_PORT"] = str(GOOGLE_PORT)

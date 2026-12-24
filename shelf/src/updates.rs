@@ -16,6 +16,7 @@ use rune::rune_json;
 use rune::{Tx, WakeKey};
 
 use crate::google::wake;
+use crate::tr;
 
 const SITE: &str = "https://github.com/kotuke/tomo-lipu";
 const TEAM: &str = "88VB25X5UW";
@@ -185,7 +186,7 @@ impl Updates {
         let (State::Ready(_, new), Some(s)) = (&self.state, &self.source) else { return };
         self.state = match swap(&s.app, new, &s.dir.join("old.app")) {
             Ok(()) => State::Installed,
-            Err(e) => State::Failed(format!("Can’t replace {} in {}: {e}", s.name, parent(&s.app).display())),
+            Err(e) => State::Failed(tr!("Can’t replace {} in {}: {}", s.name, parent(&s.app).display(), e)),
         };
     }
 }
@@ -224,12 +225,12 @@ impl Source {
         let current = version_of(&self.app).map_err(State::Failed)?;
         let web = agent(&self.site);
         let text = get(&web, &format!("{}/releases/latest/download/update.json", self.site))
-            .and_then(|mut b| b.with_config().limit(1 << 16).read_to_string().map_err(|_| OFFLINE.to_owned()))
+            .and_then(|mut b| b.with_config().limit(1 << 16).read_to_string().map_err(|_| offline()))
             .map_err(State::Failed)?;
         let version = rune_json::parse_owned(&text)
             .ok()
             .and_then(|v| Version::parse(v.get("version")?.as_str()?))
-            .ok_or_else(|| State::Failed("The list of versions makes no sense. Try again later.".into()))?;
+            .ok_or_else(|| State::Failed(tr!("The list of versions makes no sense. Try again later.").into()))?;
         if version <= current {
             return Ok(State::Latest);
         }
@@ -248,7 +249,7 @@ impl Source {
         let body = get(web, &format!("{}/releases/download/v{version}/{}.zip", self.site, self.name))?;
         let mut from = body.into_with_config().limit(LARGEST).reader();
         let mut to = fs::File::create(&zip).map_err(said)?;
-        io::copy(&mut from, &mut to).map_err(|_| OFFLINE.to_owned())?;
+        io::copy(&mut from, &mut to).map_err(|_| offline())?;
         drop(to);
         let out = self.dir.join("new");
         run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&out))?;
@@ -256,16 +257,18 @@ impl Source {
         let app = out.join(format!("{}.app", self.name));
         // Ссылка вместо папки прошла бы проверку подписи, а потом могла бы указать на другое.
         if !fs::symlink_metadata(&app).is_ok_and(|m| m.is_dir()) || verify(&app, self.name).is_err() {
-            return Err("The downloaded update isn’t signed by its developer, so it wasn’t installed.".into());
+            return Err(tr!("The downloaded update isn’t signed by its developer, so it wasn’t installed.").into());
         }
         if version_of(&app)? != version {
-            return Err("The downloaded update is a different version, so it wasn’t installed.".into());
+            return Err(tr!("The downloaded update is a different version, so it wasn’t installed.").into());
         }
         Ok(app)
     }
 }
 
-const OFFLINE: &str = "Can’t reach the server with updates. Check the connection and try again.";
+fn offline() -> String {
+    tr!("Can’t reach the server with updates. Check the connection and try again.").to_owned()
+}
 
 fn agent(site: &str) -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -279,7 +282,7 @@ fn agent(site: &str) -> ureq::Agent {
 }
 
 fn get(web: &ureq::Agent, url: &str) -> Result<ureq::Body, String> {
-    web.get(url).call().map(|r| r.into_body()).map_err(|_| OFFLINE.to_owned())
+    web.get(url).call().map(|r| r.into_body()).map_err(|_| offline())
 }
 
 fn bundle_id(name: &str) -> String {
@@ -311,7 +314,7 @@ fn version_of(app: &Path) -> Result<Version, String> {
     let text = run(Command::new("/usr/bin/plutil")
         .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
         .arg(app.join("Contents/Info.plist")))?;
-    Version::parse(&text).ok_or_else(|| format!("“{text}” isn’t a version."))
+    Version::parse(&text).ok_or_else(|| tr!("“{}” isn’t a version.", text))
 }
 
 /// Старое уходит в `old`, новое встаёт на его место. Если не встало, старое возвращается.

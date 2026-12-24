@@ -163,9 +163,9 @@ fn what_nimi_does_not_show_cannot_be_lost() {
     let f = file(&[HEAD, &pictured, TABLE, LAST].concat());
     let out = edit(&f, |e| replace(e, "Caption", "Label")).unwrap();
     assert!(body(&out).contains(PICTURE), "картинка рядом с правкой остаётся");
-    assert_eq!(edit(&f, |e| replace(e, "Caption\n", "")).unwrap_err(), HIDDEN);
-    assert_eq!(edit(&f, |e| replace(e, "a | b", "a | x")).unwrap_err(), LOCKED);
-    assert_eq!(edit(&f, |e| replace(e, "a | b\n", "")).unwrap_err(), LOCKED);
+    assert_eq!(edit(&f, |e| replace(e, "Caption\n", "")).unwrap_err(), hidden());
+    assert_eq!(edit(&f, |e| replace(e, "a | b", "a | x")).unwrap_err(), locked());
+    assert_eq!(edit(&f, |e| replace(e, "a | b\n", "")).unwrap_err(), locked());
     edit(&f, |e| replace(e, "Caption", "Caption\nbetween")).unwrap();
     edit(&f, |e| replace(e, "\nEnd", "\nabove\nEnd")).unwrap();
     let field = r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;

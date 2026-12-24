@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 
 use shelf::Imported;
 use shelf::ooxml::{self, Losses, Node, Package, Part, RELS, Rel, esc, hex_color};
+use shelf::tr;
 
 use crate::currency::Currency;
 use crate::format::{self, Format};
@@ -155,7 +156,7 @@ fn clock(days: f64, date: bool, elapsed: bool) -> String {
     let total = (days * 86_400.0).round();
     let (day, secs) = ((total / 86_400.0).floor(), total.rem_euclid(86_400.0) as u64);
     let hours = secs / 3600 + if elapsed { day.max(0.0) as u64 * 24 } else { 0 };
-    let mut out = if date { format::number(day, Format::Date) + " " } else { String::new() };
+    let mut out = if date { format::date(day).unwrap_or_default() + " " } else { String::new() };
     let _ = write!(out, "{hours}:{:02}", secs / 60 % 60);
     if secs % 60 != 0 {
         let _ = write!(out, ":{:02}", secs % 60);
@@ -394,7 +395,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
         out.truncate(1);
     }
     let one = out.len() == 1;
-    let first = out.first_mut().ok_or("There are no sheets to open in this file.")?;
+    let first = out.first_mut().ok_or(tr!("There are no sheets to open in this file."))?;
     if one {
         first.name = None;
     }
@@ -422,7 +423,7 @@ impl Opened {
         let mut pkg = Package::open(bytes)?;
         let ours = saved_by(&mut pkg)?.is_some_and(|(_, _, app)| app == APP);
         let main = pkg.main()?;
-        let book = pkg.part(&main)?.filter(|n| n.name == "workbook").ok_or("The file isn’t an Excel workbook.")?;
+        let book = pkg.part(&main)?.filter(|n| n.name == "workbook").ok_or(tr!("The file isn’t an Excel workbook."))?;
         let rels = pkg.rels(&main)?;
         let mut part = |kind: &str| match rels.iter().find(|r| r.kind == kind && !r.external) {
             Some(r) => pkg.part(&r.target),
@@ -469,7 +470,7 @@ fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, Strin
 }
 
 fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Losses), String> {
-    let xml = pkg.text(path)?.ok_or("A sheet is missing from the file.")?;
+    let xml = pkg.text(path)?.ok_or(tr!("A sheet is missing from the file."))?;
     let mut outside = 0;
     // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
     let root = ooxml::parse_skipping(&xml, &mut |n, skipped| {
@@ -930,7 +931,7 @@ fn content(value: &Value, input: &str, format: Format, since_1904: bool) -> (&'s
     }
     match (value, formula) {
         (Value::Text(t), None) => text(t),
-        (Value::Num(n), None) if format == Format::Date && to_serial(*n).is_none() => text(&format::number(*n, format)),
+        (Value::Num(n), None) if format == Format::Date && to_serial(*n).is_none() => text(&format::date(*n).unwrap_or_default()),
         (v, f) => {
             let f = f.map_or(String::new(), |f| format!("<f>{}</f>", esc(&f)));
             let (kind, v) = result(v, format, since_1904);

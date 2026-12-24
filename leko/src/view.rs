@@ -1,7 +1,7 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
 use shelf::ui::{self, dropdown, font, gap, hairline, ink, muted, red, swatch_button, white};
-use shelf::{Shell, icons as ic};
+use shelf::{Shell, icons as ic, tr};
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, Cx, El, Icon, Tx, col, el, row, text, text_input};
 
@@ -108,7 +108,7 @@ fn formula_bar(s: &App) -> El {
             .single_line()
             .grow(1.0)
             .min_w(0.0)
-            .label("Formula")
+            .label(tr!("Formula"))
             .caret(accent(), accent().alpha(0.25))
             .on_edit(|s: &mut App| &mut s.field)
             .on_input_key(App::field_key)
@@ -326,7 +326,7 @@ fn cell_editor(s: &App, p: Pos) -> El {
                 .single_line()
                 .grow(1.0)
                 .min_w(0.0)
-                .label("Cell")
+                .label(tr!("Cell"))
                 .caret(accent(), accent().alpha(0.25))
                 .on_edit(|s: &mut App| &mut s.field)
                 .on_input_key(App::field_key)
@@ -361,7 +361,7 @@ fn menu(s: &App) -> Option<El> {
             for f in formats {
                 let on = f.name() == st.format.name();
                 let name = match f {
-                    Format::Currency(c) => format!("{} ({})", c.name(), c.sign()),
+                    Format::Currency(c) => format!("{} ({})", shelf::lang::t(c.name()), c.sign()),
                     f => f.name().into(),
                 };
                 list = list.child(menu_item(&name, on, None, move |s, tx| s.restyle(tx, |st| st.format = f)));

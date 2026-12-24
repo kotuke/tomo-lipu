@@ -5,6 +5,7 @@ use rune::{Block, Color, Cx, El, Icon, Mark, RichStyle, Span, Tx, col, el, text_
 use shelf::ui::{self, dropdown, font, gap, ink, muted, swatch_button, white};
 use shelf::words::{counts, grouped};
 use shelf::{Shell, icons as ic};
+use shelf::tr;
 
 use crate::state::*;
 
@@ -118,8 +119,8 @@ fn page(s: &App) -> El {
         .key(EDITOR)
         .w_full()
         .min_h(PAGE_H - 2.0 * 72.0)
-        .label("Document")
-        .placeholder("Start writing…", muted())
+        .label(tr!("Document"))
+        .placeholder(tr!("Start writing…"), muted())
         .caret(accent(), accent().alpha(0.22))
         .rich_style(rich)
         .pill_colors(Color::srgb(0xE1EEFC), Some(Color::srgb(0x1F5FB8)))
@@ -152,7 +153,7 @@ fn stats(s: &App) -> El {
     let e = s.edit();
     let picked = e.selected();
     let (words, chars, minutes) = counts(if picked.is_empty() { &e.text } else { picked });
-    let read = if words == 0 { "0 min".into() } else { format!("{minutes} min") };
+    let read = tr!("{} min", if words == 0 { 0 } else { minutes });
     ui::pill([("Words", grouped(words)), ("Characters", grouped(chars)), ("Reading", read)])
 }
 

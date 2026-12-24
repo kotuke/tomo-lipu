@@ -7,6 +7,7 @@ use rune::TextEdit;
 use rune::rune_json::{Value, json};
 use shelf::google::Local;
 use shelf::{Body, Imported};
+use shelf::tr;
 
 use crate::scan::Scan;
 
@@ -71,7 +72,7 @@ impl Body for Note {
     const FORMAT: &'static str = "Markdown Document";
 
     fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
-        let text = String::from_utf8(bytes).map_err(|_| "The file isn’t UTF-8 text.")?;
+        let text = String::from_utf8(bytes).map_err(|_| tr!("The file isn’t UTF-8 text."))?;
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text).replace("\r\n", "\n").replace('\r', "\n");
         Ok(vec![Imported { name: None, place: String::new(), body: Self::new(&text), notes: Default::default() }])
     }
@@ -81,7 +82,7 @@ impl Body for Note {
     }
 
     fn update(&self, original: Vec<u8>, _place: &str) -> Result<Vec<u8>, String> {
-        let was = String::from_utf8(original).map_err(|_| "The file isn’t UTF-8 text.")?;
+        let was = String::from_utf8(original).map_err(|_| tr!("The file isn’t UTF-8 text."))?;
         // Метка порядка байтов и концы строк остаются такими, какими были в файле.
         let mark = if was.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
         let count = |s: &str| was.matches(s).count();

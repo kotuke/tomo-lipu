@@ -7,6 +7,7 @@ use rune::rune_json::{self, Value};
 use ureq::http::{Method, Request};
 
 use super::auth::{Client, Keys};
+use crate::tr;
 
 /// Больше такого ответа таблица или документ не дают, а память бережём.
 const LARGEST: u64 = 64 << 20;
@@ -210,7 +211,7 @@ fn check(status: u16, answer: Value) -> Result<Value, ApiError> {
         // Квоту Drive сообщает через 403, а не 429.
         403 if said.to_lowercase().contains("rate limit") || said.to_lowercase().contains("quota") => ApiError::Busy,
         403 => ApiError::Denied(said),
-        _ if said.is_empty() => ApiError::Refused(format!("Error {status}")),
+        _ if said.is_empty() => ApiError::Refused(tr!("Error {}", status)),
         _ => ApiError::Refused(said),
     })
 }
