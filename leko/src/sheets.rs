@@ -416,7 +416,6 @@ impl Grid {
 
 impl Cloud<Book> for Grid {
     const MIME: &'static str = "application/vnd.google-apps.spreadsheet";
-    const SCOPE: &'static str = "https://www.googleapis.com/auth/spreadsheets";
     const PRODUCT: &'static str = "Google Sheets";
 
     fn save(&self) -> Json {

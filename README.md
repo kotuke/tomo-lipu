@@ -46,10 +46,10 @@ files aren't supported.
 - **iCloud Drive.** Your folders appear in the sidebar. Edits go into the same
   file, and its original version stays in
   `~/Library/Application Support/<app>/Originals`.
-- **Google Docs and Google Sheets.** Your Google Drive folders and the files
-  shared with you appear in the sidebar too. Edits sync both ways, and those
-  made offline are sent later. If the same place was changed here and
-  in Google, the app asks which version to keep.
+- **Google Docs and Google Sheets.** Choose files in Google's own window, and
+  they appear in the sidebar. The apps can't see the rest of your Drive. Edits
+  sync both ways, and those made offline are sent later. If the same place was
+  changed here and in Google, the app asks which version to keep.
   Sign-in is [limited to test users](#google) for now.
 - **Leaves the rest of the file alone.** In Word and Excel files opened from
   iCloud Drive, only what you edited changes. If an edit would damage something
@@ -58,7 +58,7 @@ files aren't supported.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/features-dark.png">
-  <img src="docs/images/features-light.png" alt="iCloud and Google Drive folders in Nimi's sidebar, the number format menu in Leko, Markdown signs at the caret and a table in Pona's reading view">
+  <img src="docs/images/features-light.png" alt="iCloud folders and Google Drive files in Nimi's sidebar, the number format menu in Leko, Markdown signs at the caret and a table in Pona's reading view">
 </picture>
 
 ## <img src="docs/images/icon-nimi.png" alt="" width="32" height="32" align="top"> Nimi
@@ -68,7 +68,7 @@ A word count and the reading time are always in view.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/nimi-dark.png">
-  <img src="docs/images/nimi-light.png" alt="Nimi: a document with headings and lists, iCloud and Google Drive folders in the sidebar">
+  <img src="docs/images/nimi-light.png" alt="Nimi: a document with headings and lists, iCloud folders and Google Drive files in the sidebar">
 </picture>
 
 ## <img src="docs/images/icon-leko.png" alt="" width="32" height="32" align="top"> Leko
@@ -121,9 +121,12 @@ downloads new versions itself and installs them when you quit or click
 
 ## Google
 
-Nimi edits Google Docs and Leko edits Google Sheets. Choose File → **Connect Google…**
-to sign in. Google hasn't verified the apps yet, so only accounts on the test user
-list can sign in.
+Nimi edits Google Docs and Leko edits Google Sheets. Choose File → **Open from Google
+Drive…**, sign in and pick your files. The apps get access only to the files you pick
+and the ones they create ([`drive.file`](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)).
+The [privacy policy](https://kotuke.ru/tomo-lipu/en/privacy/) says what happens to them.
+
+Google hasn't verified the apps yet, so only accounts on the test user list can sign in.
 
 ## Build
 
@@ -138,6 +141,7 @@ cargo test --workspace
 About shows and which tells a new version from an old one. Without a Developer ID
 certificate the apps are signed locally and don't update themselves. Google needs
 your own OAuth key of the Desktop type in `google-client.json`, which Git ignores.
+Its project needs the Drive, Docs, Sheets and Picker APIs turned on.
 
 `fake-google` is a stand-in for Google that runs on your Mac; `SHELF_GOOGLE_PORT`
 sets its port in the apps. `LEKO_LIBRARY`, `NIMI_LIBRARY` and `PONA_LIBRARY` replace

@@ -1,6 +1,8 @@
 //! Вход в Google через браузер: код приходит на адрес этого компьютера (RFC 8252) и защищён PKCE.
 //!
-//! Просим доступ к своему виду документов и к списку файлов на Диске, но не к содержимому остальных.
+//! Просим доступ только к тем файлам, которые человек выбрал в окне Google или создал из приложения.
+//! Остального Диска, даже названий файлов, приложение не видит. Окно выбора открывается той же
+//! страницей входа: <https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker>.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,8 +15,8 @@ use rune::rune_json::{self, Value};
 
 use super::net::{ApiError, Hosts, agent, escape, finish, unescape};
 
-/// Имена и папки файлов: без этого не построить дерево и не переименовать файл.
-const LISTING: &str = "https://www.googleapis.com/auth/drive.metadata";
+/// Вместе с окном выбора Google не даёт просить ничего другого.
+const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 /// Столько ждём, пока человек разберётся со страницей входа.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 
@@ -72,13 +74,21 @@ pub(super) struct Ask {
     pub client: Client,
     pub keys: Keys,
     pub app: &'static str,
-    /// Доступ к документам приложения.
-    pub scope: &'static str,
+    /// Подключённый аккаунт, если он уже есть. Файлы из другого не подошли бы к документам на полке.
+    pub account: String,
+    pub pick: Option<Pick>,
 }
 
-/// Открывает страницу входа через `browse` и ждёт ответа.
+/// Окно выбора файлов после входа.
+pub(super) struct Pick {
+    pub mime: &'static str,
+    /// Показать только эти файлы. Пусто, если любые.
+    pub files: Vec<String>,
+}
+
+/// Открывает страницу входа через `browse` и ждёт ответа. Отдаёт выбранные файлы.
 /// `None`, если вход отменили из приложения.
-pub(super) fn sign_in(ask: &Ask, stop: &Arc<AtomicBool>, browse: impl FnOnce(String)) -> Option<Result<(), String>> {
+pub(super) fn sign_in(ask: &Ask, stop: &Arc<AtomicBool>, browse: impl FnOnce(String)) -> Option<Result<Vec<String>, String>> {
     let (verifier, state) = match (secret(), secret()) {
         (Ok(v), Ok(s)) => (v, s),
         (Err(e), _) | (_, Err(e)) => return Some(Err(e)),
@@ -107,7 +117,7 @@ pub(super) fn sign_in(ask: &Ask, stop: &Arc<AtomicBool>, browse: impl FnOnce(Str
             Err(_) => std::thread::sleep(Duration::from_millis(80)),
         }
     };
-    Some(answer.and_then(|code| exchange(ask, &back, &verifier, &code)))
+    Some(answer.and_then(|r| exchange(ask, &back, &verifier, &r.code).map(|()| r.files)))
 }
 
 fn secret() -> Result<String, String> {
@@ -118,24 +128,39 @@ fn secret() -> Result<String, String> {
 
 fn address(ask: &Ask, back: &str, verifier: &str, state: &str) -> String {
     let challenge = rune_base64::URL_SAFE_NO_PAD.encode(rune_sha::sha256(verifier.as_bytes()));
-    let scope = format!("{LISTING} {}", ask.scope);
-    let query = [
+    let files = ask.pick.as_ref().map(|p| p.files.join(",")).unwrap_or_default();
+    let mut query = vec![
         ("client_id", ask.client.id.as_str()),
         ("redirect_uri", back),
         ("response_type", "code"),
-        ("scope", &scope),
+        ("scope", SCOPE),
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
         ("state", state),
         ("access_type", "offline"),
         ("prompt", "consent"),
     ];
+    if !ask.account.is_empty() {
+        query.push(("login_hint", &ask.account));
+    }
+    if let Some(p) = &ask.pick {
+        query.extend([("trigger_onepick", "true"), ("allow_multiple", "true"), ("mimetypes", p.mime)]);
+        if !files.is_empty() {
+            query.push(("file_ids", &files));
+        }
+    }
     let query: Vec<String> = query.iter().map(|(k, v)| format!("{k}={}", escape(v))).collect();
     format!("{}?{}", ask.hosts.consent, query.join("&"))
 }
 
-/// Код для обмена на ключ.
-type Received = Result<String, String>;
+/// Код для обмена на ключ и файлы, выбранные в окне Google.
+#[derive(Debug, PartialEq, Eq)]
+struct Returned {
+    code: String,
+    files: Vec<String>,
+}
+
+type Received = Result<Returned, String>;
 
 /// Читает возврат из браузера. `None`, если запрос не наш: значок страницы или чужая вкладка.
 fn receive(mut stream: TcpStream, state: &str, app: &str) -> Option<Received> {
@@ -182,7 +207,9 @@ fn parse_return(line: &str, state: &str) -> Option<Received> {
         let why = if e == "access_denied" { "Access wasn’t allowed.".into() } else { format!("Google answered “{e}”.") };
         return Some(Err(why.chars().filter(|c| !"<>&".contains(*c)).collect()));
     }
-    Some(Ok(get("code")?))
+    let files = get("picked_file_ids").unwrap_or_default();
+    let files = files.split(',').filter(|f| !f.is_empty()).map(str::to_owned).collect();
+    Some(Ok(Returned { code: get("code")?, files }))
 }
 
 fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<(), String> {
@@ -199,15 +226,26 @@ fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<(), Str
         _ => "Google didn’t finish the sign-in.".to_owned(),
     })?;
     let text = |key: &str| answer.get(key).and_then(Value::as_str);
-    // Человек мог снять одну из галочек с доступом: без любой из них вход бесполезен.
-    let given = |s: &str| [LISTING, ask.scope].iter().all(|want| s.split(' ').any(|s| s == *want));
-    if text("scope").is_some_and(|s| !given(s)) {
+    // Человек мог снять галочку с доступом, а без него вход бесполезен.
+    if text("scope").is_some_and(|s| !s.split(' ').any(|s| s == SCOPE)) {
         return Err("Access to files wasn’t allowed.".into());
+    }
+    if !ask.account.is_empty()
+        && let Some(other) = text("access_token").and_then(|t| account(ask, t)).filter(|a| !a.eq_ignore_ascii_case(&ask.account))
+    {
+        return Err(format!("You signed in as {other}, but {} is connected to {}. To change the account, sign out of Google first.", ask.app, ask.account));
     }
     match text("refresh_token") {
         Some(refresh) => ask.keys.write(refresh).map_err(|e| format!("Can’t save the sign-in to the Keychain: {e}")),
         None => Err(text("error_description").unwrap_or("Google didn’t finish the sign-in.").to_owned()),
     }
+}
+
+/// Чей это вход. `None`, если узнать не вышло: из-за этого вход не отменяем.
+fn account(ask: &Ask, token: &str) -> Option<String> {
+    let url = format!("{}/drive/v3/about?fields=user", ask.hosts.drive);
+    let (status, answer) = finish(agent().get(url).header("Authorization", format!("Bearer {token}")).call()).ok()?;
+    (status == 200).then(|| answer.get("user")?.get("emailAddress")?.as_str().map(str::to_owned))?
 }
 
 #[cfg(test)]
@@ -234,8 +272,10 @@ mod tests {
             client: Client { id: "id".into(), secret: "secret".into() },
             keys: keys.clone(),
             app: "Test",
-            scope: "https://www.googleapis.com/auth/documents",
+            account: String::new(),
+            pick: Some(Pick { mime: "application/vnd.google-apps.document", files: Vec::new() }),
         };
+        google.lock(|g| g.picks = vec!["brief".into(), "budget".into()]);
         // Вместо браузера: идём по адресу и по перенаправлению назад в приложение.
         let browse = |url: String| {
             std::thread::spawn(move || {
@@ -247,9 +287,19 @@ mod tests {
             });
         };
         let stop = Arc::new(AtomicBool::new(false));
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(())));
+        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(vec!["brief".into()])), "таблиц в окне документов нет");
         assert_eq!(keys.read().as_deref(), Some("refresh"));
-        google.lock(|g| g.withheld = Some("drive.metadata"));
+        ask.pick.as_mut().unwrap().files = vec!["other".into()];
+        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())));
+        ask.pick = None;
+        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())), "вход без выбора файлов");
+        keys.delete();
+        ask.account = "sam@example.com".into();
+        let other = sign_in(&ask, &stop, browse).unwrap().unwrap_err();
+        assert!(other.contains("alex@example.com") && keys.read().is_none(), "чужой ключ не сохраняем: {other}");
+        ask.account = "Alex@example.com".into();
+        assert!(sign_in(&ask, &stop, browse).unwrap().is_ok());
+        google.lock(|g| g.withheld = true);
         assert_eq!(sign_in(&ask, &stop, browse), Some(Err("Access to files wasn’t allowed.".into())));
         ask.client.secret = "wrong".into();
         assert!(matches!(sign_in(&ask, &stop, browse), Some(Err(_))));
@@ -261,7 +311,9 @@ mod tests {
     fn the_browser_answer_is_checked_before_use() {
         let read = |line: &str| parse_return(line, "abc");
         let ok = read("GET /?state=abc&code=4%2F0x&scope=a%20b HTTP/1.1");
-        assert_eq!(ok, Some(Ok("4/0x".into())));
+        assert_eq!(ok, Some(Ok(Returned { code: "4/0x".into(), files: Vec::new() })));
+        let some = read("GET /?picked_file_ids=1a%2C2_b,&state=abc&code=1 HTTP/1.1").unwrap().unwrap();
+        assert_eq!(some.files, ["1a", "2_b"]);
         assert_eq!(read("GET /?state=evil&code=1 HTTP/1.1"), None);
         assert_eq!(read("GET /favicon.ico HTTP/1.1"), None);
         assert!(read("GET /?state=abc&error=access_denied HTTP/1.1").unwrap().is_err());

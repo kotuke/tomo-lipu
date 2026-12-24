@@ -5,7 +5,12 @@
 fn main() {
     let port = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(8099);
     let google = fake_google::start(port);
-    google.lock(fake_google::Google::fill_drive);
+    google.lock(|g| {
+        g.fill_drive();
+        // Человек уже выбрал часть файлов, а в окне Google выберет остальные.
+        g.picked = Some(["hours", "lisbon", "schedule", "fund"].map(str::to_owned).into());
+        g.picks = ["night", "club", "costs"].map(str::to_owned).into();
+    });
     println!("http://127.0.0.1:{}", google.port);
     loop {
         std::thread::park();

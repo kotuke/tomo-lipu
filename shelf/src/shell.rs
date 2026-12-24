@@ -8,7 +8,7 @@ use rune::{
     PopupMenu, QuitResponse, Titlebar, Tx,
 };
 
-use crate::google::{ApiError, Cloud, Side, Wish, wake_with};
+use crate::google::{Cloud, Side, Wish, wake_with};
 use crate::icloud::Arrival;
 use crate::library::{Body, Doc, Library, Notice, last_placement, library_folder};
 use crate::ooxml;
@@ -254,17 +254,31 @@ pub trait Shell: Sized + 'static {
         ooxml::write_file(path, &bytes).map_err(|e| e.to_string())
     }
 
-    /// Подключает Google. Если он уже подключён, показывает дерево и обновляет его.
-    fn connect_google(&mut self, tx: &mut Tx) {
+    /// Открывает окно Google, где выбирают файлы. Если Google ещё не подключён, сначала вход.
+    fn pick_google(&mut self, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
-        if lib.drive().is_some_and(|d| d.trouble != Some(ApiError::SignIn)) {
-            lib.sidebar = true;
-            lib.refresh_drive();
-        } else {
-            lib.wish(Wish::Connect);
-        }
+        lib.sidebar = true;
+        lib.wish(Wish::Pick);
         tx.request_poll();
+    }
+
+    fn sign_in_google(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        self.library_mut().wish(Wish::SignIn);
+        tx.request_poll();
+    }
+
+    /// Согласие в окошке перед входом.
+    fn proceed_google(&mut self, tx: &mut Tx) {
+        self.library_mut().proceed();
+        tx.request_poll();
+    }
+
+    fn show_privacy(&mut self, tx: &mut Tx) {
+        if let Err(e) = tx.open_url_redacted(PRIVACY) {
+            self.library_mut().notice = Some(failure("Can’t open the browser", &e.to_string()));
+        }
     }
 
     /// Подключает iCloud Drive. Если он уже подключён, показывает дерево и обновляет его.
@@ -300,11 +314,16 @@ pub trait Shell: Sized + 'static {
     /// Меню под строкой с аккаунтом.
     fn account_menu(&mut self, tx: &mut Tx) {
         let menu = PopupMenu::new()
+            .item(PopupItem::new("pick", "Choose Files…"))
             .item(PopupItem::new("refresh", "Refresh"))
             .separator()
             .item(PopupItem::new("sign-out", "Sign Out of Google"));
         tx.popup_menu(menu, "account", |s: &mut Self, picked, tx| match picked {
-            Some("refresh") => s.connect_google(tx),
+            Some("pick") => s.pick_google(tx),
+            Some("refresh") => {
+                s.library_mut().refresh_drive();
+                tx.request_poll();
+            }
             Some("sign-out") => s.sign_out(tx),
             _ => {}
         });
@@ -366,8 +385,7 @@ pub trait Shell: Sized + 'static {
         } else {
             ("Save to Google", Self::save_to_google)
         };
-        let connect: Command<Self> = ("Connect Google…", Self::connect_google);
-        lib.can_connect().then_some(connect).into_iter().chain([this]).collect()
+        vec![("Open from Google Drive…", Self::pick_google), this]
     }
 
     fn answer(&mut self, side: Side, tx: &mut Tx) {
@@ -488,6 +506,9 @@ pub trait Shell: Sized + 'static {
 /// Дольше закрытие не задерживаем: правки уже на диске и уйдут при следующем запуске.
 const FAREWELL: f64 = 4.0;
 
+/// Политика конфиденциальности. Тот же адрес указан в Google Cloud.
+const PRIVACY: &str = "https://kotuke.ru/tomo-lipu/en/privacy/";
+
 fn product<S: Shell>() -> &'static str {
     <S::Body as Body>::Cloud::PRODUCT
 }
@@ -564,8 +585,8 @@ pub fn window<S: Shell>(
 
 fn google_menu<S: Shell>(app: App<S>) -> App<S> {
     app.menu_item(
-        MenuItem::new("Connect Google…", S::connect_google)
-            .id("connect-google")
+        MenuItem::new("Open from Google Drive…", S::pick_google)
+            .id("open-google")
             .menu("File")
             .key_equivalent("cmd+shift+o".parse().expect("сочетание задано верно")),
     )

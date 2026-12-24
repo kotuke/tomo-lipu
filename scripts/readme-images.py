@@ -29,10 +29,10 @@ APPS = ["Nimi", "Leko", "Pona"]
 # Файлы в подставном iCloud. Содержимое не нужно: в кадр попадают только названия.
 ICLOUD = ["Work/Interview Questions", "Home/Lease", "Travel/Packing List", "Cover Letter"]
 WORK = "fold-com~apple~CloudDocs/Work"
-# Поддельный Google из этого же репозитория. Кнопка Connect Google и с ним открыла бы браузер, поэтому
-# приложение находит Google уже подключённым, как после перезапуска.
+# Поддельный Google из этого же репозитория. Вход и с ним открыл бы браузер, поэтому приложение
+# находит Google уже подключённым, как после перезапуска.
 GOOGLE_PORT = 8099
-CONNECTED = {"version": 1, "account": "", "loaded": False, "open": ["library"], "items": []}
+CONNECTED = {"version": 1, "account": "", "loaded": False, "open": [], "items": []}
 
 
 def tap(t, key=None, **more):
@@ -115,7 +115,7 @@ def run(app, folder, events, args, google=False):
         if google:
             # Примеры появляются только в новой папке, поэтому состояние кладём после первого запуска.
             start("--snap", home / "first.png")
-            (home / "library" / "drive.state").write_text(json.dumps(CONNECTED))
+            (home / "library" / "google.state").write_text(json.dumps(CONNECTED))
         start("--script", script, "--scale", "2", "--settle", *args)
 
 

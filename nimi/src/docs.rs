@@ -925,7 +925,6 @@ fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
 
 impl Cloud<Text> for Paper {
     const MIME: &'static str = "application/vnd.google-apps.document";
-    const SCOPE: &'static str = "https://www.googleapis.com/auth/documents";
     const PRODUCT: &'static str = "Google Docs";
 
     fn save(&self) -> Json {
