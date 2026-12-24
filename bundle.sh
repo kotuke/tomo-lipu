@@ -36,8 +36,10 @@ bundle() {
     # для чужих файлов оно себя не назначает.
     format=$3
     type=$4
+    # Имя в русской macOS: в Dock, Finder и строке меню. Сам интерфейс пока английский.
+    russian=$5
     # Второй формат есть только у Leko.
-    also=${5:+"<string>$5</string>"}
+    also=${6:+"<string>$6</string>"}
     app="dist/$name.app"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -69,6 +71,8 @@ bundle() {
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$build</string>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>LSHasLocalizedDisplayName</key><true/>
     <key>LSMinimumSystemVersion</key><string>$min_macos</string>
     <key>CFBundleDocumentTypes</key>
     <array>
@@ -89,11 +93,23 @@ bundle() {
 </dict>
 </plist>
 PLIST
+    mkdir "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/ru.lproj"
+    cat >"$app/Contents/Resources/en.lproj/InfoPlist.strings" <<STRINGS
+"CFBundleName" = "$name";
+"CFBundleDisplayName" = "$name";
+STRINGS
+    cat >"$app/Contents/Resources/ru.lproj/InfoPlist.strings" <<STRINGS
+"CFBundleName" = "$russian";
+"CFBundleDisplayName" = "$russian";
+"NSAppleEventsUsageDescription" = "$russian просит Pages или Numbers преобразовать копию файла, чтобы открыть её.";
+"NSFileProviderDomainUsageDescription" = "$russian показывает ваши документы в iCloud Drive и сохраняет правки в тех, которые вы открыли.";
+STRINGS
+    plutil -lint -s "$app/Contents/Resources/"*.lproj/InfoPlist.strings
     # shellcheck disable=SC2086 -- в $sign несколько аргументов
     codesign --force $sign "$app"
     echo "$app $version"
 }
 
-bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet public.comma-separated-values-text
-bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document
-bundle Pona pona "Markdown Document" net.daringfireball.markdown
+bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко public.comma-separated-values-text
+bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними
+bundle Pona pona "Markdown Document" net.daringfireball.markdown Пона
