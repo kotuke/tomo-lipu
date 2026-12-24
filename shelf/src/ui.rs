@@ -127,7 +127,7 @@ pub fn swatch_button<S: 'static>(
         .child(el().absolute(7.0, 21.0).size(14.0, 3.0).radius(1.5).fill(c))
 }
 
-/// Кнопка с названием и стрелкой, открывающая список.
+/// Кнопка с названием и стрелкой, открывающая список. В тесной панели название обрезается.
 pub fn dropdown<S: 'static>(
     key: &'static str,
     label: &'static str,
@@ -136,6 +136,7 @@ pub fn dropdown<S: 'static>(
 ) -> El {
     row()
         .key(key)
+        .shrink()
         .h(28.0)
         .px(8.0)
         .gap(4.0)
@@ -145,7 +146,7 @@ pub fn dropdown<S: 'static>(
         .role("button")
         .label(label)
         .on_press(f)
-        .child(text(value).font(font(13.0, 500.0)).color(muted()))
+        .child(text(value).font(font(13.0, 500.0)).color(muted()).min_w(0.0).truncate())
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
 }
 
@@ -196,9 +197,10 @@ pub fn toolbar<S: Shell>(s: &S) -> El {
     } else {
         row()
             .key("title")
+            // Без сжатия длинное название налезает на кнопки справа.
+            .shrink()
             .h(28.0)
             .px(7.0)
-            .min_w(0.0)
             .items_center()
             .radius(6.0)
             .hover(hover())
@@ -208,7 +210,8 @@ pub fn toolbar<S: Shell>(s: &S) -> El {
             .on_press(S::start_rename)
             .child(text(lib.doc().title.clone()).font(font(14.0, 600.0)).min_w(0.0).truncate())
     };
-    bar.child(row().grow(1.0).min_w(0.0).child(title))
+    // Сначала уступает место название, и только у этого предела сжимается список стилей.
+    bar.child(row().grow(1.0).flex_basis(0.0).min_w(48.0).child(title))
 }
 
 // --- Боковая панель -----------------------------------------------------------------------------
