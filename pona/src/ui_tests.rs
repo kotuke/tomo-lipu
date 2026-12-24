@@ -215,3 +215,31 @@ fn the_first_note_opens_at_its_top() {
     ui.click_key("doc-welcome");
     assert_eq!(ui.0.scroll_offset_f64(PAGE).unwrap().1, 0.0);
 }
+
+#[test]
+fn a_long_title_never_covers_the_toolbar() {
+    let mut ui = Ui::new();
+    let edges = |ui: &Ui, key: &str| {
+        let e = ui.0.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("нет элемента {key}"));
+        (e.rect[0], e.rect[0] + e.rect[2])
+    };
+    let check = |ui: &Ui| {
+        let (title, style, bold) = (edges(ui, "title"), edges(ui, "menu-style"), edges(ui, "bold"));
+        assert!(title.1 <= style.0 && style.1 <= bold.0, "{title:?} {style:?} {bold:?}");
+        assert!(title.1 - title.0 >= 40.0, "от названия ничего не осталось: {title:?}");
+    };
+    // Самое узкое окно вместе с боковой панелью, затем обычное.
+    for width in [760.0, 1180.0] {
+        ui.0.set_viewport((width, 420.0), 2.0);
+        ui.settle();
+        check(&ui);
+        ui.click_key("title");
+        ui.type_text(&"A very long name ".repeat(8));
+        ui.key(Key::Enter);
+        ui.settle();
+        check(&ui);
+        // У списков самые длинные названия стилей.
+        ui.click_key("numbers");
+        check(&ui);
+    }
+}
