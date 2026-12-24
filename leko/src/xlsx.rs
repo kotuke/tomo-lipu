@@ -25,6 +25,12 @@ pub use patch::{is_same, patch};
 const DIGIT: f32 = 7.0;
 /// Наше имя в сведениях о файле. Excel при сохранении заменит его своим.
 const APP: &str = "Leko";
+/// Что сказать о ячейках за краем листа: одной и нескольких.
+pub const OUTSIDE: (&str, &str) = (
+    "cell beyond column Z or row 10,000 was left out.",
+    "cells beyond column Z or row 10,000 were left out.",
+);
+const _: () = assert!(ROWS == 10_000 && COLS == 26, "предел назван в тексте выше");
 /// Чёрный из Excel это обычный цвет текста, а не выбранный.
 const BLACK: u32 = 0;
 
@@ -474,11 +480,7 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Vec<
     })?;
     drop(xml);
     let mut lost = Losses::default();
-    lost.add(
-        "cell beyond column Z or row 1000 was left out.",
-        "cells beyond column Z or row 1000 were left out.",
-        outside,
-    );
+    lost.add(OUTSIDE.0, OUTSIDE.1, outside);
     let mut cells = read_cells(&root, cx, &mut lost);
     read_rules(&root, &cx.styles, &mut cells, &mut lost);
     let mut book = Book::new(settle(cells, cx, &mut lost));

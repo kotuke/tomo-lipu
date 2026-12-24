@@ -223,13 +223,16 @@ pub trait Shell: Sized + 'static {
         self.settle(tx);
         let lib = self.library();
         let Some(doc) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
-        let options = FileDialogOptions {
+        let mut options = FileDialogOptions {
             title: "Export".into(),
             file_name: Some(format!("{}.{}", file_name(&doc.title), Self::Body::EXT)),
             confirm_label: Some("Export".into()),
             ..Default::default()
         }
         .filter(Self::Body::FORMAT, &[Self::Body::EXT]);
+        for (ext, name) in Self::Body::COPIES {
+            options = options.filter(*name, &[*ext]);
+        }
         tx.save_file(options, move |s: &mut Self, picked, _| {
             let done = match picked {
                 Ok(Some(path)) => s.export_to(&id, &path),
@@ -246,7 +249,9 @@ pub trait Shell: Sized + 'static {
     fn export_to(&self, id: &str, path: &Path) -> Result<(), String> {
         let doc = self.library().docs.iter().find(|d| d.id == id);
         let doc = doc.ok_or_else(|| format!("The {} no longer exists.", Self::NOUN.to_lowercase()))?;
-        ooxml::write_file(path, &doc.export(&doc.title)?).map_err(|e| e.to_string())
+        let ext = path.extension().unwrap_or_default().to_string_lossy();
+        let bytes = if Self::Body::copy_format(&ext).is_some() { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };
+        ooxml::write_file(path, &bytes).map_err(|e| e.to_string())
     }
 
     /// Подключает Google. Если он уже подключён, показывает дерево и обновляет его.

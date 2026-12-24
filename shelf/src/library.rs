@@ -14,7 +14,7 @@ use rune::rune_json::{self, Value, json};
 use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
 
 use crate::google::{Cloud, Drive, Google, Link, Opened};
-use crate::icloud::{FileLink, Icloud};
+use crate::icloud::{FileLink, Icloud, extension};
 use crate::updates::Updates;
 
 const VERSION: i64 = 1;
@@ -50,6 +50,15 @@ pub trait Body: Default + 'static {
     /// Другие расширения того же формата: такие файлы открываем, но сами не создаём.
     const ALSO: &'static [&'static str] = &[];
     const FORMAT: &'static str;
+    /// Форматы, где помещается не всё, что умеет документ: расширение и название. Такой файл открывается
+    /// копией, а сохранить в него можно через Export.
+    const COPIES: &'static [(&'static str, &'static str)] = &[];
+    fn import_copy(_ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        Self::import(bytes)
+    }
+    fn export_copy(&self, _ext: &str) -> Result<Vec<u8>, String> {
+        self.export("")
+    }
     /// Документы из файла: у книги с несколькими листами их несколько. Ошибка это текст для пользователя.
     fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String>;
     fn export(&self, title: &str) -> Result<Vec<u8>, String>;
@@ -59,11 +68,23 @@ pub trait Body: Default + 'static {
     /// Файл `original` с правками этого документа. Всё, чего приложение не показывает, остаётся в нём
     /// как было. Правка, которую так внести нельзя, возвращает ошибку для пользователя.
     fn update(&self, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String>;
+    /// Документ сохранила версия, которая видела в файле меньше нынешней: файл нужно перечитать.
+    fn is_outdated(&self) -> bool {
+        false
+    }
     /// Одинаковое ли содержимое: так проверяется файл перед записью.
     fn is_same(&self, other: &Self) -> bool;
 
+    /// Всё, что приложение открывает само.
     fn extensions() -> Vec<&'static str> {
-        [&[Self::EXT], Self::ALSO].concat()
+        [Self::EXT].iter().chain(Self::ALSO).copied().chain(Self::COPIES.iter().map(|(ext, _)| *ext)).collect()
+    }
+    /// Название формата, если файл с таким расширением открывается копией.
+    fn copy_format(ext: &str) -> Option<&'static str> {
+        Self::COPIES.iter().find(|(e, _)| e.eq_ignore_ascii_case(ext)).map(|(_, name)| *name)
+    }
+    fn import_file(ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        if Self::copy_format(ext).is_some() { Self::import_copy(ext, bytes) } else { Self::import(bytes) }
     }
 }
 
@@ -150,6 +171,9 @@ impl<B: Body> Doc<B> {
         doc.link = link;
         let seen = doc.seen;
         doc.file = v.get("file").map(|f| FileLink::load(f, seen).ok_or(())).transpose().ok()?;
+        if let Some(l) = &mut doc.file {
+            l.reread = doc.body.is_outdated();
+        }
         Some(doc)
     }
 }
@@ -423,7 +447,7 @@ impl<B: Body> Library<B> {
         for path in paths {
             let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
-            let docs = match fs::read(path).map_err(|e| e.to_string()).and_then(B::import) {
+            let docs = match fs::read(path).map_err(|e| e.to_string()).and_then(|b| B::import_file(&extension(&file), b)) {
                 Ok(docs) => docs,
                 Err(e) => {
                     failed.push(format!("{file}: {e}"));
@@ -650,6 +674,10 @@ pub(crate) mod tests {
         }
         const EXT: &'static str = "txt";
         const FORMAT: &'static str = "Text";
+        const COPIES: &'static [(&'static str, &'static str)] = &[("log", "Log")];
+        fn import_copy(_: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+            Self::import([b"log: ", &bytes[..]].concat())
+        }
         fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
             let text = String::from_utf8(bytes).map_err(|_| "not text")?;
             let many = text.contains('|');
@@ -675,6 +703,9 @@ pub(crate) mod tests {
         }
         fn is_same(&self, other: &Self) -> bool {
             self.0 == other.0
+        }
+        fn is_outdated(&self) -> bool {
+            self.0 == "old"
         }
     }
 

@@ -36,6 +36,8 @@ bundle() {
     # для чужих файлов оно себя не назначает.
     format=$3
     type=$4
+    # Второй формат есть только у Leko.
+    also=${5:+"<string>$5</string>"}
     app="dist/$name.app"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -75,7 +77,7 @@ bundle() {
             <key>CFBundleTypeRole</key><string>Editor</string>
             <key>LSHandlerRank</key><string>Alternate</string>
             <key>LSItemContentTypes</key>
-            <array><string>$type</string></array>
+            <array><string>$type</string>$also</array>
         </dict>
     </array>
     <key>NSAppleEventsUsageDescription</key>
@@ -92,6 +94,6 @@ PLIST
     echo "$app $version"
 }
 
-bundle Leko leko "Excel Workbook" org.openxmlformats.spreadsheetml.sheet
+bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet public.comma-separated-values-text
 bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document
 bundle Pona pona "Markdown Document" net.daringfireball.markdown

@@ -24,6 +24,9 @@ pub const BAR_FIELD: &str = "bar-field";
 pub struct Book {
     pub sheet: Sheet,
     pub widths: [f32; COLS],
+    /// Высота листа, на которой книга прочитана. У старых документов она меньше [`ROWS`]:
+    /// о строках ниже такая книга ничего не знает, и в файле они не удалены.
+    pub rows: usize,
 }
 
 impl Default for Book {
@@ -34,7 +37,7 @@ impl Default for Book {
 
 impl Book {
     pub fn new(sheet: Sheet) -> Self {
-        Self { sheet, widths: [104.0; COLS] }
+        Self { sheet, widths: [104.0; COLS], rows: ROWS }
     }
 
     /// Левый край столбца в координатах области ячеек, без полосы с номерами строк.
@@ -652,28 +655,9 @@ fn quote_tsv(s: &str) -> String {
     if s.contains(['\t', '\n', '"']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.into() }
 }
 
-/// Таблица из буфера: поля через табуляцию, поле с переводом строки взято в кавычки.
+/// Таблица из буфера: поля через табуляцию.
 fn parse_tsv(text: &str) -> Vec<Vec<String>> {
-    let text = text.replace("\r\n", "\n");
-    let mut rows = vec![vec![String::new()]];
-    let mut chars = text.strip_suffix('\n').unwrap_or(&text).chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        let row = rows.last_mut().expect("в таблице всегда есть строка");
-        let cell = row.last_mut().expect("в строке всегда есть поле");
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                cell.push('"');
-            }
-            '"' if quoted => quoted = false,
-            '"' if cell.is_empty() => quoted = true,
-            '\t' if !quoted => row.push(String::new()),
-            '\n' if !quoted => rows.push(vec![String::new()]),
-            c => cell.push(c),
-        }
-    }
-    rows
+    crate::csv::records(text, '\t', usize::MAX)
 }
 
 #[cfg(test)]

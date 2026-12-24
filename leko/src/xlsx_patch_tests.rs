@@ -240,3 +240,28 @@ fn a_real_workbook() {
     assert!(is_same(&read(out.clone()).unwrap().remove(0).body, &b));
     std::fs::write(dir.join("budget-edited.xlsx"), out).unwrap();
 }
+
+/// Книга, которую сохранила версия с листом в тысячу строк, поверх файла длиннее.
+#[test]
+fn rows_an_older_version_never_saw_stay_in_the_file() {
+    let rows = |to: usize| (2..=to).map(|r| format!(r#"<row r="{r}"><c r="A{r}"><v>1</v></c></row>"#)).collect::<String>();
+    let xml = |to: usize| {
+        let total = to - 1;
+        format!(r#"<sheetData><row r="1"><c r="A1"><v>0</v></c><c r="B1"><f>SUM(A:A)</f><v>{total}</v></c></row>{}</sheetData>"#, rows(to))
+    };
+    let long = file_with(&xml(1500));
+    let mut old = open(&file_with(&xml(crate::formula::OLD_ROWS)));
+    old.sheet.set(at("B1"), "=SUM(A$1:A$1000)");
+    let json = rune::rune_json::parse_owned(&shelf::Body::save(&old).to_string().replace(r#""rows":10000,"#, "")).unwrap();
+    let mut old = <Book as shelf::Body>::load(&json).unwrap();
+    assert!(shelf::Body::is_outdated(&old) && is_same(&old, &open(&long)));
+    assert_eq!(sheet(&patch(&old, long.clone(), "One").unwrap()), sheet(&long), "без правок файл прежний");
+
+    old.sheet.set(at("A2"), "5");
+    old.sheet.set(at("A3"), "");
+    let out = patch(&old, long, "One").unwrap();
+    let back = open(&out);
+    assert_eq!((back.sheet.display(at("A1500")), back.sheet.display(at("A3"))), ("1".into(), String::new()));
+    assert_eq!(back.sheet.display(at("B1")), "1502", "сумма считает и строки, которых книга не видела");
+    assert!(sheet(&out).contains("<f>SUM(A:A)</f>") && is_same(&old, &back));
+}

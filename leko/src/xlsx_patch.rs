@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use shelf::ooxml::{Splices, append, parse, retag};
 
 use super::*;
+use crate::formula::taller;
 use crate::sheet::Entry;
 
 const UNKNOWN: &str = "This file is built in a way that can’t be changed safely.";
@@ -47,8 +48,30 @@ fn positions(a: &Book, b: &Book) -> BTreeSet<Pos> {
     a.sheet.cells().chain(b.sheet.cells()).map(|(p, ..)| p).collect()
 }
 
+/// Книга, сохранённая на листе меньшей высоты, вместе со строками файла, которых она не видела.
+/// Без них правка выглядела бы как удаление всего, что ниже. `None`, если книга видела всё.
+fn grown(now: &Book, file: &Book) -> Option<Book> {
+    if now.rows >= file.rows {
+        return None;
+    }
+    let mut cells: BTreeMap<Pos, (String, Style)> = BTreeMap::new();
+    for (p, input, style) in file.sheet.cells().filter(|(p, ..)| p.row >= now.rows) {
+        cells.insert(p, (input.to_owned(), style));
+    }
+    for (p, input, style) in now.sheet.cells() {
+        let whole = taller(input, now.rows);
+        let input = if whole == file.sheet.input(p) { whole } else { input.to_owned() };
+        cells.insert(p, (input, style));
+    }
+    let mut book = Book::new(Sheet::from_cells(cells.into_iter().map(|(p, (input, style))| (p, input, style))));
+    book.widths = now.widths;
+    Some(book)
+}
+
 /// Совпадает ли то, что попадает в файл.
 pub fn is_same(a: &Book, b: &Book) -> bool {
+    let whole = grown(a, b);
+    let a = whole.as_ref().unwrap_or(a);
     positions(a, b).into_iter().all(|p| {
         let (x, y) = (content_of(a, p), content_of(b, p));
         // Формулу, которую Leko считает иначе, чтение заменяет её значением.
@@ -340,6 +363,8 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
     let at = file.sheets(&mut Losses::default()).into_iter().find(|s| s.name == place);
     let at = at.ok_or_else(|| format!("The sheet “{place}” is no longer in the file."))?;
     let (was, _) = read_sheet(&mut file.pkg, &at.path, &file.cx)?;
+    let whole = grown(now, &was);
+    let now = whole.as_ref().unwrap_or(now);
     let xml = file.pkg.text(&at.path)?.ok_or(UNKNOWN)?;
     let root = parse(&xml)?;
     // Префиксы имён встречаются у редких программ, а новые элементы мы пишем без них.
