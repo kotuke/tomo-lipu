@@ -1,5 +1,6 @@
 //! Форматы ячеек: как число показывается и как распознаётся введённый текст.
 
+use crate::currency::Currency;
 use crate::formula::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -7,7 +8,7 @@ pub enum Format {
     #[default]
     General,
     Number,
-    Currency,
+    Currency(Currency),
     /// Число знаков после запятой.
     Percent(u8),
     /// Значение хранится как число дней от 1970-01-01.
@@ -15,13 +16,24 @@ pub enum Format {
 }
 
 impl Format {
-    pub const MENU: [Self; 5] = [Self::General, Self::Number, Self::Currency, Self::Percent(0), Self::Date];
+    /// Остальные валюты задаёт введённый знак или открытый файл.
+    pub const MENU: [Self; 9] = [
+        Self::General,
+        Self::Number,
+        Self::Currency(Currency::Usd),
+        Self::Currency(Currency::Eur),
+        Self::Currency(Currency::Gbp),
+        Self::Currency(Currency::Rub),
+        Self::Currency(Currency::Jpy),
+        Self::Percent(0),
+        Self::Date,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Number => "Number",
-            Self::Currency => "Currency",
+            Self::Currency(c) => c.name(),
             Self::Percent(_) => "Percent",
             Self::Date => "Date",
         }
@@ -45,7 +57,10 @@ pub fn number(n: f64, f: Format) -> String {
     match f {
         Format::General => general(n),
         Format::Number => grouped(n, 2, ""),
-        Format::Currency => grouped(n, 2, "$"),
+        Format::Currency(c) => {
+            let (before, after) = c.around();
+            grouped(n, 2, before) + &after
+        }
         Format::Percent(d) => grouped(n * 100.0, usize::from(d), "") + "%",
         Format::Date => date(n).unwrap_or_else(|| general(n)),
     }
@@ -162,7 +177,7 @@ fn parse_date(s: &str) -> Option<f64> {
     (civil_from_days(days) == (y, m, d)).then_some(days as f64)
 }
 
-/// Распознаёт введённый текст: число, сумму в долларах, процент, дату, логическое значение.
+/// Распознаёт введённый текст: число, сумму со знаком валюты, процент, дату, логическое значение.
 /// Апостроф в начале, как в других таблицах, оставляет содержимое текстом.
 pub fn parse_input(input: &str) -> (Value, Format) {
     let s = input.trim();
@@ -175,8 +190,8 @@ pub fn parse_input(input: &str) -> (Value, Format) {
         _ => {}
     }
     let (neg, body) = s.strip_prefix('-').map_or((false, s), |b| (true, b));
-    let (body, format) = if let Some(b) = body.strip_prefix('$') {
-        (b, Format::Currency)
+    let (body, format) = if let Some((b, c)) = Currency::strip(body) {
+        (b, Format::Currency(c))
     } else if let Some(b) = body.strip_suffix('%') {
         let decimals = b.split_once('.').map_or(0, |(_, f)| f.trim().len().min(6));
         (b, Format::Percent(decimals as u8))
@@ -218,11 +233,15 @@ fn parse_number(s: &str, exp: i32) -> Option<f64> {
 mod tests {
     use super::*;
 
+    const USD: Format = Format::Currency(Currency::Usd);
+
     #[test]
     fn numbers_print_the_way_the_mockup_shows_them() {
-        assert_eq!(number(2400.0, Format::Currency), "$2,400.00");
-        assert_eq!(number(300.0 - 352.8, Format::Currency), "-$52.80");
-        assert_eq!(number(-0.001, Format::Currency), "$0.00");
+        assert_eq!(number(2400.0, USD), "$2,400.00");
+        assert_eq!(number(300.0 - 352.8, USD), "-$52.80");
+        assert_eq!(number(-0.001, USD), "$0.00");
+        assert_eq!(number(-1234.5, Format::Currency(Currency::Rub)), "-1,234.50\u{A0}₽");
+        assert_eq!(number(1234.5, Format::Currency(Currency::Eur)), "€1,234.50");
         assert_eq!(number(1_234_567.891, Format::Number), "1,234,567.89");
         assert_eq!(number(0.402_935, Format::Percent(1)), "40.3%");
         assert_eq!(number(0.1 + 0.2, Format::General), "0.3");
@@ -230,11 +249,14 @@ mod tests {
 
     #[test]
     fn input_is_recognised_by_shape() {
-        assert_eq!(parse_input("$2,400"), (Value::Num(2400.0), Format::Currency));
-        assert_eq!(parse_input("-$5.5"), (Value::Num(-5.5), Format::Currency));
+        assert_eq!(parse_input("$2,400"), (Value::Num(2400.0), USD));
+        assert_eq!(parse_input("-$5.5"), (Value::Num(-5.5), USD));
+        for text in ["-1,234.5 ₽", "-₽1234.5", &number(-1234.5, Format::Currency(Currency::Rub))] {
+            assert_eq!(parse_input(text), (Value::Num(-1234.5), Format::Currency(Currency::Rub)), "{text}");
+        }
         assert_eq!(parse_input("6.25%"), (Value::Num(0.0625), Format::Percent(2)));
         assert_eq!(parse_input("'42"), (Value::Text("42".into()), Format::General));
-        for text in ["1,2", "1.2.3", "-", "$", "", "Apr 31, 2027", "inf", "NaN", "1e5"] {
+        for text in ["1,2", "1.2.3", "-", "$", "₽", "5R$$", "5 pcs", "", "Apr 31, 2027", "inf", "NaN", "1e5"] {
             assert!(matches!(parse_input(text).0, Value::Text(_)), "{text}");
         }
     }

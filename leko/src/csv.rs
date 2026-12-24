@@ -7,6 +7,8 @@
 use shelf::Imported;
 use shelf::ooxml::Losses;
 
+use crate::currency::Currency;
+
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Value};
 use crate::sheet::{Sheet, Style};
@@ -213,7 +215,7 @@ pub fn records(text: &str, delimiter: char, limit: usize) -> Vec<Vec<String>> {
 fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
     let text = || (format::literal(field), Format::General);
     let s = field.trim();
-    let bare = s.trim_start_matches(['-', '$']);
+    let bare = s.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');
     let digits = s.bytes().filter(u8::is_ascii_digit).count();
     let padded = bare.len() > 1 && bare.starts_with('0') && bare.as_bytes()[1].is_ascii_digit();
     if s.starts_with(['=', '\'']) || s.contains('/') || digits > DIGITS || padded {
@@ -229,6 +231,9 @@ fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
 
 /// `1 234,5` это `1234.5`: такие числа пишут программы там, где поля делит точка с запятой.
 fn with_point(s: &str) -> Option<String> {
+    if let Some((amount, c)) = Currency::strip(s) {
+        return Some(with_point(amount)? + c.sign());
+    }
     let (body, percent) = s.strip_suffix('%').map_or((s, ""), |b| (b.trim_end(), "%"));
     let (sign, body) = body.strip_prefix('-').map_or(("", body), |b| ("-", b));
     let (int, frac) = body.split_once(',').map_or((body, None), |(i, f)| (i, Some(f)));
@@ -307,7 +312,7 @@ mod tests {
         for (field, want) in [("42", 42.0), ("-1.5", -1.5), ("0", 0.0), ("0.5", 0.5), ("1,234", 1234.0), ("2.5e-3", 0.0025)] {
             assert_eq!(value(field, false), num(want), "{field}");
         }
-        assert_eq!(value("$5.10", false), (Value::Num(5.1), Format::Currency));
+        assert_eq!(value("$5.10", false), (Value::Num(5.1), Format::Currency(Currency::Usd)));
         assert_eq!(value("12.5%", false), (Value::Num(0.125), Format::Percent(1)));
         assert_eq!(value("2027-04-10", false).1, Format::Date);
         for field in ["007", "-01", "4276123456789012", "+79991234567", "03/04/2026", "=1+1", "'x", "12E5", "1,5", "NaN", " a "] {
@@ -316,6 +321,10 @@ mod tests {
         for (field, want) in [("1,5", 1.5), ("1 234,56", 1234.56), ("-1\u{A0}234\u{202F}567", -1_234_567.0), ("0,5", 0.5), ("2.5", 2.5)] {
             assert_eq!(value(field, true), num(want), "{field}");
         }
+        for field in ["-1 234,50 ₽", "-1\u{A0}234,5\u{A0}₽"] {
+            assert_eq!(value(field, true), (Value::Num(-1234.5), Format::Currency(Currency::Rub)), "{field}");
+        }
+        assert_eq!(value("007 ₽", false).1, Format::General);
         assert_eq!(value("12,5%", true), (Value::Num(0.125), Format::Percent(1)));
         for field in ["1 23", "12 34,5", "8 800 555", "1,2,3"] {
             let text = Value::Text(field.into());

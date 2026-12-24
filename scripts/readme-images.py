@@ -68,7 +68,7 @@ WITH_GOOGLE = {"nimi"}
 CLOSEUP = (470, 300)
 FEATURES = [
     ("nimi", (0, 240), "iCloud and Google Drive in the sidebar"),
-    ("leko-formats", (530, 0), "Number, percent and date formats"),
+    ("leko-formats", (530, 0), "Currency, percent and date formats"),
     ("pona", (300, 285), "Markdown signs show only at the caret"),
     ("pona-reading", (300, 245), "Reading view with finished tables"),
 ]

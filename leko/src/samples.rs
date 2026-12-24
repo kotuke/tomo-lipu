@@ -2,6 +2,7 @@
 
 use shelf::Doc;
 
+use crate::currency::Currency;
 use crate::format::Format;
 use crate::formula::{Pos, Range};
 use crate::sheet::{Alert, HAlign, Sheet, Style};
@@ -88,7 +89,7 @@ fn budget() -> Sheet {
     );
     s.restyle(range("A1", "E1"), header);
     s.restyle(range("B1", "E1"), |st| st.align = Some(HAlign::Right));
-    s.restyle(range("B2", "D11"), |st| st.format = Format::Currency);
+    s.restyle(range("B2", "D11"), |st| st.format = Format::Currency(Currency::Usd));
     s.restyle(range("D2", "D11"), |st| st.alert = Some(Alert::Negative));
     s.restyle(range("E2", "E11"), |st| {
         st.format = Format::Percent(0);
@@ -99,7 +100,7 @@ fn budget() -> Sheet {
         st.bold = true;
         st.fill = Some(SUMMARY_FILL);
     });
-    s.restyle(range("H2", "H4"), |st| st.format = Format::Currency);
+    s.restyle(range("H2", "H4"), |st| st.format = Format::Currency(Currency::Usd));
     s.restyle(range("H4", "H4"), |st| {
         st.bold = true;
         st.color = Some(GREEN);
@@ -127,7 +128,7 @@ fn lisbon() -> Sheet {
     s.restyle(range("C1", "C1"), |st| st.align = Some(HAlign::Right));
     s.restyle(range("A2", "A5"), |st| st.align = Some(HAlign::Left));
     s.restyle(range("A6", "C6"), |st| st.bold = true);
-    s.restyle(range("C2", "C6"), |st| st.format = Format::Currency);
+    s.restyle(range("C2", "C6"), |st| st.format = Format::Currency(Currency::Usd));
     s.forget_history();
     s
 }
@@ -147,7 +148,7 @@ fn mortgage() -> Sheet {
             &["Total interest", "=B6*B4*12-B5"],
         ],
     );
-    s.restyle(range("B5", "B7"), |st| st.format = Format::Currency);
+    s.restyle(range("B5", "B7"), |st| st.format = Format::Currency(Currency::Usd));
     s.restyle(range("A6", "B6"), |st| st.bold = true);
     s.forget_history();
     s

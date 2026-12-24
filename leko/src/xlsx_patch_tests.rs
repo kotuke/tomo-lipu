@@ -128,7 +128,7 @@ fn styles_change_only_where_asked() {
         |s| s.color = Some(0x123456),
         |s| s.fill = Some(0xABCDEF),
         |s| s.align = Some(HAlign::Center),
-        |s| s.format = Format::Currency,
+        |s| s.format = Format::Currency(Currency::Rub),
         |s| s.format = Format::Percent(1),
         |s| s.format = Format::Date,
     ];
@@ -271,4 +271,24 @@ fn rows_an_older_version_never_saw_stay_in_the_file() {
     old.sheet.set(at("A2"), "5");
     let out = patch(&old, file_with(&xml(1500)), "One").unwrap();
     assert!(sheet(&out).contains("<f>SUM(A:A)</f><v>1503</v>"));
+}
+
+/// Книга, которую сохранила версия, знавшая только доллары.
+#[test]
+fn signs_an_older_version_never_saw_stay_in_the_file() {
+    let bytes = edit(&file(), |b| {
+        b.sheet.set(at("A2"), "1 ₽");
+        b.sheet.set(at("A3"), "€2");
+    })
+    .unwrap();
+    let new = open(&bytes);
+    assert_eq!((new.sheet.display(at("A2")), new.sheet.display(at("A3"))), ("1.00\u{A0}₽".into(), "€2.00".into()));
+    let mut old = open(&bytes);
+    old.currencies = false;
+    old.sheet.restyle(Range::new(at("A2"), at("A3")), |s| s.format = Format::Number);
+    assert_eq!(sheet(&patch(&old, bytes.clone(), "One").unwrap()), sheet(&bytes), "без правок файл прежний");
+    old.sheet.set(at("A2"), "7");
+    let out = patch(&old, bytes, "One").unwrap();
+    assert!(is_same(&old, &open(&out)));
+    assert_eq!(open(&out).sheet.display(at("A2")), "7.00\u{A0}₽");
 }

@@ -354,9 +354,17 @@ fn menu(s: &App) -> Option<El> {
     let mut list = col();
     let anchor = match menu {
         Menu::Format => {
-            for f in Format::MENU {
+            let rare = Some(st.format).filter(|f| matches!(f, Format::Currency(_)) && !Format::MENU.contains(f));
+            let mut formats = Format::MENU.to_vec();
+            let last = formats.iter().rposition(|f| matches!(f, Format::Currency(_))).map_or(0, |i| i + 1);
+            formats.splice(last..last, rare);
+            for f in formats {
                 let on = f.name() == st.format.name();
-                list = list.child(menu_item(f.name(), on, None, move |s, tx| s.restyle(tx, |st| st.format = f)));
+                let name = match f {
+                    Format::Currency(c) => format!("{} ({})", c.name(), c.sign()),
+                    f => f.name().into(),
+                };
+                list = list.child(menu_item(&name, on, None, move |s, tx| s.restyle(tx, |st| st.format = f)));
             }
             "menu-format"
         }
@@ -400,6 +408,6 @@ fn menu(s: &App) -> Option<El> {
     Some(ui::menu(list, anchor, |s: &mut App| s.menu = None))
 }
 
-fn menu_item(name: &'static str, on: bool, dot: Option<Color>, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+fn menu_item(name: &str, on: bool, dot: Option<Color>, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     ui::menu_item(App::theme(), name, on, dot, f)
 }

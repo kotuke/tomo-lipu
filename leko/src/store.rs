@@ -6,7 +6,8 @@ use rune::rune_json::{Value, json};
 use shelf::{Body, Foreign, Imported};
 
 use crate::csv;
-use crate::format::Format;
+use crate::currency::Currency;
+use crate::format::{Format, parse_input};
 use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
 use crate::sheets::Grid;
 use crate::sheet::{Alert, HAlign, Sheet, Style};
@@ -27,17 +28,24 @@ impl Body for Book {
         let widths: Vec<Value> = self.widths.iter().map(|w| f64::from(*w).into()).collect();
         let cells: Vec<Value> =
             self.sheet.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
-        json!({ "rows": self.rows as i64, "widths": widths, "cells": cells })
+        json!({ "rows": self.rows as i64, "currencies": self.currencies, "widths": widths, "cells": cells })
     }
 
     fn load(v: &Value) -> Option<Self> {
+        let currencies = v.get("currencies").and_then(Value::as_bool).unwrap_or(false);
         let mut cells = Vec::new();
         for c in v.get("cells")?.as_array()? {
             let [at, input, style] = c.as_array()? else { return None };
             let p = Pos::parse(at.as_str()?).filter(|p| p.row < ROWS && p.col < COLS)?;
-            cells.push((p, input.as_str()?.to_owned(), load_style(style)?));
+            let mut input = input.as_str()?.to_owned();
+            // Для прежних версий «5 ₽» было текстом, текстом ему и оставаться.
+            if !currencies && matches!(parse_input(&input).1, Format::Currency(_)) && !input.trim_start_matches('-').starts_with('$') {
+                input.insert(0, '\'');
+            }
+            cells.push((p, input, load_style(style)?));
         }
         let mut book = Self::new(Sheet::from_cells(cells));
+        book.currencies = currencies;
         for (w, v) in book.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
             *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
         }
@@ -49,7 +57,7 @@ impl Body for Book {
     }
 
     fn is_outdated(&self) -> bool {
-        self.rows < ROWS
+        self.rows < ROWS || !self.currencies
     }
 
     fn preview(&self) -> String {
@@ -104,7 +112,8 @@ pub fn save_style(st: Style) -> Value {
     match st.format {
         Format::General => {}
         Format::Number => put("format", "number".into()),
-        Format::Currency => put("format", "currency".into()),
+        Format::Currency(Currency::Usd) => put("format", "currency".into()),
+        Format::Currency(c) => put("format", format!("currency-{}", c.id()).into()),
         Format::Percent(d) => put("format", format!("percent{d}").into()),
         Format::Date => put("format", "date".into()),
     }
@@ -147,8 +156,10 @@ pub fn load_style(v: &Value) -> Option<Style> {
             "format" => {
                 st.format = match v.as_str()? {
                     "number" => Format::Number,
-                    "currency" => Format::Currency,
+                    // Так доллар записан с тех времён, когда других валют не было.
+                    "currency" => Format::Currency(Currency::Usd),
                     "date" => Format::Date,
+                    s if s.starts_with("currency-") => Format::Currency(Currency::from_id(&s["currency-".len()..])?),
                     s => Format::Percent(s.strip_prefix("percent")?.parse().ok()?),
                 }
             }
@@ -209,12 +220,30 @@ mod tests {
     }
 
     #[test]
+    fn currencies_are_kept_and_old_texts_stay_texts() {
+        let mut b = Book::default();
+        for (i, input) in ["5 ₽", "€7", "$9", "'5 ₽"].into_iter().enumerate() {
+            b.sheet.set(Pos::new(i, 0), input);
+        }
+        let shown = |b: &Book| [0, 1, 2, 3].map(|i| b.sheet.display(Pos::new(i, 0)));
+        assert_eq!(shown(&reload(&b)), ["5.00\u{A0}₽", "€7.00", "$9.00", "5 ₽"]);
+        assert!(!reload(&b).is_outdated());
+        // Прежняя версия считала текстом всё, кроме долларов.
+        let old = r#"{"rows":10000,"widths":[],"cells":[["A1","5 ₽",{}],["A2","$9",{"format":"currency"}]]}"#;
+        let old = Book::load(&parse_owned(old).unwrap()).unwrap();
+        assert!(old.is_outdated());
+        assert_eq!(shown(&old)[..2], ["5 ₽", "$9.00"]);
+        assert_eq!(old.sheet.value(Pos::new(0, 0)), crate::formula::Value::Text("5 ₽".into()));
+    }
+
+    #[test]
     fn unknown_or_broken_data_is_refused() {
         for bad in [
             r#"{"widths":[]}"#,
             r#"{"widths":[],"cells":[["A1","x"]]}"#,
             r#"{"widths":[],"cells":[["A10001","x",{}]]}"#,
             r#"{"widths":[],"cells":[["A1","x",{"format":"roman"}]]}"#,
+            r#"{"widths":[],"cells":[["A1","x",{"format":"currency-xyz"}]]}"#,
             r#"{"widths":[],"cells":[["A1","x",{"blink":true}]]}"#,
         ] {
             assert!(Book::load(&parse_owned(bad).unwrap()).is_none(), "{bad}");

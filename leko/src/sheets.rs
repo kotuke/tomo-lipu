@@ -57,9 +57,8 @@ fn read_format(v: Option<&Json>) -> Format {
     let pattern = string(v, &["pattern"]);
     match v.get("type").and_then(Json::as_str) {
         Some("NUMBER") => Format::Number,
-        // Здесь есть только доллары. Другую валюту всё равно покажет текст, полученный от Google.
-        Some("CURRENCY") if pattern.contains('$') => Format::Currency,
-        Some("CURRENCY") => Format::Number,
+        // Незнакомую валюту всё равно покажет текст, полученный от Google.
+        Some("CURRENCY") => crate::xlsx::currency(&pattern).map_or(Format::Number, Format::Currency),
         Some("PERCENT") => {
             let decimals = pattern.split_once('.').map_or(0, |(_, d)| d.bytes().take_while(|b| *b == b'0').count());
             Format::Percent(decimals.min(6) as u8)
@@ -74,7 +73,7 @@ fn write_format(f: Format) -> Option<Json> {
     match f {
         Format::General => None,
         Format::Number => of("NUMBER", "#,##0.00"),
-        Format::Currency => of("CURRENCY", "\"$\"#,##0.00"),
+        Format::Currency(c) => of("CURRENCY", &c.code()),
         Format::Percent(0) => of("PERCENT", "0%"),
         Format::Percent(d) => of("PERCENT", &format!("0.{}%", "0".repeat(usize::from(d)))),
         Format::Date => of("DATE", "mmm d, yyyy"),
@@ -923,7 +922,7 @@ mod tests {
                         3 => sheet.clear(Range::new(at, to)),
                         4 => sheet.restyle(Range::new(at, to), |st| st.bold = !st.bold),
                         5 => sheet.restyle(Range::new(at, to), |st| st.fill = (n > 50).then_some(n * 1000)),
-                        6 => sheet.restyle(Range::new(at, to), |st| st.format = Format::MENU[n as usize % 5]),
+                        6 => sheet.restyle(Range::new(at, to), |st| st.format = Format::MENU[n as usize % Format::MENU.len()]),
                         _ => {
                             sheet.undo();
                         }

@@ -27,6 +27,9 @@ pub struct Book {
     /// Высота листа, на которой книга прочитана. У старых документов она меньше [`ROWS`]:
     /// о строках ниже такая книга ничего не знает, и в файле они не удалены.
     pub rows: usize,
+    /// Книга прочитана версией, которая знает не только доллары. У старых документов суммы в других
+    /// валютах записаны обычными числами, а в файле знак есть.
+    pub currencies: bool,
 }
 
 impl Default for Book {
@@ -37,7 +40,7 @@ impl Default for Book {
 
 impl Book {
     pub fn new(sheet: Sheet) -> Self {
-        Self { sheet, widths: [104.0; COLS], rows: ROWS }
+        Self { sheet, widths: [104.0; COLS], rows: ROWS, currencies: true }
     }
 
     /// Левый край столбца в координатах области ячеек, без полосы с номерами строк.

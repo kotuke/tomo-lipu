@@ -19,6 +19,9 @@ pub const SEARCH_FIELD: &str = "search-field";
 pub const TITLE_FIELD: &str = "title-field";
 pub const LINK_FIELD: &str = "link-field";
 
+/// Значки файлов: мельче знак в углу листа уже не разобрать.
+const FILE: f32 = 16.0;
+
 pub const CLEAR: Color = Color::TRANSPARENT;
 
 #[macro_export]
@@ -311,7 +314,7 @@ fn google<S: Shell>(s: &S) -> Option<Source<'_, S>> {
         name: "Google Drive",
         drive: lib.drive()?,
         opening: &lib.opening,
-        mark: &ic::GOOGLE,
+        mark: &ic::FILE_GOOGLE,
         shelved,
         open: S::open_file,
         toggle: |s, id| s.library_mut().toggle(id),
@@ -330,19 +333,19 @@ fn icloud<S: Shell>(s: &S) -> Option<Source<'_, S>> {
         name: crate::icloud::NAME,
         drive: lib.icloud_tree()?,
         opening: &lib.icloud.as_ref()?.opening,
-        mark: &ic::APPLE,
+        mark: &ic::FILE_APPLE,
         shelved,
         open: S::open_icloud_file,
         toggle: |s, id| s.library_mut().toggle_icloud(id),
     })
 }
 
-/// Откуда документ: из Google, из iCloud или только с этого Mac.
-fn mark<B: Body>(d: &Doc<B>) -> Option<&'static Icon> {
+/// Значок файла говорит и о том, где файл лежит: в Google, в iCloud или только на этом Mac.
+fn mark<B: Body>(d: &Doc<B>) -> &'static Icon {
     match (&d.link, &d.file) {
-        (Some(_), _) => Some(&ic::GOOGLE),
-        (_, Some(_)) => Some(&ic::APPLE),
-        _ => None,
+        (Some(_), _) => &ic::FILE_GOOGLE,
+        (_, Some(_)) => &ic::FILE_APPLE,
+        _ => &ic::FILE_TEXT,
     }
 }
 
@@ -353,10 +356,12 @@ fn found_list<S: Shell>(s: &S, now: i64) -> El {
     let lib = s.library();
     let mut list = col().w_full().gap(2.0).px(8.0);
     let mut none = true;
+    // Пока облаков нет, все документы лежат здесь, и говорить об этом у каждого незачем.
+    let marked = google(s).is_some() || icloud(s).is_some();
     for i in lib.found() {
         let d = &lib.docs[i];
         none = false;
-        list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), now));
+        list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), marked, now));
     }
     let q = lib.search.text.trim().to_lowercase();
     for source in [google(s), icloud(s)].into_iter().flatten() {
@@ -394,7 +399,7 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
                 .gap(6.0)
                 .items_center()
                 .child(text(f.name.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
-                .child(icon(source.mark, 14.0).color(muted())),
+                .child(icon(source.mark, FILE).color(muted())),
         )
         .child(
             text(if opening { "Opening…".into() } else { path })
@@ -538,7 +543,7 @@ fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: &'stat
         .label(label)
         .help(name)
         .child(el().size(12.0, 12.0).children(fold.map(chevron)))
-        .child(icon(i, 15.0).color(ink))
+        .child(icon(i, FILE).color(ink))
         .child(text(name).font(font(13.0, if on { 600.0 } else { 400.0 })).grow(1.0).min_w(0.0).truncate())
 }
 
@@ -556,7 +561,7 @@ fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
     let id = d.id.clone();
     let on = i == lib.current;
     let under_menu = lib.menu_for.as_ref() == Some(&d.id);
-    let line = tree_row(format!("doc-{id}"), &title, level, None, mark(d).unwrap_or(&ic::FILE_TEXT), if on { ink() } else { muted() }, on)
+    let line = tree_row(format!("doc-{id}"), &title, level, None, mark(d), if on { ink() } else { muted() }, on)
         .border(1.5, if under_menu { theme.accent } else { CLEAR })
         .on_press(move |s: &mut S, tx: &mut Tx| s.open_doc(i, tx))
         .on_secondary_press(move |s: &mut S, at, tx| s.doc_menu(&id, at, tx));
@@ -672,7 +677,7 @@ fn cloud_status<S: Shell>(st: Status, mark: &'static Icon, foot: El) -> El {
 }
 
 /// `under_menu`: рамка показывает, к какому документу относится открытое контекстное меню.
-fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, now: i64) -> El {
+fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, marked: bool, now: i64) -> El {
     let id = d.id.clone();
     let theme = S::theme();
     let preview = d.preview();
@@ -697,7 +702,7 @@ fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, no
                 .gap(6.0)
                 .items_center()
                 .child(text(d.title.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
-                .children(mark(d).map(|i| icon(i, 14.0).color(muted()))),
+                .children(marked.then(|| icon(mark(d), FILE).color(muted()))),
         )
         .child(
             row()
@@ -727,7 +732,7 @@ pub fn menu<S: 'static>(list: El, anchor: &'static str, dismiss: fn(&mut S)) -> 
 
 pub fn menu_item<S: 'static>(
     theme: Theme,
-    name: &'static str,
+    name: &str,
     on: bool,
     dot: Option<Color>,
     f: impl Fn(&mut S, &mut Tx) + 'static,
@@ -744,7 +749,7 @@ pub fn menu_item<S: 'static>(
         .fill(if on { theme.selected } else { CLEAR })
         .hover(if on { theme.selected } else { hover() })
         .role("menuitem")
-        .label(name)
+        .label(name.to_owned())
         .on_press(f)
         .children(dot)
         .child(text(name).font(font(13.0, 400.0)))

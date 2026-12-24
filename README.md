@@ -73,7 +73,8 @@ A word count and the reading time are always in view.
 
 ## <img src="docs/images/icon-leko.png" alt="" width="32" height="32" align="top"> Leko
 
-Spreadsheets with formulas and number, dollar, percent and date formats.
+Spreadsheets with formulas and number, percent, date and currency formats,
+from dollars to rubles and yen.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
 cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 26 columns. Leko says so when a file has more.
