@@ -6,8 +6,8 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Cx, El, Icon, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::dates;
-use crate::google::drive::{Drive, Item, ROOT, SHARED};
-use crate::google::{ApiError, Side as GoogleSide, Status};
+use crate::google::drive::{Drive, Item, ROOT};
+use crate::google::{ApiError, Side as GoogleSide, Status, Wish};
 use crate::icons as ic;
 use crate::library::{Body, Doc, Library, Notice, Offer};
 use crate::updates::State;
@@ -72,6 +72,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(menu)
         .children(delete_dialog(s))
         .children(clash_dialog(s))
+        .children(google_dialog(s))
         .children(notice_dialog(s))
         .children(updates_dialog(s))
         .children(s.library().dropping.then(|| drop_frame(S::theme())))
@@ -423,13 +424,11 @@ fn tree<S: Shell>(s: &S) -> El {
     if let Some(source) = google(s) {
         rows.push(section(source.name));
         roots(s, &source, source.drive.trouble.is_some(), &mut rows);
-        if source.drive.kids(SHARED).next().is_some() {
-            let open = source.drive.is_open(SHARED);
-            rows.push(shared_section::<S>(open));
-            if open {
-                branch(s, &source, SHARED, 0, &mut rows);
-            }
-        }
+        // В списке только выбранные файлы, поэтому путь к остальным должен быть на виду.
+        let pick = tree_row("pick-google".into(), "Choose Files…", 0, None, &ic::PLUS, muted(), false)
+            .help("Choose files in Google Drive")
+            .role("button");
+        rows.push(pick.on_press(S::pick_google));
     }
     col().key("tree").role("tree").label("Documents").w_full().gap(2.0).px(8.0).pb(8.0).children(rows)
 }
@@ -510,19 +509,6 @@ fn icloud_section<S: Shell>() -> El {
 
 fn section(name: &'static str) -> El {
     row().w_full().px(10.0).pt(10.0).pb(3.0).child(text(name).font(font(11.0, 600.0)).color(muted()))
-}
-
-fn shared_section<S: Shell>(open: bool) -> El {
-    section("Shared with Me")
-        .key("shared")
-        .items_center()
-        .radius(6.0)
-        .hover(hover())
-        .role("treeitem")
-        .label(if open { "Shared with Me, expanded" } else { "Shared with Me, collapsed" })
-        .on_press(|s: &mut S, _: &mut Tx| s.library_mut().toggle(SHARED))
-        .child(el().grow(1.0))
-        .child(chevron(open))
 }
 
 fn chevron(open: bool) -> El {
@@ -621,7 +607,7 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
     };
     let list: Vec<_> = [
         (lib.has_icloud() && lib.icloud_tree().is_none(), "connect-icloud", "Connect iCloud", &ic::APPLE, Offer::Icloud, S::connect_icloud as Press<S>),
-        (lib.can_connect(), "connect-google", "Connect Google", &ic::GOOGLE, Offer::Google, S::connect_google),
+        (lib.can_connect(), "connect-google", "Connect Google", &ic::GOOGLE, Offer::Google, S::pick_google),
     ]
     .into_iter()
     .filter(|(can, .., offer, _)| *can && !lib.is_offer_hidden(*offer))
@@ -647,7 +633,7 @@ fn account_row<S: Shell>(d: &Drive) -> El {
     match &d.trouble {
         Some(ApiError::SignIn) => line
             .label("Sign in to Google again")
-            .on_press(S::connect_google)
+            .on_press(S::sign_in_google)
             .child(says("Sign in to Google again", red())),
         Some(ApiError::Missing | ApiError::Denied(_) | ApiError::Refused(_)) => line
             .label("Can’t list the files")
@@ -884,6 +870,58 @@ fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
             dialog_button::<S>("keep-mine", "Keep Mine", S::theme().accent, white(), |s, tx| {
                 s.answer(GoogleSide::Mine, tx);
             }),
+        ],
+    ))
+}
+
+/// Объяснение перед входом в Google: что откроется, к чему приложение получит доступ и где это хранится.
+/// Правила Google требуют показать его в самом приложении и до согласия.
+fn google_dialog<S: Shell>(s: &S) -> Option<El> {
+    let lib = s.library();
+    let (app, noun) = (S::NAME, S::NOUN.to_lowercase());
+    let title_of = |id: &str| lib.position(id).map_or("", |i| &lib.docs[i].title);
+    let access = format!("{app} can open, change and rename only the files you choose and the ones it creates. It can’t see the rest of your Drive.");
+    let copies = "Copies of these files stay on this Mac so you can work offline. They are sent only to Google.".to_owned();
+    let (title, lines) = match lib.asking.as_ref()? {
+        Wish::Pick => (
+            "Connect Google Drive".to_owned(),
+            vec![format!("Your browser will open. Sign in to Google, allow access and choose the {noun}s to edit here."), access, copies],
+        ),
+        Wish::Upload(id) => (
+            format!("Save “{}” to Google Drive", title_of(id.as_str())),
+            vec![format!("Your browser will open. Sign in to Google and allow access. {app} then creates the file in your Drive."), access, copies],
+        ),
+        Wish::SignIn => (
+            "Sign in to Google again".to_owned(),
+            vec!["Google asks for this from time to time. Your browser will open. Changes made here in the meantime are sent afterwards.".to_owned(), access, copies],
+        ),
+        Wish::Again(file) => {
+            let of = |d: &&Doc<S::Body>| d.link.as_ref().is_some_and(|l| l.file == *file);
+            let title = lib.docs.iter().find(of).map_or("", |d| &d.title);
+            (
+                format!("Choose “{title}” again"),
+                vec![
+                    format!("Google doesn’t let {app} open this file. It may have been deleted, or access to it ended."),
+                    "If it’s still in your Drive, choose it in the browser window that opens. The copy on this Mac stays either way.".to_owned(),
+                ],
+            )
+        }
+    };
+    let policy = row()
+        .key("privacy")
+        .role("link")
+        .label("Privacy policy")
+        .on_press(S::show_privacy)
+        .child(text("Privacy policy").font(font(13.0, 500.0)).color(S::theme().accent));
+    Some(dialog_with(
+        "google-dialog",
+        title,
+        lines,
+        Some(policy),
+        |s: &mut S| s.library_mut().asking = None,
+        vec![
+            dialog_button::<S>("cancel-google", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().asking = None),
+            dialog_button::<S>("open-google", "Open Browser", S::theme().accent, white(), S::proceed_google),
         ],
     ))
 }

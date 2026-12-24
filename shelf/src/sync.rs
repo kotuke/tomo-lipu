@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rune::{Tx, WakeKey};
 
-use crate::google::drive::{AGAIN, EVERY};
+use crate::google::drive::{AGAIN, EVERY, SOON};
 use crate::google::{ApiError, Cloud, Drive, Event, Google, IDLE, Job, LONGEST, Link, Opened, Side, Status, Trouble, Wish, full_name};
 use crate::library::{Body, Library, Notice};
 
@@ -24,11 +24,20 @@ fn explain<B, C: Cloud<B>>(e: &ApiError) -> String {
         ApiError::Offline => "Can’t reach Google. Check the internet connection.".into(),
         ApiError::Busy => "Google is busy. Try again in a minute.".into(),
         ApiError::SignIn => "Sign in to Google again.".into(),
-        ApiError::Missing => "The file was deleted, or this Google account can’t open it.".into(),
+        ApiError::Missing => "The file was deleted, or access to it ended.".into(),
         // Текст Google называет выключенный API и даёт ссылку, где его включить.
         ApiError::Denied(why) if !why.is_empty() => why.clone(),
         ApiError::Denied(_) => "This Google account can’t change the file.".into(),
         ApiError::Refused(why) => format!("{} didn’t accept the request: {why}", C::PRODUCT),
+    }
+}
+
+/// Без доступа к файлу Google отвечает и «нет такого файла», и запретом. Выключенный API это другое:
+/// о нём нужно рассказать словами самого Google.
+fn unseen(e: ApiError) -> ApiError {
+    match e {
+        ApiError::Denied(why) if !why.contains("has not been used") => ApiError::Missing,
+        e => e,
     }
 }
 
@@ -151,7 +160,7 @@ impl<B: Body> Library<B> {
                 g.wish = None;
                 self.notice = notice(CANT_CONNECT, why);
             }
-            Event::SignedIn => {
+            Event::SignedIn(files) => {
                 g.signed();
                 g.send::<B>(Job::SignedIn);
                 for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
@@ -161,13 +170,17 @@ impl<B: Body> Library<B> {
                         l.next = t;
                     }
                 }
-                if let Some(Wish::Upload(id)) = g.wish.take() {
-                    self.create(g, &id);
-                }
                 let d = self.drive.get_or_insert_with(Drive::default);
                 d.trouble = None;
                 d.next = t;
+                d.await_files(files.clone());
                 self.keep_drive();
+                match (g.wish.take(), files.first()) {
+                    (Some(Wish::Upload(id)), _) => self.create(g, &id),
+                    // Остальные выбранные файлы ждут в боковой панели: открывать сразу все незачем.
+                    (Some(Wish::Pick), Some(first)) => self.download(g, first),
+                    _ => {}
+                }
             }
             Event::Listed(got) => {
                 // Пока список шёл, из Google могли выйти.
@@ -177,7 +190,7 @@ impl<B: Body> Library<B> {
                     Ok(l) => {
                         d.fill(l);
                         d.trouble = None;
-                        d.next = t + EVERY;
+                        d.next = t + if d.is_short() { SOON } else { EVERY };
                         self.keep_drive();
                     }
                     Err(e) => {
@@ -191,6 +204,7 @@ impl<B: Body> Library<B> {
                 match found {
                     Ok(o) => self.arrived.push((file, o)),
                     Err(e) => {
+                        let e = unseen(e);
                         self.notice = notice("Can’t open the file", explain::<B, Cl<B>>(&e));
                         if let Some(d) = self.drive.as_mut().filter(|_| e == ApiError::SignIn) {
                             d.trouble = Some(e);
@@ -198,7 +212,7 @@ impl<B: Body> Library<B> {
                     }
                 }
             }
-            Event::Created { doc, made } => self.created(g, &doc, made, t),
+            Event::Created { doc, made } => self.created(&doc, made, t),
             Event::Pulled { doc, got } => {
                 let Some(i) = self.position(&doc) else { return };
                 let Some(l) = &mut self.docs[i].link else { return };
@@ -216,7 +230,7 @@ impl<B: Body> Library<B> {
                             self.take_in(i, state, None, t, now);
                         }
                     }
-                    Err(e) => l.fail(e, t),
+                    Err(e) => l.fail(unseen(e), t),
                 }
             }
             Event::Pushed { doc, after, done } => {
@@ -329,7 +343,7 @@ impl<B: Body> Library<B> {
         }
     }
 
-    fn created(&mut self, g: &mut Google<Cl<B>>, doc: &str, made: Result<(String, Opened<Cl<B>>), ApiError>, t: f64) {
+    fn created(&mut self, doc: &str, made: Result<(String, Opened<Cl<B>>), ApiError>, t: f64) {
         self.creating.retain(|id| id != doc);
         match made {
             Ok((file, o)) => {
@@ -344,8 +358,7 @@ impl<B: Body> Library<B> {
                 }
             }
             Err(ApiError::SignIn) => {
-                g.wish = Some(Wish::Upload(doc.to_owned()));
-                g.sign_in::<B>();
+                self.asking = Some(Wish::Upload(doc.to_owned()));
             }
             Err(e) => self.notice = notice("Can’t save to Google", explain::<B, Cl<B>>(&e)),
         }
@@ -421,15 +434,20 @@ impl<B: Body> Library<B> {
         }
     }
 
-    /// Скачивает файл из дерева. Покажет его, только если пользователь дождётся на том же документе.
+    /// Скачивает файл из списка. Покажет его, только если пользователь дождётся на том же документе.
     pub(crate) fn fetch(&mut self, file: &str) {
-        let Some(g) = &mut self.google else { return };
+        let Some(mut g) = self.google.take() else { return };
+        self.download(&mut g, file);
+        self.google = Some(g);
+        self.reveal(file);
+    }
+
+    fn download(&mut self, g: &mut Google<Cl<B>>, file: &str) {
         self.wanted = Some((file.to_owned(), self.docs[self.current].id.clone()));
         if !self.opening.iter().any(|f| f == file) {
             self.opening.push(file.to_owned());
             g.send::<B>(Job::Open { file: file.to_owned() });
         }
-        self.reveal(file);
     }
 
     pub(crate) fn reveal(&mut self, file: &str) {
@@ -450,22 +468,39 @@ impl<B: Body> Library<B> {
         }
     }
 
-    /// Начинает то, для чего нужен вход.
+    /// Работает ли сейчас вход в Google.
+    fn is_connected(&self) -> bool {
+        self.drive.as_ref().is_some_and(|d| d.trouble != Some(ApiError::SignIn))
+    }
+
+    /// Начинает то, для чего нужен Google. Перед входом сначала объясняет, что будет: окно с вопросом
+    /// покажет `asking`, а продолжит [`Self::proceed`].
     pub(crate) fn wish(&mut self, wish: Wish) {
         let Some(mut g) = self.google.take() else { return };
         if g.has_client() {
-            match &wish {
-                // Возможно, вход уже есть. Если нет, `created` откроет его сам.
-                Wish::Upload(id) => {
-                    let id = id.clone();
-                    self.create(&mut g, &id);
-                }
-                Wish::Connect => g.sign_in::<B>(),
+            match wish {
+                // Возможно, вход уже есть. Если нет, о нём спросит `created`.
+                Wish::Upload(id) => self.create(&mut g, &id),
+                Wish::Pick if self.is_connected() => self.sign_in(&mut g, Wish::Pick),
+                wish => self.asking = Some(wish),
             }
         } else {
             self.notice = notice("Google isn’t available", format!("This copy of {} was built without Google access.", g.app()));
         }
         self.google = Some(g);
+    }
+
+    /// Человек прочитал объяснение и согласился открыть браузер.
+    pub(crate) fn proceed(&mut self) {
+        let Some(mut g) = self.google.take() else { return };
+        if let Some(wish) = self.asking.take() {
+            self.sign_in(&mut g, wish);
+        }
+        self.google = Some(g);
+    }
+
+    fn sign_in(&self, g: &mut Google<Cl<B>>, wish: Wish) {
+        g.sign_in::<B>(wish, self.drive.as_ref().map_or("", |d| &d.account));
     }
 
     pub(crate) fn sign_out(&mut self) {
@@ -539,6 +574,12 @@ impl<B: Body> Library<B> {
         }
     }
 
+    /// Что сейчас говорит строка о Google, для тестов.
+    #[doc(hidden)]
+    pub fn status_text(&self) -> String {
+        self.status().map(|s| s.text).unwrap_or_default()
+    }
+
     pub(crate) fn status(&self) -> Option<Status> {
         let calm = |text: String| Some(Status { text, bad: false, more: false });
         let act = |text: &str, bad: bool| Some(Status { text: text.into(), bad, more: true });
@@ -576,11 +617,14 @@ impl<B: Body> Library<B> {
         }
         let said = |e: ApiError| explain::<B, Cl<B>>(&e);
         let (title, line) = match l.trouble.clone() {
-            Some(Trouble::SignIn) => return self.wish(Wish::Connect),
+            Some(Trouble::SignIn) => return self.wish(Wish::SignIn),
+            Some(Trouble::Missing) => {
+                let file = l.file.clone();
+                return self.wish(Wish::Again(file));
+            }
             Some(Trouble::Offline) => {
                 ("You’re offline", "Keep working: changes are saved on this Mac and go to Google when the connection is back.".into())
             }
-            Some(Trouble::Missing) => ("Not found in Google", said(ApiError::Missing)),
             Some(Trouble::Denied(why)) => ("Google denied access", said(ApiError::Denied(why))),
             Some(Trouble::Refused(why)) => ("Changes weren’t accepted", said(ApiError::Refused(why))),
             None => return,
@@ -625,7 +669,6 @@ pub(crate) mod tests {
 
     impl Cloud<Note> for Sky {
         const MIME: &'static str = "text/plain";
-        const SCOPE: &'static str = "notes";
         const PRODUCT: &'static str = "Google Notes";
 
         fn save(&self) -> Value {
@@ -803,8 +846,9 @@ pub(crate) mod tests {
         let dir = Temp::new("sync-none");
         let mut lib = dir.open();
         lib.google = Some(Google::with("Test", None, Hosts::local(1), Credentials::memory()));
-        lib.wish(Wish::Connect);
+        lib.wish(Wish::Pick);
         assert_eq!(lib.notice.as_ref().unwrap().title, "Google isn’t available");
+        assert!(lib.asking.is_none());
         assert!(!lib.google.as_ref().unwrap().is_signing());
     }
 
@@ -815,15 +859,15 @@ pub(crate) mod tests {
         lib.save_now(1);
         server(|s| s.files.insert("tree-b".into(), ("Second".into(), "two".into())));
         let mut g = lib.google.take().unwrap();
-        lib.on_event(&mut g, Event::SignedIn, 0.0, 0, &mut |_| Ok(()));
-        let list = listing(&[("f", "root", true, true), ("tree-a", "f", false, true), ("tree-b", "f", false, true)]);
+        lib.on_event(&mut g, Event::SignedIn(Vec::new()), 0.0, 0, &mut |_| Ok(()));
+        let list = listing(&[("tree-a", "", false), ("tree-b", "", false)]);
         lib.on_event(&mut g, Event::Listed(Ok(list)), 0.0, 0, &mut |_| Ok(()));
         lib.google = Some(g);
         assert!(!lib.can_connect());
         lib.fetch("tree-b");
         lib.fetch("tree-b");
         assert_eq!(lib.opening, ["tree-b"], "двойное нажатие не скачивает дважды");
-        assert!(lib.is_wanted("tree-b") && lib.drive().unwrap().is_open("f"));
+        assert!(lib.is_wanted("tree-b"));
         let mut t = 0.0;
         run(&mut lib, &mut t, |l| !l.arrived.is_empty());
         assert!(lib.opening.is_empty());
@@ -845,6 +889,39 @@ pub(crate) mod tests {
         run(&mut lib, &mut t, |l| says(l, "Not found"));
         assert_eq!(lib.doc().0, "one");
         lib.status_press();
-        assert_eq!(lib.notice.as_ref().unwrap().title, "Not found in Google");
+        assert_eq!(lib.asking, Some(Wish::Again("lost".into())), "файл можно выбрать заново");
+        assert!(!lib.google.as_ref().unwrap().is_signing(), "браузер без согласия не открываем");
+        lib.asking = None;
+        // Google мог и запретить: для файла без доступа это то же самое. Выключенный API — нет.
+        let same = |why: &str| unseen(ApiError::Denied(why.into())) == ApiError::Missing;
+        assert!(same("The caller does not have permission") && !same("Google Docs API has not been used in project 1"));
+    }
+
+    #[test]
+    fn the_first_chosen_file_opens_and_the_rest_wait() {
+        let dir = Temp::new("sync-picked");
+        let mut lib = linked(&dir, "picked-a", "one");
+        lib.current = lib.position("other").unwrap();
+        server(|s| s.files.insert("picked-b".into(), ("Second".into(), "two".into())));
+        let mut g = lib.google.take().unwrap();
+        g.wish = Some(Wish::Pick);
+        lib.on_event(&mut g, Event::SignedIn(vec!["picked-b".into(), "picked-c".into()]), 0.0, 0, &mut |_| Ok(()));
+        assert_eq!(lib.opening, ["picked-b"]);
+        assert!(lib.is_wanted("picked-b"));
+        let list = |ids: &[(&str, &str, bool)]| Event::Listed(Ok(listing(ids)));
+        lib.on_event(&mut g, list(&[("picked-b", "", false)]), 1.0, 0, &mut |_| Ok(()));
+        assert_eq!(lib.drive.as_ref().unwrap().next, 1.0 + SOON, "второй файл в список ещё не попал");
+        lib.on_event(&mut g, list(&[("picked-b", "", false), ("picked-c", "", false)]), 4.0, 0, &mut |_| Ok(()));
+        assert_eq!(lib.drive.as_ref().unwrap().next, 4.0 + EVERY);
+        // Повторный выбор возвращает доступ к документу, который уже на полке: открывать его незачем.
+        g.wish = Some(Wish::Again("picked-a".into()));
+        lib.on_event(&mut g, Event::SignedIn(vec!["picked-a".into()]), 5.0, 0, &mut |_| Ok(()));
+        assert_eq!(lib.opening, ["picked-b"]);
+        lib.google = Some(g);
+        lib.wish(Wish::Pick);
+        assert!(lib.asking.is_none() && lib.google.as_ref().unwrap().is_signing(), "вход уже есть, объяснять нечего");
+        lib.sign_out();
+        lib.wish(Wish::Pick);
+        assert_eq!(lib.asking, Some(Wish::Pick));
     }
 }

@@ -1,4 +1,6 @@
-//! Папки и документы для дерева в боковой панели: аккаунта на Google Диске или iCloud Drive.
+//! Папки и документы для дерева в боковой панели: файлов iCloud Drive или Google Диска.
+//!
+//! У Google здесь только то, что человек сам открыл приложению: о папках оно ничего не знает.
 //!
 //! Список приходит целиком и хранится рядом с документами: дерево видно сразу после запуска и без сети.
 
@@ -8,30 +10,29 @@ use rune::rune_json::{self, Value, json};
 
 use super::net::{Api, ApiError, escape};
 
-/// Верхний уровень Диска и раздел с чужими файлами. С идентификаторами Google не совпадут.
+/// Верхний уровень.
 pub const ROOT: &str = "";
-pub const SHARED: &str = "*";
 /// Как часто обновляем список сам по себе и как скоро пробуем снова после сбоя.
 pub(crate) const EVERY: f64 = 180.0;
 pub(crate) const AGAIN: f64 = 30.0;
 /// Глубже вложенность не разбираем: Google не даёт больше ста уровней.
 const DEEPEST: usize = 100;
-const FOLDER: &str = "application/vnd.google-apps.folder";
+/// Только что выбранный файл попадает в список Google не сразу: столько раз и так часто смотрим снова.
+const TRIES: u8 = 6;
+pub(crate) const SOON: f64 = 3.0;
 const VERSION: i64 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
     pub name: String,
-    /// Пусто, если Google не назвал папку.
     parent: String,
     pub folder: bool,
-    mine: bool,
 }
 
 impl Item {
     pub(crate) fn new(id: String, name: String, parent: String, folder: bool) -> Self {
-        Self { id, name, parent, folder, mine: true }
+        Self { id, name, parent, folder }
     }
 }
 
@@ -47,7 +48,6 @@ impl Listing {
 }
 
 pub(super) fn list(api: &Api, mime: &str) -> Result<Listing, ApiError> {
-    // Вход, сделанный до появления дерева, такого доступа не даёт: помогает только новый вход.
     let ask = |url: &str| {
         api.get(url).map_err(|e| match e {
             ApiError::Denied(why) if why.contains("insufficient authentication scopes") => ApiError::SignIn,
@@ -58,20 +58,14 @@ pub(super) fn list(api: &Api, mime: &str) -> Result<Listing, ApiError> {
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
     let about = ask(&format!("{drive}/about?fields=user"))?;
     let account = about.get("user").map(|u| text(u, "emailAddress")).unwrap_or_default();
-    let query = escape(&format!("trashed = false and (mimeType = '{mime}' or mimeType = '{FOLDER}')"));
-    let fields = escape("nextPageToken,files(id,name,mimeType,parents,ownedByMe)");
+    let query = escape(&format!("trashed = false and mimeType = '{mime}'"));
+    let fields = escape("nextPageToken,files(id,name)");
     let mut items = Vec::new();
     let mut page = String::new();
     loop {
         let found = ask(&format!("{drive}/files?pageSize=1000&q={query}&fields={fields}{page}"))?;
         for f in found.get("files").and_then(Value::as_array).into_iter().flatten() {
-            items.push(Item {
-                id: text(f, "id"),
-                name: text(f, "name"),
-                parent: f.get("parents").and_then(|p| p.as_array()?.first()?.as_str()).unwrap_or_default().to_owned(),
-                folder: text(f, "mimeType") == FOLDER,
-                mine: f.get("ownedByMe").and_then(Value::as_bool).unwrap_or(false),
-            });
+            items.push(Item::new(text(f, "id"), text(f, "name"), ROOT.to_owned(), false));
         }
         match text(&found, "nextPageToken") {
             next if next.is_empty() => return Ok(Listing { account, items }),
@@ -89,11 +83,13 @@ pub struct Drive {
     places: HashMap<String, usize>,
     /// Содержимое папок, уже в том порядке, в котором его показывать.
     kids: HashMap<String, Vec<usize>>,
-    /// Раскрытые папки, книги с несколькими листами и раздел `SHARED`.
+    /// Раскрытые папки и книги с несколькими листами.
     open: BTreeSet<String>,
     /// Список уже приходил, хотя бы в прошлый раз.
     pub loaded: bool,
     pub trouble: Option<ApiError>,
+    /// Файлы, которые только что выбрали, и сколько раз ещё ждём их в списке.
+    awaited: (Vec<String>, u8),
     pub(crate) busy: bool,
     pub(crate) next: f64,
 }
@@ -106,12 +102,23 @@ impl Drive {
         self.arrange();
         // Папка могла исчезнуть, а помнить о ней вечно незачем.
         let known = &self.places;
-        self.open.retain(|id| id == SHARED || known.contains_key(id));
+        self.open.retain(|id| known.contains_key(id));
+    }
+
+    pub(crate) fn await_files(&mut self, files: Vec<String>) {
+        self.awaited = (files, TRIES);
+    }
+
+    /// Нет ли в списке того, что только что выбрали. Тогда скоро нужно посмотреть снова.
+    pub(crate) fn is_short(&mut self) -> bool {
+        self.awaited.0.retain(|id| !self.places.contains_key(id));
+        self.awaited.1 = self.awaited.1.saturating_sub(1);
+        !self.awaited.0.is_empty() && self.awaited.1 > 0
     }
 
     fn arrange(&mut self) {
         self.index();
-        // Оставляем только папки, в глубине которых есть документы: на Диске полно папок с фото.
+        // Оставляем только папки, в глубине которых есть документы: в iCloud Drive полно папок с фото.
         let mut kept = vec![false; self.items.len()];
         for i in (0..self.items.len()).filter(|i| !self.items[*i].folder) {
             let mut at = Some(i);
@@ -125,12 +132,7 @@ impl Drive {
         self.index();
         self.kids.clear();
         for i in 0..self.items.len() {
-            let home = match self.folder_of(i) {
-                Some(p) => self.items[p].id.clone(),
-                // Сам корень Диска Google в списке не отдаёт.
-                None if self.items[i].mine => ROOT.to_owned(),
-                None => SHARED.to_owned(),
-            };
+            let home = self.folder_of(i).map_or(ROOT.to_owned(), |p| self.items[p].id.clone());
             self.kids.entry(home).or_default().push(i);
         }
         for list in self.kids.values_mut() {
@@ -191,17 +193,12 @@ impl Drive {
 
     /// Раскрывает всё, что скрывает файл.
     pub(crate) fn reveal(&mut self, id: &str) {
-        let Some(i) = self.places.get(id) else { return };
-        let mut path: Vec<_> = self.above(id).map(|f| f.id.clone()).collect();
-        let top = path.last().and_then(|id| self.places.get(id)).unwrap_or(i);
-        if !self.items[*top].mine {
-            path.push(SHARED.into());
-        }
+        let path: Vec<_> = self.above(id).map(|f| f.id.clone()).collect();
         self.open.extend(path);
     }
 
     pub(crate) fn to_text(&self) -> String {
-        let item = |f: &Item| json!([f.id.clone(), f.name.clone(), f.parent.clone(), f.folder, f.mine]);
+        let item = |f: &Item| json!([f.id.clone(), f.name.clone(), f.parent.clone(), f.folder]);
         let open = self.open.iter().map(|id| id.clone().into()).collect();
         json!({
             "version": VERSION,
@@ -227,7 +224,6 @@ impl Drive {
                 name: text(1)?,
                 parent: text(2)?,
                 folder: v.get(3)?.as_bool()?,
-                mine: v.get(4)?.as_bool()?,
             })
         };
         let mut drive = Self {
@@ -248,13 +244,9 @@ pub(crate) mod tests {
 
     const DOC: &str = "application/vnd.google-apps.document";
 
-    pub(crate) fn listing(items: &[(&str, &str, bool, bool)]) -> Listing {
-        let item = |(id, parent, folder, mine): &(&str, &str, bool, bool)| Item {
-            id: (*id).into(),
-            name: id.to_uppercase(),
-            parent: (*parent).into(),
-            folder: *folder,
-            mine: *mine,
+    pub(crate) fn listing(items: &[(&str, &str, bool)]) -> Listing {
+        let item = |(id, parent, folder): &(&str, &str, bool)| {
+            Item::new((*id).into(), id.to_uppercase(), (*parent).into(), *folder)
         };
         Listing { account: "alex@example.com".into(), items: items.iter().map(item).collect() }
     }
@@ -264,18 +256,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_whole_drive_comes_page_by_page() {
+    fn chosen_files_come_page_by_page() {
         let google = fake_google::start(0);
         google.lock(fake_google::Google::fill_drive);
         let api = Api::local(google.port);
+        assert_eq!(list(&api, DOC).unwrap().items.len(), 6);
+        let chosen = ["night", "hours", "club", "lisbon", "fund"].map(str::to_owned);
+        google.lock(|g| g.picked = Some(chosen.into()));
         let mut d = Drive::default();
         d.fill(list(&api, DOC).unwrap());
         assert!(google.lock(|g| g.calls["list"]) > 1, "поддельный Google отдаёт страницы короче, чем просят");
         assert_eq!(d.account, "alex@example.com");
-        assert_eq!(names(d.kids(ROOT)), ["Library", "Travel", "Studio brief"]);
-        assert_eq!(names(d.kids("library")), ["Events", "Opening Hours"]);
-        assert_eq!(names(d.kids(SHARED)), ["Reading Club"]);
-        assert_eq!(d.path("night"), "Library / Events");
+        assert_eq!(names(d.kids(ROOT)), ["Library Night", "Lisbon in April", "Opening Hours", "Reading Club"]);
+        d.await_files(vec!["night".into(), "brief".into()]);
+        assert!(d.is_short(), "только что выбранного файла в списке ещё нет");
+        google.lock(|g| g.picked.as_mut().unwrap().insert("brief".into()));
+        d.fill(list(&api, DOC).unwrap());
+        assert!(d.has("brief") && !d.is_short());
+        d.await_files(vec!["lost".into()]);
+        assert!((0..10).filter(|_| d.is_short()).count() < 10, "вечно ждать не стоит");
         google.lock(|g| g.fail = Some((403, "Request had insufficient authentication scopes.".into())));
         assert_eq!(list(&api, DOC).err(), Some(ApiError::SignIn));
     }
@@ -284,27 +283,26 @@ pub(crate) mod tests {
     fn only_folders_with_documents_are_shown() {
         let mut d = Drive::default();
         d.fill(listing(&[
-            ("b", "root", false, true),
-            ("photos", "root", true, true),
-            ("raw", "photos", true, true),
-            ("work", "root", true, true),
-            ("deep", "work", true, true),
-            ("a", "deep", false, true),
-            ("theirs", "hidden", true, false),
-            ("c", "theirs", false, false),
+            ("b", "root", false),
+            ("photos", "root", true),
+            ("raw", "photos", true),
+            ("work", "root", true),
+            ("deep", "work", true),
+            ("a", "deep", false),
+            ("theirs", "hidden", true),
+            ("c", "theirs", false),
             // Такого Google не пришлёт, но зависнуть на этом нельзя.
-            ("x", "y", true, true),
-            ("y", "x", true, true),
-            ("z", "x", false, true),
+            ("x", "y", true),
+            ("y", "x", true),
+            ("z", "x", false),
         ]));
-        assert_eq!(names(d.kids(ROOT)), ["WORK", "B"]);
-        assert_eq!(names(d.kids(SHARED)), ["THEIRS"]);
+        assert_eq!(names(d.kids(ROOT)), ["THEIRS", "WORK", "B"]);
         assert!(!d.has("photos") && !d.has("raw"));
         assert!(d.path("z").len() < 1000);
         d.reveal("a");
-        assert!(d.is_open("work") && d.is_open("deep") && !d.is_open(SHARED));
+        assert!(d.is_open("work") && d.is_open("deep") && !d.is_open("theirs"));
         d.reveal("c");
-        assert!(d.is_open("theirs") && d.is_open(SHARED));
+        assert!(d.is_open("theirs"));
         d.reveal("none");
         let again = Drive::from_text(&d.to_text()).unwrap();
         assert_eq!((again.items, again.open), (d.items, d.open));

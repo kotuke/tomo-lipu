@@ -18,7 +18,7 @@ use rune::credentials::Credentials;
 use rune::rune_json::{Value, json};
 
 pub use auth::Client;
-use auth::Ask;
+use auth::{Ask, Pick};
 pub(crate) use auth::Keys;
 pub(crate) use drive::{Drive, Listing};
 pub use net::{Api, ApiError, Hosts, escape};
@@ -77,8 +77,6 @@ pub struct Edits<C> {
 /// Состояние файла в Google и всё, что приложение умеет с ним делать. `B` это документ.
 pub trait Cloud<B>: Clone + PartialEq + Send + Sized + 'static {
     const MIME: &'static str;
-    /// Доступ, с которым можно читать и менять такие документы.
-    const SCOPE: &'static str;
     /// «Google Sheets», «Google Docs».
     const PRODUCT: &'static str;
 
@@ -114,7 +112,6 @@ pub enum Local {}
 
 impl<B> Cloud<B> for Local {
     const MIME: &'static str = "";
-    const SCOPE: &'static str = "";
     const PRODUCT: &'static str = "";
 
     fn save(&self) -> Value {
@@ -286,7 +283,8 @@ pub(crate) enum Job<C> {
 
 pub(crate) enum Event<C> {
     Browse(String),
-    SignedIn,
+    /// Вход удался. Здесь же файлы, которые человек выбрал.
+    SignedIn(Vec<String>),
     SignInFailed(String),
     Listed(Result<Listing, ApiError>),
     Opened { file: String, found: Result<Opened<C>, ApiError> },
@@ -297,12 +295,17 @@ pub(crate) enum Event<C> {
     Renamed { doc: String, title: String, done: Result<(), ApiError> },
 }
 
-/// Что сделать, когда пользователь войдёт.
+/// Зачем нужен вход.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Wish {
+    /// Выбрать файлы.
+    Pick,
+    /// Выбрать заново этот файл: Google больше не даёт его открыть.
+    Again(String),
     /// Создать в Google файл для этого документа.
     Upload(String),
-    Connect,
+    /// Прежний вход больше не действует.
+    SignIn,
 }
 
 /// Вход и фоновый поток. Поток запускается, когда впервые понадобится.
@@ -318,6 +321,7 @@ pub(crate) struct Google<C> {
     pending: usize,
     /// Флаг, который прерывает начатый вход.
     signing: Option<Arc<AtomicBool>>,
+    /// Ради чего сейчас входят.
     pub wish: Option<Wish>,
 }
 
@@ -395,7 +399,7 @@ impl<C> Google<C> {
 
     pub fn next_event(&mut self) -> Option<Event<C>> {
         let e = self.events.try_recv().ok()?;
-        if !matches!(e, Event::Browse(_) | Event::SignedIn | Event::SignInFailed(_)) {
+        if !matches!(e, Event::Browse(_) | Event::SignedIn(_) | Event::SignInFailed(_)) {
             self.pending = self.pending.saturating_sub(1);
         }
         Some(e)
@@ -415,8 +419,9 @@ impl<C> Google<C> {
 }
 
 impl<C: Send + 'static> Google<C> {
-    /// Показывает страницу входа в браузере. Прежняя незаконченная попытка отменяется.
-    pub fn sign_in<B>(&mut self)
+    /// Показывает страницу входа в браузере, а если нужно, и окно выбора файлов. Прежняя
+    /// незаконченная попытка отменяется.
+    pub fn sign_in<B>(&mut self, wish: Wish, account: &str)
     where
         C: Cloud<B>,
     {
@@ -430,8 +435,14 @@ impl<C: Send + 'static> Google<C> {
             client,
             keys: self.keys.clone(),
             app: self.app,
-            scope: C::SCOPE,
+            account: account.to_owned(),
+            pick: match &wish {
+                Wish::Pick => Some(Pick { mime: C::MIME, files: Vec::new() }),
+                Wish::Again(file) => Some(Pick { mime: C::MIME, files: vec![file.clone()] }),
+                Wish::Upload(_) | Wish::SignIn => None,
+            },
         };
+        self.wish = Some(wish);
         let to = self.sender.clone();
         std::thread::spawn(move || {
             let browse = to.clone();
@@ -439,7 +450,7 @@ impl<C: Send + 'static> Google<C> {
                 tell(&browse, Event::Browse(url));
             });
             match done {
-                Some(Ok(())) => tell(&to, Event::SignedIn),
+                Some(Ok(files)) => tell(&to, Event::SignedIn(files)),
                 Some(Err(why)) => tell(&to, Event::SignInFailed(why)),
                 None => false,
             };

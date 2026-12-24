@@ -35,6 +35,7 @@ pub static APPLE: Icon = Icon {
 
 icons! {
     X = r#"<path d="M18 6l-12 12"/><path d="M6 6l12 12"/>"#;
+    PLUS = r#"<path d="M12 5l0 14"/><path d="M5 12l14 0"/>"#;
     CHEVRON_RIGHT = r#"<path d="M9 6l6 6l-6 6"/>"#;
     CHEVRON_DOWN = r#"<path d="M6 9l6 6l6 -6"/>"#;
     FOLDER = r#"<path d="M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2"/>"#;

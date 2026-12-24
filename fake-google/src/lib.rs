@@ -6,12 +6,15 @@
 pub mod docs;
 pub mod sheets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 use rune::rune_json::{Value, json, parse_owned};
+
+const DOC: &str = "application/vnd.google-apps.document";
+const SHEET: &str = "application/vnd.google-apps.spreadsheet";
 
 /// Код ответа и пояснение Google.
 pub type Refusal = (u16, String);
@@ -74,14 +77,12 @@ pub struct Google {
     pub fail: Option<Refusal>,
     /// Сколько запросов каждого вида пришло.
     pub calls: BTreeMap<String, usize>,
-    /// Папки Диска: название и папка, в которой лежит эта.
-    pub folders: BTreeMap<String, (String, String)>,
-    /// В какой папке лежит файл. Без записи он на верхнем уровне.
-    pub parents: BTreeMap<String, String>,
-    /// Чужие файлы, которыми поделились.
-    pub shared: Vec<String>,
-    /// Доступ, с которого на странице входа сняли галочку.
-    pub withheld: Option<&'static str>,
+    /// Файлы, к которым у приложения есть доступ. `None`: ко всем, когда проверяют не это.
+    pub picked: Option<BTreeSet<String>>,
+    /// Что человек выберет в окне Google в следующий раз.
+    pub picks: Vec<String>,
+    /// На странице входа сняли галочку с доступа.
+    pub withheld: bool,
     token: u32,
     scope: String,
     /// Войти могут два приложения сразу.
@@ -94,67 +95,56 @@ impl Google {
         self.docs.insert("brief".into(), docs::File::sample());
     }
 
-    /// Диск с папками для дерева в боковой панели.
+    /// Несколько файлов для боковой панели.
     pub fn fill_drive(&mut self) {
         self.fill_with_samples();
-        for (id, name, parent) in [
-            ("library", "Library", "root"),
-            ("events", "Events", "library"),
-            ("money", "Budget", "library"),
-            ("travel", "Travel", "root"),
-            ("photos", "Photos", "root"),
-        ] {
-            self.folders.insert(id.into(), (name.into(), parent.into()));
-        }
-        for (id, name, parent) in [
-            ("night", "Library Night", "events"),
-            ("schedule", "Volunteer Schedule", "events"),
-            ("hours", "Opening Hours", "library"),
-            ("lisbon", "Lisbon in April", "travel"),
-            ("club", "Reading Club", "elsewhere"),
+        for (id, name) in [
+            ("night", "Library Night"),
+            ("schedule", "Volunteer Schedule"),
+            ("hours", "Opening Hours"),
+            ("lisbon", "Lisbon in April"),
+            ("club", "Reading Club"),
         ] {
             self.docs.insert(id.into(), docs::File::new(name));
-            self.parents.insert(id.into(), parent.into());
         }
-        for (id, name, parent) in [("fund", "Event Fund", "events"), ("costs", "Yearly Costs", "money")] {
+        for (id, name) in [("fund", "Event Fund"), ("costs", "Yearly Costs")] {
             self.sheets.insert(id.into(), sheets::Book::new(name));
-            self.parents.insert(id.into(), parent.into());
         }
-        self.shared.push("club".into());
+    }
+
+    fn is_allowed(&self, id: &str) -> bool {
+        self.picked.as_ref().is_none_or(|p| p.contains(id))
+    }
+
+    /// Файл, созданный приложением, открыт ему и без окна выбора.
+    fn allow(&mut self, id: &str) {
+        if let Some(p) = &mut self.picked {
+            p.insert(id.to_owned());
+        }
+    }
+
+    fn mime(&self, id: &str) -> &'static str {
+        if self.docs.contains_key(id) { DOC } else { SHEET }
     }
 
     /// Страницы нарочно короткие: приложение должно дочитать список до конца.
     fn list(&mut self, query: &str) -> Result<Value, Refusal> {
         const PAGE: usize = 3;
-        const DOC: &str = "application/vnd.google-apps.document";
-        const SHEET: &str = "application/vnd.google-apps.spreadsheet";
-        const FOLDER: &str = "application/vnd.google-apps.folder";
         self.count("list");
         let q = parse_query(query);
         let get = |key: &str| q.get(key).map_or("", String::as_str);
-        if get("fields") != "nextPageToken,files(id,name,mimeType,parents,ownedByMe)" {
+        if get("fields") != "nextPageToken,files(id,name)" {
             return bad("Invalid field selection");
         }
-        let asked = |kind: &str| get("q") == format!("trashed = false and (mimeType = '{kind}' or mimeType = '{FOLDER}')");
+        let asked = |kind: &str| get("q") == format!("trashed = false and mimeType = '{kind}'");
         if !asked(DOC) && !asked(SHEET) {
             return bad("Invalid Value");
         }
-        let docs = self.docs.iter().filter(|_| asked(DOC)).map(|(id, d)| (id, &d.title, DOC));
-        let sheets = self.sheets.iter().filter(|_| asked(SHEET)).map(|(id, b)| (id, &b.title, SHEET));
-        let folders = self.folders.iter().map(|(id, (name, _))| (id, name, FOLDER));
-        let all: Vec<_> = docs.chain(sheets).chain(folders).collect();
+        let docs = self.docs.iter().filter(|_| asked(DOC)).map(|(id, d)| (id, &d.title));
+        let sheets = self.sheets.iter().filter(|_| asked(SHEET)).map(|(id, b)| (id, &b.title));
+        let all: Vec<_> = docs.chain(sheets).filter(|(id, _)| self.is_allowed(id)).collect();
         let from: usize = get("pageToken").parse().unwrap_or(0);
-        let item = |(id, name, kind): &(&String, &String, &str)| {
-            let parent = self.folders.get(*id).map(|(_, p)| p).or(self.parents.get(*id));
-            let parent = parent.map_or("root", String::as_str);
-            json!({
-                "id": (*id).clone(),
-                "name": (*name).clone(),
-                "mimeType": *kind,
-                "parents": [parent],
-                "ownedByMe": !self.shared.contains(id),
-            })
-        };
+        let item = |(id, name): &(&String, &String)| json!({ "id": (*id).clone(), "name": (*name).clone() });
         let files = Value::Array(all.iter().skip(from).take(PAGE).map(item).collect());
         Ok(if from + PAGE < all.len() {
             json!({ "files": files, "nextPageToken": format!("{}", from + PAGE) })
@@ -178,15 +168,20 @@ impl Google {
         if get("code_challenge_method") != "S256" || get("prompt") != "consent" {
             return bad("invalid_request");
         }
-        const AUTH: &str = "https://www.googleapis.com/auth/";
-        let known = ["documents", "spreadsheets"].map(|kind| format!("{AUTH}drive.metadata {AUTH}{kind}"));
-        if !known.contains(&get("scope")) {
+        if get("scope") != "https://www.googleapis.com/auth/drive.file" {
             return bad("invalid_scope");
         }
-        let off = self.withheld.map(|s| format!("{AUTH}{s}"));
-        self.scope = get("scope").split(' ').filter(|s| off.as_deref() != Some(*s)).collect::<Vec<_>>().join(" ");
+        self.scope = if self.withheld { String::new() } else { get("scope") };
         self.challenges.push(get("code_challenge"));
-        Ok(format!("{}/?state={}&code=the%2Fcode", get("redirect_uri"), get("state")))
+        let mut back = format!("{}/?state={}&code=the%2Fcode", get("redirect_uri"), get("state"));
+        if get("trigger_onepick") == "true" {
+            let only = get("file_ids");
+            let fits = |id: &&String| self.mime(id) == get("mimetypes") && (only.is_empty() || only.split(',').any(|o| o == *id));
+            let files: Vec<String> = self.picks.iter().filter(fits).cloned().collect();
+            files.iter().for_each(|id| self.allow(id));
+            back += &format!("&picked_file_ids={}", files.join("%2C"));
+        }
+        Ok(back)
     }
 
     fn give_token(&mut self, body: &str) -> Result<Value, Refusal> {
@@ -222,6 +217,12 @@ impl Google {
         }
         let missing = || (404, "Requested entity was not found.".to_owned());
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        // Файл, который приложению не открывали, для него всё равно что не существует.
+        if let ["drive", "v3", "files", id] | ["v4", "spreadsheets", id] | ["v1", "documents", id] = parts[..]
+            && !self.is_allowed(id.split(':').next().unwrap_or(id))
+        {
+            return Err(missing());
+        }
         match (method, &parts[..]) {
             ("GET", ["drive", "v3", "about"]) if query == "fields=user" => {
                 Ok(json!({ "user": { "emailAddress": "alex@example.com" } }))
@@ -240,6 +241,7 @@ impl Google {
             ("POST", ["v4", "spreadsheets"]) => {
                 let id = format!("sheet-{}", self.sheets.len());
                 self.sheets.insert(id.clone(), sheets::Book::new(&text(body, "properties.title")));
+                self.allow(&id);
                 Ok(json!({ "spreadsheetId": id }))
             }
             ("GET", ["v4", "spreadsheets", id]) => Ok(self.sheets.get(*id).ok_or_else(missing)?.outline()),
@@ -256,6 +258,7 @@ impl Google {
             ("POST", ["v1", "documents"]) => {
                 let id = format!("doc-{}", self.docs.len());
                 self.docs.insert(id.clone(), docs::File::new(&text(body, "title")));
+                self.allow(&id);
                 Ok(json!({ "documentId": id }))
             }
             ("GET", ["v1", "documents", id]) => {
@@ -348,6 +351,19 @@ pub fn start(port: u16) -> Server {
         }
     });
     server
+}
+
+/// Браузер человека: открывает страницу входа и по перенаправлению возвращается в приложение.
+pub fn visit(url: &str) {
+    let mut next = Some(url.to_owned());
+    while let Some(url) = next.take() {
+        let (host, path) = url.trim_start_matches("http://").split_once('/').expect("адрес этого компьютера");
+        let mut stream = TcpStream::connect(host).expect("там слушают");
+        write!(stream, "GET /{path} HTTP/1.1\r\nHost: {host}\r\n\r\n").expect("запрос ушёл");
+        for line in BufReader::new(&stream).lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
+            next = line.strip_prefix("Location: ").map(str::to_owned).or(next);
+        }
+    }
 }
 
 /// Отвечает на один запрос. `None`, когда соединение закрыли.

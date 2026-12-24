@@ -268,17 +268,20 @@ fn renaming_from_the_list_opens_the_document_and_its_title() {
     assert_eq!(ui.0.state.library.doc().title, "Books", "набранное попало в название, а не в текст");
 }
 
-/// Приложение, в котором Google уже подключён, и поддельный Google с папками.
-fn connected(name: &str) -> Ui {
+/// Приложение, в котором Google уже подключён, и поддельный Google, где человек выбрал два файла.
+fn connected(name: &str) -> (Ui, fake_google::Server, std::path::PathBuf) {
     let google = fake_google::start(0);
-    google.lock(fake_google::Google::fill_drive);
+    google.lock(|g| {
+        g.fill_drive();
+        g.picked = Some(["night", "hours"].map(str::to_owned).into());
+    });
     let dir = std::env::temp_dir().join(format!("nimi-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut ui = Ui::new();
     let library = std::mem::take(&mut ui.0.state.library.docs);
-    ui.0.state.library = shelf::Library::open(dir, || library).with_local_google("Nimi", google.port);
-    ui.wait("fold-library");
-    ui
+    ui.0.state.library = shelf::Library::open(dir.clone(), || library).with_local_google("Nimi", google.port);
+    ui.wait("file-hours");
+    (ui, google, dir)
 }
 
 impl Ui {
@@ -297,32 +300,38 @@ impl Ui {
     }
 }
 
+/// Браузер человека: идёт на страницу входа и возвращается в приложение с выбранными файлами.
+fn browse(ui: &mut Ui) {
+    let mut url = None;
+    for _ in 0..400 {
+        ui.0.update(|_: &mut App, tx| tx.request_poll());
+        ui.frame();
+        url = ui.0.take_url_requests().pop();
+        if url.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fake_google::visit(&url.expect("открылся браузер"));
+}
+
 #[test]
-fn google_folders_unfold_and_their_documents_open() {
-    let mut ui = connected("tree");
+fn chosen_google_files_are_listed_and_open() {
+    let (mut ui, _google, dir) = connected("chosen");
     assert!(ui.0.find("doc-reading-notes").is_some(), "документы этого Mac остались в списке");
-    assert!(ui.0.find("fold-photos").is_none(), "папка без документов не нужна");
-    assert!(ui.0.find("fold-events").is_none() && ui.0.find("file-club").is_none());
-    ui.click_key("fold-library");
-    ui.click_key("fold-events");
+    assert!(ui.0.find("file-club").is_none(), "невыбранного файла не видно");
     ui.click_key("file-night");
     ui.wait("cloud-status");
     assert_eq!(ui.0.state.library.doc().title, "Library Night");
     let id = format!("doc-{}", ui.0.state.library.doc().id);
-    assert!(ui.0.find(&id).is_some() && ui.0.find("file-night").is_none(), "строка в дереве одна");
-    ui.click_key("shared");
-    assert!(ui.0.find("file-club").is_some());
-    ui.click_key("fold-library");
-    assert!(ui.0.find("fold-events").is_none());
+    assert!(ui.0.find(&id).is_some() && ui.0.find("file-night").is_none(), "строка в списке одна");
 
     ui.click_key(SEARCH_FIELD);
-    ui.type_text("lisbon");
+    ui.type_text("opening");
     ui.settle();
-    assert!(ui.0.find("file-lisbon").is_some() && ui.0.find("doc-lisbon-in-april").is_some());
-    ui.click_key("file-lisbon");
-    ui.wait("fold-travel");
-    assert_eq!(ui.0.state.library.doc().title, "Lisbon in April");
-    assert!(ui.0.state.library.drive().unwrap().is_open("travel"), "папка найденного файла раскрыта");
+    ui.click_key("file-hours");
+    ui.wait("pick-google");
+    assert_eq!(ui.0.state.library.doc().title, "Opening Hours");
 
     ui.click_key("account");
     ui.0.resolve_popup(Some("sign-out")).unwrap();
@@ -330,7 +339,75 @@ fn google_folders_unfold_and_their_documents_open() {
     ui.wait("connect-google");
     assert!(ui.0.find("account").is_none() && ui.0.find("tree").is_none());
     assert!(ui.0.find("doc-reading-notes").is_some());
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("nimi-tree-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_browser_opens_only_after_an_explanation() {
+    let (mut ui, google, dir) = connected("ask");
+    google.lock(|g| g.picks = vec!["lisbon".into(), "club".into()]);
+    // Google уже подключён: объяснять нечего, сразу окно выбора.
+    ui.click_key("pick-google");
+    browse(&mut ui);
+    ui.wait("file-club");
+    ui.wait("cloud-status");
+    assert_eq!(ui.0.state.library.doc().title, "Lisbon in April", "первый выбранный файл открылся сам");
+
+    ui.click_key("account");
+    ui.0.resolve_popup(Some("sign-out")).unwrap();
+    ui.settle();
+    ui.wait("connect-google");
+    ui.click_key("connect-google");
+    assert!(ui.0.find("google-dialog").is_some() && ui.0.take_url_requests().is_empty());
+    ui.click_key("cancel-google");
+    assert!(ui.0.find("google-dialog").is_none() && ui.0.take_url_requests().is_empty());
+    ui.click_key("connect-google");
+    ui.click_key("privacy");
+    assert_eq!(ui.0.take_url_requests(), ["https://kotuke.ru/tomo-lipu/en/privacy/"]);
+    ui.click_key("open-google");
+    browse(&mut ui);
+    ui.wait("account");
+
+    // Доступ к открытому файлу пропал: его можно выбрать заново, а копия остаётся здесь.
+    google.lock(|g| {
+        g.picked.as_mut().unwrap().remove("lisbon");
+        g.picks = vec!["club".into(), "lisbon".into()];
+    });
+    for _ in 0..4000 {
+        ui.0.update(|_: &mut App, tx| tx.request_poll());
+        ui.frame();
+        if ui.0.state.library.status_text().starts_with("Not found") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    ui.click_key("cloud-status");
+    assert!(ui.0.find("google-dialog").is_some());
+    ui.click_key("open-google");
+    browse(&mut ui);
+    ui.wait("account");
+    assert!(google.lock(|g| g.picked.as_ref().unwrap().contains("lisbon")));
+    assert_eq!(ui.0.state.library.doc().title, "Lisbon in April");
+
+    // Новый файл приложению доступен и без окна выбора, но вход нужен и здесь.
+    ui.click_key("account");
+    ui.0.resolve_popup(Some("sign-out")).unwrap();
+    ui.settle();
+    ui.click_key("doc-reading-notes");
+    ui.click_key("menu-more");
+    ui.click_key("item-Save to Google");
+    ui.wait("google-dialog");
+    ui.click_key("open-google");
+    browse(&mut ui);
+    ui.wait("account");
+    for _ in 0..400 {
+        ui.0.update(|_: &mut App, tx| tx.request_poll());
+        ui.frame();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(ui.0.state.library.status_text(), "Saved in Google Docs");
+    assert!(google.lock(|g| g.docs.values().any(|d| d.title == "Reading Notes")));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

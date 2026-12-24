@@ -13,7 +13,7 @@ use std::time::Duration;
 use rune::rune_json::{self, Value, json};
 use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
 
-use crate::google::{Cloud, Drive, Google, Link, Opened};
+use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
 use crate::icloud::{FileLink, Icloud, extension};
 use crate::updates::Updates;
 
@@ -29,7 +29,9 @@ const WINDOW_FILE: &str = "window.state";
 /// Какие предложения подключить облако пользователь убрал, по одному в строке.
 const OFFERS_FILE: &str = "hidden-offers.state";
 /// Список файлов Google Диска. Пока файл лежит на месте, Google считается подключённым.
-const DRIVE_FILE: &str = "drive.state";
+const DRIVE_FILE: &str = "google.state";
+/// Список всего Диска, который хранили версии до 0.1.7. Доступа к нему у приложения больше нет.
+const OLD_DRIVE_FILE: &str = "drive.state";
 
 /// Содержимое документа: таблица, текст или заметка.
 pub trait Body: Default + 'static {
@@ -220,6 +222,8 @@ pub struct Library<B: Body> {
     /// `None`, пока Google не подключили.
     pub(crate) drive: Option<Drive>,
     pub(crate) drive_dirty: bool,
+    /// Окошко объясняет, зачем нужен вход в Google, и ждёт согласия.
+    pub(crate) asking: Option<Wish>,
     /// Файлы, которые сейчас скачиваются из Google.
     pub(crate) opening: Vec<String>,
     /// Файл, который нажали последним, и документ, открытый в ту минуту.
@@ -299,6 +303,7 @@ impl<B: Body> Library<B> {
             icloud: None,
             drive: None,
             drive_dirty: false,
+            asking: None,
             opening: Vec::new(),
             wanted: None,
             arrived: Vec::new(),
@@ -362,6 +367,7 @@ impl<B: Body> Library<B> {
         }
         docs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
         let mut lib = Self::new(docs);
+        let _ = fs::remove_file(folder.join(OLD_DRIVE_FILE));
         lib.drive = fs::read_to_string(folder.join(DRIVE_FILE)).ok().and_then(|t| Drive::from_text(&t));
         let hidden = fs::read_to_string(folder.join(OFFERS_FILE)).unwrap_or_default();
         lib.hidden_offers = [Offer::Google, Offer::Icloud].into_iter().filter(|o| hidden.lines().any(|l| l == o.name())).collect();
