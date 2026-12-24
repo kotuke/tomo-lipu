@@ -134,8 +134,11 @@ You need Rust and Xcode 27 or later.
 
 ```sh
 cargo test --workspace
-./bundle.sh
+./bundle.sh --install
 ```
+
+`--install` replaces the apps in `/Applications` and quits them first if they are running.
+Always run a build from there: a second copy elsewhere adds another icon to the Dock.
 
 `bundle.sh` puts the apps in `dist` and raises the number in `build-number`, which
 About shows and which tells a new version from an old one. Without a Developer ID

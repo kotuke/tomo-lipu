@@ -1,8 +1,17 @@
 #!/bin/sh
 # Собирает dist/Leko.app, dist/Nimi.app и dist/Pona.app. Выпуск для всех делает release.sh.
+# С `--install` ставит их в /Applications вместо прежних. Проверяй сборку только там: вторая копия
+# в другой папке путает Dock, а запускается вместо настоящей.
 # Для иконок нужен Xcode 27 или новее: в них есть преломление.
 set -eu
 cd "$(dirname "$0")"
+
+install=
+case "${1-}" in
+    "") ;;
+    --install) install=1 ;;
+    *) echo "Неизвестный ключ: $1" >&2; exit 1 ;;
+esac
 
 min_macos=13.0
 export MACOSX_DEPLOYMENT_TARGET=$min_macos
@@ -113,3 +122,42 @@ STRINGS
 bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко public.comma-separated-values-text
 bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними
 bundle Pona pona "Markdown Document" net.daringfireball.markdown Пона
+
+[ -n "$install" ] || exit 0
+
+# Закрывает приложение, как это сделал бы человек: оно успевает сохранить правки.
+close() {
+    exe="/$1.app/Contents/MacOS/$1\$"
+    pgrep -f "$exe" >/dev/null || return 0
+    osascript -e "tell application id \"app.$2.$1\" to quit"
+    for _ in $(seq 1 60); do
+        pgrep -f "$exe" >/dev/null || return 0
+        sleep 0.25
+    done
+    echo "$1 не закрывается, установка остановлена." >&2
+    return 1
+}
+
+place() {
+    close "$1" "$2"
+    # Имя папки остаётся прежним и по дороге: на `X.app.new` Dock открывает её как обычную папку.
+    new=$(mktemp -d "/Applications/.tomo-lipu.XXXXXX")
+    mkdir "$new/old"
+    ditto "dist/$1.app" "$new/$1.app"
+    codesign --verify --deep --strict "$new/$1.app"
+    [ ! -e "/Applications/$1.app" ] || mv "/Applications/$1.app" "$new/old/"
+    mv "$new/$1.app" "/Applications/$1.app" || { mv "$new/old/$1.app" /Applications/; exit 1; }
+    rm -rf "$new"
+    ls=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    # Второй копии рядом не остаётся: система могла бы запустить её.
+    for copy in "$PWD/dist/$1.app" "$new/$1.app" "$new/old/$1.app"; do
+        "$ls" -u "$copy" >/dev/null 2>&1 || true
+    done
+    rm -rf "dist/$1.app"
+    "$ls" -f "/Applications/$1.app"
+    echo "/Applications/$1.app $version"
+}
+
+place Leko leko
+place Nimi nimi
+place Pona pona
