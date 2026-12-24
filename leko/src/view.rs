@@ -387,16 +387,18 @@ fn menu(s: &App) -> Option<El> {
             "menu-fill"
         }
         Menu::More => {
-            let items: [(&str, Action); 6] = [
+            let items: [(&str, Action); 5] = [
                 ("Undo", App::undo),
                 ("Redo", App::redo),
                 ("Clear Contents", |s, _| s.clear()),
                 ("Clear Formatting", |s, tx| s.restyle(tx, |st| *st = Default::default())),
-                ("Import…", App::import),
                 ("Export…", App::export),
             ];
             let last: [(&str, Action); 2] = [("Rename…", App::start_rename), ("Move to Trash…", App::ask_delete)];
             for (name, f) in items.into_iter().chain(s.google_items()).chain(last) {
+                if name == "Export…" {
+                    list = list.child(ui::menu_line());
+                }
                 list = list.child(menu_item(name, false, None, move |s, tx| {
                     s.menu = None;
                     f(s, tx);

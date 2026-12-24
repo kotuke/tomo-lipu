@@ -75,6 +75,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
     }
     root.child(main.grow(1.0).min_w(0.0).h_full())
         .children(menu)
+        .children(settings_dialog(s))
         .children(delete_dialog(s))
         .children(clash_dialog(s))
         .children(google_dialog(s))
@@ -244,6 +245,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
         .child(icon_button(theme, "hide-sidebar", "Hide Sidebar", &ic::LAYOUT_SIDEBAR, false, |s: &mut S, _| {
             s.library_mut().sidebar = false;
         }))
+        .child(icon_button(theme, "settings", "Settings", &ic::SETTINGS, false, S::show_settings))
         .child(icon_button(theme, "new-doc", S::NEW_DOC, &ic::EDIT, false, S::new_doc));
     let search = row()
         .w_full()
@@ -610,7 +612,7 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
                     .hover(hover())
                     .role("button")
                     .label(tr!("Hide {}", name))
-                    .help(tr!("Hide. You can still connect from the File menu."))
+                    .help(tr!("Hide. You can still connect in Settings."))
                     .on_press(move |s: &mut S, _: &mut Tx| s.library_mut().hide_offer(offer))
                     .child(icon(&ic::X, 13.0).color(muted())),
             )
@@ -721,6 +723,11 @@ fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, ma
 
 // --- Меню, вопрос и плашка --------------------------------------------------------------------------
 
+/// Черта между группами пунктов.
+pub fn menu_line() -> El {
+    el().w_full().h(1.0).my(4.0).fill(hairline())
+}
+
 /// Всплывающий список под кнопкой `anchor`.
 pub fn menu<S: 'static>(list: El, anchor: &'static str, dismiss: fn(&mut S)) -> El {
     list.key("menu")
@@ -803,9 +810,16 @@ fn dialog_with<S: 'static>(
     buttons: Vec<El>,
 ) -> El {
     let line = |t: String| text(t).font(font(13.0, 400.0)).color(muted()).w_full().wrap_anywhere();
+    // Самое низкое окно всё равно вмещает окошко целиком, длинный список прокручивается.
+    let lines = col().w_full().gap(8.0).max_h(240.0).scroll(rune::ScrollSpec::default()).children(lines.into_iter().map(line));
+    modal(key, 340.0, title, dismiss, std::iter::once(lines).chain(extra).collect(), buttons)
+}
+
+/// Каркас окошка: заголовок, содержимое и кнопки справа внизу.
+fn modal<S: 'static>(key: &'static str, width: f32, title: String, dismiss: fn(&mut S), body: Vec<El>, buttons: Vec<El>) -> El {
     let panel = col()
         .key(key)
-        .w(340.0)
+        .w(width)
         .padding(20.0)
         .gap(8.0)
         .radius(12.0)
@@ -815,16 +829,7 @@ fn dialog_with<S: 'static>(
         .label(title.clone())
         .modal(true, dismiss)
         .child(text(title).font(font(14.0, 600.0)).w_full().wrap_anywhere())
-        .child(
-            // Самое низкое окно всё равно вмещает окошко целиком, длинный список прокручивается.
-            col()
-                .w_full()
-                .gap(8.0)
-                .max_h(240.0)
-                .scroll(rune::ScrollSpec::default())
-                .children(lines.into_iter().map(line)),
-        )
-        .children(extra)
+        .children(body)
         .child(row().w_full().pt(8.0).gap(8.0).justify_end().children(buttons));
     el().key("scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -920,23 +925,23 @@ fn google_dialog<S: Shell>(s: &S) -> Option<El> {
             )
         }
     };
-    let policy = row()
-        .key("privacy")
-        .role("link")
-        .label(tr!("Privacy policy"))
-        .on_press(S::show_privacy)
-        .child(text(tr!("Privacy policy")).font(font(13.0, 500.0)).color(S::theme().accent));
     Some(dialog_with(
         "google-dialog",
         title,
         lines,
-        Some(policy),
+        Some(privacy_link::<S>()),
         |s: &mut S| s.library_mut().asking = None,
         vec![
             dialog_button::<S>("cancel-google", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().asking = None),
             dialog_button::<S>("open-google", "Open Browser", S::theme().accent, white(), S::proceed_google),
         ],
     ))
+}
+
+fn privacy_link<S: Shell>() -> El {
+    let name = tr!("Privacy policy");
+    let shown = text(name).font(font(13.0, 500.0)).color(S::theme().accent);
+    row().key("privacy").items_center().role("link").label(name).on_press(S::show_privacy).child(shown)
 }
 
 fn notice_dialog<S: Shell>(s: &S) -> Option<El> {
@@ -976,6 +981,147 @@ fn update_button<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
     Some(col().key("update").w_full().px(10.0).pt(8.0).pb(2.0).child(button))
 }
 
+/// Настройки: откуда берутся документы и как ведёт себя само приложение. То, что делают с открытым
+/// документом, живёт в меню «More».
+fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
+    let lib = s.library();
+    if !lib.settings {
+        return None;
+    }
+    let head = |name: &'static str| text(name).font(font(11.0, 600.0)).color(muted()).pt(6.0);
+    let mut body = col().w_full().gap(2.0).max_h(300.0).scroll(rune::ScrollSpec::default());
+    body = body.child(head(tr!("Documents"))).child(settings_row(Some(&ic::DEVICE_LAPTOP), tr!("Files on this Mac"), None).child(
+        small_button::<S>("settings-import", tr!("Import…"), |s, tx| {
+            s.library_mut().settings = false;
+            s.import(tx);
+        }),
+    ));
+    if lib.has_icloud() {
+        let on = lib.icloud_tree().is_some();
+        let row = settings_row(Some(&ic::APPLE), "iCloud", on.then(|| (tr!("Connected"), muted())));
+        body = body.child(row.child(if on {
+            small_button::<S>("settings-icloud", tr!("Disconnect"), |s, _| s.library_mut().disconnect_icloud())
+        } else {
+            small_button::<S>("settings-icloud", tr!("Connect"), S::connect_icloud)
+        }));
+    }
+    if lib.has_google() {
+        let again = lib.drive().is_some_and(|d| d.trouble == Some(ApiError::SignIn));
+        let about = lib.drive().map(|d| match d.account.as_str() {
+            _ if again => (tr!("Sign in to Google again"), red()),
+            "" => (tr!("Connected"), muted()),
+            account => (account, muted()),
+        });
+        let row = settings_row(Some(&ic::GOOGLE), tr!("Google Drive"), about);
+        // Дальше Google спросит о своём в отдельном окошке, поэтому это закрывается.
+        let first = if again { tr!("Sign In") } else if lib.drive().is_some() { tr!("Choose Files…") } else { tr!("Connect") };
+        let row = row.child(small_button::<S>("settings-google", first, |s, tx| {
+            s.library_mut().settings = false;
+            if s.library().drive().is_some_and(|d| d.trouble == Some(ApiError::SignIn)) { s.sign_in_google(tx) } else { s.pick_google(tx) }
+        }));
+        let out = lib.drive().map(|_| small_button::<S>("settings-sign-out", tr!("Sign Out"), S::sign_out));
+        body = body.child(row.children(out));
+    }
+    body = body.child(head(tr!("App"))).child(settings_row(None, tr!("Language"), None).child(language_switch::<S>()));
+    if let Some(u) = &lib.updates {
+        if u.state != State::Local {
+            body = body.child(settings_row(None, tr!("Update automatically"), None).child(switch::<S>(u.automatic)));
+        }
+        let version = u.current.map_or_else(|| tr!("Updates").to_owned(), |v| tr!("Version {}", v));
+        body = body.child(settings_row(None, &version, None).child(small_button::<S>("settings-updates", tr!("Check for Updates"), |s, tx| {
+            s.library_mut().settings = false;
+            s.check_updates(tx);
+        })));
+    }
+    let close = |s: &mut S| s.library_mut().settings = false;
+    let done = dialog_button::<S>("close-settings", "Done", S::theme().accent, white(), |s, _| s.library_mut().settings = false);
+    let policy = lib.has_google().then(privacy_link::<S>);
+    let foot = policy.into_iter().chain([el().grow(1.0), done]).collect();
+    Some(modal("settings-dialog", 440.0, tr!("Settings").to_owned(), close, vec![body], foot))
+}
+
+/// Высота строки настроек.
+const ROW: f32 = 36.0;
+
+/// Название слева, под ним состояние. Кнопки добавляются справа.
+fn settings_row(mark: Option<&'static Icon>, name: &str, about: Option<(&str, Color)>) -> El {
+    let about = about.map(|(t, ink)| text(t).font(font(11.0, 400.0)).color(ink).w_full().min_w(0.0).truncate());
+    row()
+        .w_full()
+        .min_h(ROW)
+        .gap(8.0)
+        .items_center()
+        .children(mark.map(|i| icon(i, 16.0)))
+        .child(
+            col().grow(1.0).flex_basis(0.0).min_w(0.0).child(text(name).font(font(13.0, 400.0)).w_full().min_w(0.0).truncate()).children(about),
+        )
+}
+
+fn small_button<S: 'static>(key: &'static str, label: &'static str, f: Press<S>) -> El {
+    el().key(key)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .fill(Color::srgb(0xEDEDF0))
+        .focusable(true)
+        .press_on_return()
+        .role("button")
+        .label(label)
+        .on_press(f)
+        .child(text(label).font(font(12.0, 500.0)))
+}
+
+/// Языки названы каждый по-своему: найти свой можно, не понимая остальных надписей.
+fn language_switch<S: Shell>() -> El {
+    let part = |key: &'static str, name: &'static str, russian: bool| {
+        let on = is_russian() == russian;
+        let part = el()
+            .key(key)
+            .h(22.0)
+            .px(10.0)
+            .center()
+            .radius(5.0)
+            .fill(if on { white() } else { CLEAR })
+            .focusable(true)
+            .press_on_return()
+            .role("radio")
+            .label(name)
+            .checked(on)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                if is_russian() != russian {
+                    s.switch_language(tx);
+                }
+            })
+            .child(text(name).font(font(12.0, 500.0)).color(if on { ink() } else { muted() }));
+        if on { part.shadow(1.0, 2.0, Color::srgba(0x0000001F)) } else { part }
+    };
+    row()
+        .h(26.0)
+        .px(2.0)
+        .items_center()
+        .radius(7.0)
+        .fill(Color::srgb(0xE7E7EA))
+        .role("radiogroup")
+        .label(tr!("Language"))
+        .child(part("language-en", "English", false))
+        .child(part("language-ru", "Русский", true))
+}
+
+fn switch<S: Shell>(on: bool) -> El {
+    el().key("automatic-updates")
+        .size(34.0, 20.0)
+        .radius(10.0)
+        .fill(if on { S::theme().accent } else { Color::srgb(0xC9C9CE) })
+        .focusable(true)
+        .press_on_return()
+        .role("switch")
+        .label(tr!("Update automatically"))
+        .checked(on)
+        .on_press(S::toggle_automatic_updates)
+        .child(el().absolute(if on { 16.0 } else { 2.0 }, 2.0).size(16.0, 16.0).radius(8.0).fill(white()))
+}
+
 fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
     let u = s.library().updates.as_ref().filter(|u| u.shown)?;
     let name = S::title();
@@ -988,30 +1134,6 @@ fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
         State::Local => tr!("This copy can’t update itself. Download the app again to get updates.").into(),
         State::Failed(why) => why.clone(),
     };
-    let toggle = (u.state != State::Local).then(|| {
-        let on = u.automatic;
-        let theme = S::theme();
-        row()
-            .key("automatic-updates")
-            .h(26.0)
-            .gap(8.0)
-            .items_center()
-            .focusable(true)
-            .press_on_return()
-            .role("checkbox")
-            .label(tr!("Update automatically"))
-            .checked(on)
-            .on_press(S::toggle_automatic_updates)
-            .child(
-                el().size(16.0, 16.0)
-                    .radius(4.0)
-                    .center()
-                    .border(1.0, if on { theme.accent } else { muted() })
-                    .fill(if on { theme.accent } else { white() })
-                    .children(on.then(|| icon(&ic::CHECK, 12.0).color(white()))),
-            )
-            .child(text(tr!("Update automatically")).font(font(13.0, 400.0)))
-    });
     let dismiss = |s: &mut S| {
         if let Some(u) = &mut s.library_mut().updates {
             u.shown = false;
@@ -1028,7 +1150,7 @@ fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
         buttons.push(dialog_button::<S>("restart-now", "Restart Now", S::theme().accent, white(), S::restart_to_update));
     }
     let title = u.current.map_or_else(|| name.to_owned(), |v| format!("{name} {v}"));
-    Some(dialog_with("updates", title, vec![line], toggle, dismiss, buttons))
+    Some(dialog("updates", title, vec![line], dismiss, buttons))
 }
 
 /// Окошко с адресом ссылки под кнопкой `menu-link`.

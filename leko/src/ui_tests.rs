@@ -458,6 +458,12 @@ fn everything_works_in_russian() {
         assert_eq!(ui.input("A21"), "=IF(A20>0.5,A20*1.5,0)");
         ui.paste("2,5\t10.04.2027");
         assert_eq!((ui.input("A22"), ui.shown("B22")), ("2.5".into(), "10.04.2027".into()));
+        ui.click_key("settings");
+        ui.settle();
+        assert!(ui.0.find("language-ru").is_some());
+        ui.click_key("close-settings");
+        ui.settle();
+        assert!(ui.0.find("settings-dialog").is_none());
         ui.click_key("menu-more");
         ui.click_key("item-Move to Trash…");
         ui.settle();

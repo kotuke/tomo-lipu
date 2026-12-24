@@ -194,16 +194,18 @@ fn menu(s: &App) -> Option<El> {
             ));
         }
         Menu::More => {
-            let items: [(&str, Action); 6] = [
+            let items: [(&str, Action); 5] = [
                 ("Undo", |s, tx| s.change(tx, |e| e.undo())),
                 ("Redo", |s, tx| s.change(tx, |e| e.redo())),
                 ("Insert Divider", |s, tx| s.change(tx, |e| e.insert_rule())),
                 ("Clear Formatting", App::clear_formatting),
-                ("Import…", App::import),
                 ("Export…", App::export),
             ];
             let last: [(&str, Action); 2] = [("Rename…", App::start_rename), ("Move to Trash…", App::ask_delete)];
             for (name, f) in items.into_iter().chain(s.google_items()).chain(last) {
+                if name == "Export…" {
+                    list = list.child(ui::menu_line());
+                }
                 list = list.child(ui::menu_item(theme, name, false, None, f));
             }
             "menu-more"

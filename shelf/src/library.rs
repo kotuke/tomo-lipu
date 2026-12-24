@@ -214,6 +214,8 @@ pub struct Library<B: Body> {
     /// Что пошло не так с файлами: видно внизу боковой панели.
     pub problem: Option<String>,
     pub notice: Option<Notice>,
+    /// Открыто окошко настроек.
+    pub(crate) settings: bool,
     /// Над окном держат файл, который можно открыть.
     pub dropping: bool,
     /// `None` в тестах и снимках: тогда на диск ничего не пишется.
@@ -299,6 +301,7 @@ impl<B: Body> Library<B> {
             menu_for: None,
             problem: None,
             notice: None,
+            settings: false,
             dropping: false,
             folder: None,
             google: None,

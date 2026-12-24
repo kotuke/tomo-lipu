@@ -229,13 +229,15 @@ fn menu(s: &App) -> Option<El> {
                 ("Insert Code Block", App::code_block),
                 ("Insert Divider", App::divider),
             ];
-            let files: [(&str, Action); 4] = [
-                ("Import…", App::import),
+            let files: [(&str, Action); 3] = [
                 ("Export…", App::export),
                 ("Rename…", App::start_rename),
                 ("Move to Trash…", App::ask_delete),
             ];
             for (name, f) in edits.into_iter().filter(|_| !s.reading).chain(files) {
+                if name == "Export…" && !s.reading {
+                    list = list.child(ui::menu_line());
+                }
                 list = list.child(ui::menu_item(theme, name, false, None, f));
             }
             "menu-more"

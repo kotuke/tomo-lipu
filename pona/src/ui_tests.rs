@@ -256,6 +256,12 @@ fn everything_is_shown_in_russian() {
             ui.key(Key::Escape);
             ui.settle();
         }
+        ui.click_key("settings");
+        ui.settle();
+        assert!(ui.0.find("language-ru").is_some());
+        ui.click_key("close-settings");
+        ui.settle();
+        assert!(ui.0.find("settings-dialog").is_none());
         ui.click_key("menu-more");
         ui.settle();
         ui.click_key("item-Move to Trash…");

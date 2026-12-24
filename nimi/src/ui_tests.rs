@@ -333,9 +333,11 @@ fn chosen_google_files_are_listed_and_open() {
     ui.wait("pick-google");
     assert_eq!(ui.0.state.library.doc().title, "Opening Hours");
 
-    ui.click_key("account");
-    ui.0.resolve_popup(Some("sign-out")).unwrap();
+    ui.click_key("settings");
     ui.settle();
+    ui.click_key("settings-sign-out");
+    ui.settle();
+    ui.click_key("close-settings");
     ui.wait("connect-google");
     assert!(ui.0.find("account").is_none() && ui.0.find("tree").is_none());
     assert!(ui.0.find("doc-reading-notes").is_some());
@@ -427,6 +429,13 @@ fn an_offer_to_connect_can_be_hidden_for_good() {
     ui.0.state.library = open(Vec::new());
     ui.frame();
     assert!(ui.0.find("connect-icloud").is_none(), "предложение не возвращается после перезапуска");
+    // Убранное предложение остаётся в настройках.
+    ui.click_key("settings");
+    ui.settle();
+    ui.click_key("settings-icloud");
+    ui.settle();
+    ui.click_key("close-settings");
+    ui.wait("tree");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -477,6 +486,12 @@ fn everything_is_shown_in_russian() {
             ui.key(Key::Escape);
             ui.settle();
         }
+        ui.click_key("settings");
+        ui.settle();
+        assert!(ui.0.find("language-ru").is_some());
+        ui.click_key("close-settings");
+        ui.settle();
+        assert!(ui.0.find("settings-dialog").is_none());
         ui.click_key("menu-more");
         ui.settle();
         ui.click_key("item-Move to Trash…");
