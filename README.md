@@ -168,6 +168,8 @@ signed with the same Developer ID certificate. See [updates.rs](shelf/src/update
 *Tomo lipu* is Toki Pona for a library, literally "a house of documents". *Nimi* means
 word, *leko* means square, and *pona* means good or simple.
 
+On a Mac set to Russian, Finder, the Dock and the menu bar call the apps Ними, Леко and Пона.
+
 ## License
 
 [MIT](LICENSE). The licenses of the libraries and icons are in [LICENSES](LICENSES).
