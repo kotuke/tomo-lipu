@@ -464,3 +464,22 @@ fn icloud_folders_unfold_and_edits_reach_the_file() {
     assert_eq!(now[0].body.edit.text, "New First line");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Меню и окошки на русском: без перевода отладочная сборка падает.
+#[test]
+fn everything_is_shown_in_russian() {
+    shelf::lang::in_russian(|| {
+        let mut ui = Ui::blank();
+        assert_eq!(ui.0.state.library.doc().title, "Без названия");
+        for menu in ["menu-style", "menu-color", "menu-more"] {
+            ui.click_key(menu);
+            ui.settle();
+            ui.key(Key::Escape);
+            ui.settle();
+        }
+        ui.click_key("menu-more");
+        ui.settle();
+        ui.click_key("item-Move to Trash…");
+        ui.settle();
+    });
+}

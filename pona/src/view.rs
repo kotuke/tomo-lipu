@@ -6,6 +6,7 @@ use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shelf::ui::{self, dropdown, font, gap, ink, muted, white};
 use shelf::words::{counts, grouped};
 use shelf::{Shell, icons as ic};
+use shelf::tr;
 
 use crate::edit::{self, Kind};
 use crate::scan::{Look, Scan, Style};
@@ -105,8 +106,8 @@ fn editor(s: &App) -> El {
         .key(EDITOR)
         .w_full()
         .min_h(PAGE_H - 2.0 * PAD)
-        .label("Note")
-        .placeholder("Start writing…", muted())
+        .label(tr!("Note"))
+        .placeholder(tr!("Start writing…"), muted())
         .caret(accent(), accent().alpha(0.22))
         .spans(scan.looks.iter().map(|(r, l)| look(r.clone(), *l)).collect::<Vec<_>>())
         .strikes(strikes(&scan))
@@ -189,7 +190,7 @@ fn stats(s: &App) -> El {
     let picked = if s.reading { "" } else { s.edit().selected() };
     let (words, chars, minutes) =
         if picked.is_empty() { counts(&s.scan().plain) } else { counts(&Scan::new(picked).plain) };
-    let read = if words == 0 { "0 min".into() } else { format!("{minutes} min") };
+    let read = tr!("{} min", if words == 0 { 0 } else { minutes });
     ui::pill([("Words", grouped(words)), ("Characters", grouped(chars)), ("Reading", read)])
 }
 

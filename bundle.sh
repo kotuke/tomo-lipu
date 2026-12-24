@@ -45,10 +45,11 @@ bundle() {
     # для чужих файлов оно себя не назначает.
     format=$3
     type=$4
-    # Имя в русской macOS: в Dock, Finder и строке меню. Сам интерфейс пока английский.
+    # Имя в русской macOS: в Dock, Finder и строке меню.
     russian=$5
     # Второй формат есть только у Leko.
-    also=${6:+"<string>$6</string>"}
+    also=${7:+"<string>$7</string>"}
+    russian_format=$6
     app="dist/$name.app"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -110,6 +111,7 @@ STRINGS
     cat >"$app/Contents/Resources/ru.lproj/InfoPlist.strings" <<STRINGS
 "CFBundleName" = "$russian";
 "CFBundleDisplayName" = "$russian";
+"$format" = "$russian_format";
 "NSAppleEventsUsageDescription" = "$russian просит Pages или Numbers преобразовать копию файла, чтобы открыть её.";
 "NSFileProviderDomainUsageDescription" = "$russian показывает ваши документы в iCloud Drive и сохраняет правки в тех, которые вы открыли.";
 STRINGS
@@ -119,9 +121,9 @@ STRINGS
     echo "$app $version"
 }
 
-bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко public.comma-separated-values-text
-bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними
-bundle Pona pona "Markdown Document" net.daringfireball.markdown Пона
+bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко "Таблица" public.comma-separated-values-text
+bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними "Документ Word"
+bundle Pona pona "Markdown Document" net.daringfireball.markdown Пона "Документ Markdown"
 
 [ -n "$install" ] || exit 0
 

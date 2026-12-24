@@ -10,20 +10,15 @@ mod view;
 #[cfg(test)]
 mod ui_tests;
 
-use rune::MenuItem;
 use state::App;
 
 fn window() -> rune::App<App> {
-    shelf::window(App::default, view::view, None).menu_item(
-        MenuItem::new("Reading View", App::toggle_reading)
-            .id("reading")
-            .menu("View")
-            .key_equivalent("cmd+e".parse().expect("сочетание задано верно")),
-    )
+    shelf::window(App::default, view::view, None)
 }
 
 fn main() {
     if rune::single_instance("app.pona.Pona") {
+        shelf::lang::init();
         shelf::restore(window().init(App::open)).run();
     }
 }

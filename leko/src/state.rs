@@ -7,6 +7,7 @@ use rune::{Color, Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
 use shelf::ui::Theme;
 use shelf::{Doc, Library, Shell, library_folder};
 
+use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
 use crate::samples;
 use crate::sheet::{HAlign, Sheet, Style};
@@ -163,7 +164,7 @@ impl App {
     }
 
     fn sync_field(&mut self) {
-        let text = self.sheet().input(self.anchor).to_owned();
+        let text = format::shown(self.sheet().input(self.anchor));
         self.field.replace_text(text);
     }
 
@@ -231,9 +232,10 @@ impl App {
     /// Записывает правку, не трогая фокус: нужно, когда его уже забрало другое поле.
     pub fn store(&mut self) {
         let Some(e) = self.editing.take() else { return };
-        let text = self.field.text.trim_end().to_owned();
-        if text != self.sheet().input(e.pos) {
-            self.sheet_mut().set(e.pos, text);
+        let text = self.field.text.trim_end();
+        if text != format::shown(self.sheet().input(e.pos)) {
+            let input = format::typed(text);
+            self.sheet_mut().set(e.pos, input);
         }
         self.sync_field();
     }
@@ -592,7 +594,7 @@ impl App {
                 })
                 .collect()
         } else {
-            grid(o, parse_tsv(text).into_iter().map(Vec::into_iter)).map(|(p, t)| (p, t, None)).collect()
+            grid(o, parse_tsv(text).into_iter().map(Vec::into_iter)).map(|(p, t)| (p, format::typed(&t), None)).collect()
         };
         let cells: Vec<_> = cells.into_iter().filter(|(p, _, _)| inside(p)).collect();
         let Some(hi) = cells.iter().map(|(p, _, _)| *p).reduce(|a, b| Range::new(a, b).hi) else { return };
@@ -627,6 +629,10 @@ impl Shell for App {
     fn leave(&mut self, tx: &mut Tx) {
         self.menu = None;
         self.commit(tx);
+    }
+
+    fn enter_language(&mut self) {
+        self.sync_field();
     }
 
     fn refreshed(&mut self, _: &mut Tx) {

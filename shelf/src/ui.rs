@@ -9,6 +9,8 @@ use crate::dates;
 use crate::google::drive::{Drive, Item, ROOT};
 use crate::google::{ApiError, Side as GoogleSide, Status, Wish};
 use crate::icons as ic;
+use crate::lang::{find, is_russian, t};
+use crate::tr;
 use crate::library::{Body, Doc, Library, Notice, Offer};
 use crate::updates::State;
 use crate::shell::Shell;
@@ -84,8 +86,8 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .on_drop_hover(|s: &mut S, over, _| s.library_mut().dropping = over)
         .on_drop_rejected(|s: &mut S, _, _| {
             s.library_mut().notice = Some(Notice {
-                title: "Can’t open this kind of file".into(),
-                lines: vec![format!("{} opens {} files.", S::NAME, kinds::<S>())],
+                title: tr!("Can’t open this kind of file").into(),
+                lines: vec![tr!("{} opens {} files.", S::title(), kinds::<S>())],
             });
         })
 }
@@ -93,7 +95,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
 /// «.xlsx and .csv»: форматы, которые приложение создаёт само.
 fn kinds<S: Shell>() -> String {
     let all: Vec<_> = [S::Body::EXT].into_iter().chain(S::Body::COPIES.iter().map(|(ext, _)| *ext)).map(|e| format!(".{e}")).collect();
-    all.join(" and ")
+    all.join(tr!(" and "))
 }
 
 pub fn icon_button<S: 'static>(
@@ -104,6 +106,7 @@ pub fn icon_button<S: 'static>(
     on: bool,
     f: fn(&mut S, &mut Tx),
 ) -> El {
+    let label = t(label);
     el().key(key)
         .size(28.0, 28.0)
         .radius(6.0)
@@ -125,6 +128,7 @@ pub fn swatch_button<S: 'static>(
     c: Color,
     f: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    let label = t(label);
     el().key(key)
         .size(28.0, 28.0)
         .radius(6.0)
@@ -154,9 +158,9 @@ pub fn dropdown<S: 'static>(
         .radius(6.0)
         .hover(hover())
         .role("button")
-        .label(label)
+        .label(t(label))
         .on_press(f)
-        .child(text(value).font(font(13.0, 500.0)).color(muted()).min_w(0.0).truncate())
+        .child(text(t(value)).font(font(13.0, 500.0)).color(muted()).min_w(0.0).truncate())
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
 }
 
@@ -194,7 +198,7 @@ pub fn toolbar<S: Shell>(s: &S) -> El {
                 .single_line()
                 .grow(1.0)
                 .min_w(0.0)
-                .label("Title")
+                .label(tr!("Document Title"))
                 .caret(accent, accent.alpha(0.25))
                 .on_edit(|s: &mut S| &mut s.library_mut().title)
                 .on_input_key(S::rename_key)
@@ -215,8 +219,8 @@ pub fn toolbar<S: Shell>(s: &S) -> El {
             .radius(6.0)
             .hover(hover())
             .role("button")
-            .label("Rename")
-            .help("Rename")
+            .label(tr!("Rename"))
+            .help(tr!("Rename"))
             .on_press(S::start_rename)
             .child(text(lib.doc().title.clone()).font(font(14.0, 600.0)).min_w(0.0).truncate())
     };
@@ -256,8 +260,8 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
                 .single_line()
                 .grow(1.0)
                 .min_w(0.0)
-                .label("Search")
-                .placeholder("Search", muted())
+                .label(tr!("Search"))
+                .placeholder(tr!("Search"), muted())
                 .caret(theme.accent, theme.accent.alpha(0.25))
                 .on_edit(|s: &mut S| &mut s.library_mut().search),
         );
@@ -272,7 +276,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
             Some(st) => cloud_status::<S>(st, if lib.doc().file.is_some() { &ic::APPLE } else { &ic::GOOGLE }, foot),
             None => foot
                 .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
-                .child(text("On This Mac").font(font(12.0, 400.0)).color(muted())),
+                .child(text(tr!("On This Mac")).font(font(12.0, 400.0)).color(muted())),
         },
     };
     col()
@@ -311,7 +315,7 @@ fn google<S: Shell>(s: &S) -> Option<Source<'_, S>> {
         }
     }
     Some(Source {
-        name: "Google Drive",
+        name: tr!("Google Drive"),
         drive: lib.drive()?,
         opening: &lib.opening,
         mark: &ic::FILE_GOOGLE,
@@ -371,7 +375,7 @@ fn found_list<S: Shell>(s: &S, now: i64) -> El {
         }
     }
     if none {
-        let none = format!("No {}s found", S::NOUN.to_lowercase());
+        let none = tr!("No {}s found", S::NOUN.to_lowercase());
         list = list.child(text(none).font(font(12.0, 400.0)).color(muted()).px(10.0).py(8.0));
     }
     list
@@ -402,7 +406,7 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
                 .child(icon(source.mark, FILE).color(muted())),
         )
         .child(
-            text(if opening { "Opening…".into() } else { path })
+            text(if opening { tr!("Opening…").into() } else { path })
                 .font(font(12.0, 400.0))
                 .color(muted())
                 .w_full()
@@ -418,7 +422,7 @@ fn tree<S: Shell>(s: &S) -> El {
     let mut rows = Vec::new();
     let local = |i: &usize| lib.docs[*i].link.is_none() && lib.docs[*i].file.is_none();
     if (0..lib.docs.len()).any(|i| local(&i)) {
-        rows.push(section("On This Mac"));
+        rows.push(section(tr!("On This Mac")));
         rows.extend((0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
     }
     if let Some(source) = icloud(s) {
@@ -430,12 +434,12 @@ fn tree<S: Shell>(s: &S) -> El {
         rows.push(section(source.name));
         roots(s, &source, source.drive.trouble.is_some(), &mut rows);
         // В списке только выбранные файлы, поэтому путь к остальным должен быть на виду.
-        let pick = tree_row("pick-google".into(), "Choose Files…", 0, None, &ic::PLUS, muted(), false)
-            .help("Choose files in Google Drive")
+        let pick = tree_row("pick-google".into(), tr!("Choose Files…"), 0, None, &ic::PLUS, muted(), false)
+            .help(tr!("Choose files in Google Drive"))
             .role("button");
         rows.push(pick.on_press(S::pick_google));
     }
-    col().key("tree").role("tree").label("Documents").w_full().gap(2.0).px(8.0).pb(8.0).children(rows)
+    col().key("tree").role("tree").label(tr!("Documents")).w_full().gap(2.0).px(8.0).pb(8.0).children(rows)
 }
 
 /// Верхний уровень диска.
@@ -451,11 +455,11 @@ fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>)
     rows.extend(lost.into_iter().map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
     if rows.len() == before {
         let empty = if trouble {
-            "Can’t list the files".to_owned()
+            tr!("Can’t list the files").to_owned()
         } else if source.drive.loaded {
-            format!("No {}s yet", S::NOUN.to_lowercase())
+            tr!("No {}s yet", S::NOUN.to_lowercase())
         } else {
-            "Loading…".to_owned()
+            tr!("Loading…").to_owned()
         };
         rows.push(text(empty).font(font(12.0, 400.0)).color(muted()).px(10.0).py(6.0));
     }
@@ -478,7 +482,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
                 let mut line = tree_row(format!("file-{id}"), &f.name, level, None, source.mark, muted(), false)
                     .on_press(move |s: &mut S, tx: &mut Tx| press(s, &id, tx));
                 if source.opening.contains(&f.id) {
-                    line = line.child(text("Opening…").font(font(12.0, 400.0)).color(muted()));
+                    line = line.child(text(tr!("Opening…")).font(font(12.0, 400.0)).color(muted()));
                 }
                 rows.push(line);
             }
@@ -506,7 +510,7 @@ fn icloud_section<S: Shell>() -> El {
         .radius(6.0)
         .hover(hover())
         .role("button")
-        .label("iCloud options")
+        .label(tr!("iCloud options"))
         .on_press(S::icloud_menu)
         .child(el().grow(1.0))
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
@@ -525,8 +529,8 @@ fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: &'stat
     /// Дальше отступ не растёт: названию нужно место.
     const DEEPEST: usize = 6;
     let label = match fold {
-        Some(true) => format!("{name}, expanded"),
-        Some(false) => format!("{name}, collapsed"),
+        Some(true) => tr!("{}, expanded", name),
+        Some(false) => tr!("{}, collapsed", name),
         None => name.to_owned(),
     };
     row()
@@ -571,6 +575,7 @@ fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
 /// Предложения подключить облака. Каждое можно убрать крестиком, тогда остаётся пункт в меню File.
 fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
     let button = |key: &'static str, name: &'static str, mark: &'static Icon, offer: Offer, f: Press<S>| {
+        let name = t(name);
         let hide = format!("hide-{key}");
         row()
             .key(format!("offer-{key}"))
@@ -604,8 +609,8 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
                     .center()
                     .hover(hover())
                     .role("button")
-                    .label(format!("Hide {name}"))
-                    .help("Hide. You can still connect from the File menu.")
+                    .label(tr!("Hide {}", name))
+                    .help(tr!("Hide. You can still connect from the File menu."))
                     .on_press(move |s: &mut S, _: &mut Tx| s.library_mut().hide_offer(offer))
                     .child(icon(&ic::X, 13.0).color(muted())),
             )
@@ -637,20 +642,20 @@ fn account_row<S: Shell>(d: &Drive) -> El {
     let says = |t: &str, ink: Color| text(t).font(font(12.0, 500.0)).color(ink).grow(1.0).min_w(0.0).truncate();
     match &d.trouble {
         Some(ApiError::SignIn) => line
-            .label("Sign in to Google again")
+            .label(tr!("Sign in to Google again"))
             .on_press(S::sign_in_google)
-            .child(says("Sign in to Google again", red())),
+            .child(says(tr!("Sign in to Google again"), red())),
         Some(ApiError::Missing | ApiError::Denied(_) | ApiError::Refused(_)) => line
-            .label("Can’t list the files")
+            .label(tr!("Can’t list the files"))
             .on_press(|s: &mut S, tx: &mut Tx| {
                 s.library_mut().drive_trouble();
                 tx.request_poll();
             })
-            .child(says("Can’t list the files", red())),
+            .child(says(tr!("Can’t list the files"), red())),
         // Без сети дерево остаётся на месте, а о самом документе говорит строка выше.
         None | Some(ApiError::Offline | ApiError::Busy) => {
             let name = if d.account.is_empty() { "Google" } else { &d.account };
-            line.label(format!("Google account {name}"))
+            line.label(tr!("Google account {}", name))
                 .help(name)
                 .on_press(S::account_menu)
                 .child(says(name, ink()))
@@ -681,7 +686,7 @@ fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, ma
     let id = d.id.clone();
     let theme = S::theme();
     let preview = d.preview();
-    let preview = if preview.is_empty() { format!("Empty {}", S::NOUN.to_lowercase()) } else { preview };
+    let preview = if preview.is_empty() { tr!("Empty {}", S::NOUN.to_lowercase()) } else { preview };
     col()
         .key(format!("doc-{}", d.id))
         .w_full()
@@ -719,7 +724,8 @@ fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, ma
 /// Всплывающий список под кнопкой `anchor`.
 pub fn menu<S: 'static>(list: El, anchor: &'static str, dismiss: fn(&mut S)) -> El {
     list.key("menu")
-        .w(168.0)
+        // Русские названия длиннее.
+        .w(if is_russian() { 216.0 } else { 168.0 })
         .padding(5.0)
         .radius(9.0)
         .fill(white())
@@ -737,6 +743,9 @@ pub fn menu_item<S: 'static>(
     dot: Option<Color>,
     f: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    // Ключ одинаков на всех языках: по нему пункт находят тесты и снимки.
+    let shown = if is_russian() { find(name).unwrap_or(name) } else { name };
+    debug_assert!(!is_russian() || shown.chars().any(|c| matches!(c, 'А'..='я')), "нет перевода: {name}");
     let dot = dot.map(|c| el().size(14.0, 14.0).radius(7.0).fill(c).border(1.0, Color::srgba(0x00000026)));
     row()
         .key(format!("item-{name}"))
@@ -749,15 +758,16 @@ pub fn menu_item<S: 'static>(
         .fill(if on { theme.selected } else { CLEAR })
         .hover(if on { theme.selected } else { hover() })
         .role("menuitem")
-        .label(name.to_owned())
+        .label(shown.to_owned())
         .on_press(f)
         .children(dot)
-        .child(text(name).font(font(13.0, 400.0)))
+        .child(text(shown).font(font(13.0, 400.0)))
 }
 
 type Press<S> = fn(&mut S, &mut Tx);
 
 fn dialog_button<S: 'static>(key: &'static str, label: &'static str, fill: Color, ink: Color, f: Press<S>) -> El {
+    let label = t(label);
     el().key(key)
         .h(30.0)
         .px(14.0)
@@ -827,17 +837,15 @@ fn delete_dialog<S: Shell>(s: &S) -> Option<El> {
     let lib = s.library();
     let doc = &lib.docs[lib.position(lib.confirm_delete.as_ref()?)?];
     let line = if doc.link.is_some() {
-        "Only the copy on this Mac is removed, together with any changes that haven’t reached Google. \
-         The file in Google stays."
-            .to_owned()
+        tr!("Only the copy on this Mac is removed, together with any changes that haven’t reached Google. The file in Google stays.").to_owned()
     } else if doc.file.is_some() {
-        format!("Only {}’s own copy is removed. The file in iCloud stays.", S::NAME)
+        tr!("Only {}’s own copy is removed. The file in iCloud stays.", S::title())
     } else {
-        format!("The {} file stays there until you empty it.", S::NOUN.to_lowercase())
+        tr!("The {} file stays there until you empty it.", S::NOUN.to_lowercase())
     };
     Some(dialog(
         "delete-dialog",
-        format!("Move “{}” to the Trash?", doc.title),
+        tr!("Move “{}” to the Trash?", doc.title),
         vec![line],
         |s: &mut S| s.library_mut().confirm_delete = None,
         vec![
@@ -854,18 +862,18 @@ fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
     let lib = s.library();
     let in_file = lib.has_file_clash();
     let mut lines = vec![if in_file {
-        "The document was changed here and in iCloud. Which version should stay?".to_owned()
+        tr!("The document was changed here and in iCloud. Which version should stay?").to_owned()
     } else {
-        "The same place was changed here and in Google. Which version should stay?".to_owned()
+        tr!("The same place was changed here and in Google. Which version should stay?").to_owned()
     }];
     let clashes = if in_file { &[] } else { lib.clash()? };
     lines.extend(clashes.iter().take(20).cloned());
     if clashes.len() > 20 {
-        lines.push(format!("And {} more.", clashes.len() - 20));
+        lines.push(tr!("And {} more.", clashes.len() - 20));
     }
     Some(dialog(
         "clash",
-        format!("Changes to “{}” clash", lib.doc().title),
+        tr!("Changes to “{}” clash", lib.doc().title),
         lines,
         |s: &mut S| s.library_mut().postpone(),
         vec![
@@ -883,31 +891,31 @@ fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
 /// Правила Google требуют показать его в самом приложении и до согласия.
 fn google_dialog<S: Shell>(s: &S) -> Option<El> {
     let lib = s.library();
-    let (app, noun) = (S::NAME, S::NOUN.to_lowercase());
+    let (app, noun) = (S::title(), S::NOUN.to_lowercase());
     let title_of = |id: &str| lib.position(id).map_or("", |i| &lib.docs[i].title);
-    let access = format!("{app} can open, change and rename only the files you choose and the ones it creates. It can’t see the rest of your Drive.");
-    let copies = "Copies of these files stay on this Mac so you can work offline. They are sent only to Google.".to_owned();
+    let access = tr!("{} can open, change and rename only the files you choose and the ones it creates. It can’t see the rest of your Drive.", app);
+    let copies = tr!("Copies of these files stay on this Mac so you can work offline. They are sent only to Google.").to_owned();
     let (title, lines) = match lib.asking.as_ref()? {
         Wish::Pick => (
-            "Connect Google Drive".to_owned(),
-            vec![format!("Your browser will open. Sign in to Google, allow access and choose the {noun}s to edit here."), access, copies],
+            tr!("Connect Google Drive").to_owned(),
+            vec![tr!("Your browser will open. Sign in to Google, allow access and choose the {}s to edit here.", noun), access, copies],
         ),
         Wish::Upload(id) => (
-            format!("Save “{}” to Google Drive", title_of(id.as_str())),
-            vec![format!("Your browser will open. Sign in to Google and allow access. {app} then creates the file in your Drive."), access, copies],
+            tr!("Save “{}” to Google Drive", title_of(id.as_str())),
+            vec![tr!("Your browser will open. Sign in to Google and allow access. {} then creates the file in your Drive.", app), access, copies],
         ),
         Wish::SignIn => (
-            "Sign in to Google again".to_owned(),
-            vec!["Google asks for this from time to time. Your browser will open. Changes made here in the meantime are sent afterwards.".to_owned(), access, copies],
+            tr!("Sign in to Google again").to_owned(),
+            vec![tr!("Google asks for this from time to time. Your browser will open. Changes made here in the meantime are sent afterwards.").to_owned(), access, copies],
         ),
         Wish::Again(file) => {
             let of = |d: &&Doc<S::Body>| d.link.as_ref().is_some_and(|l| l.file == *file);
             let title = lib.docs.iter().find(of).map_or("", |d| &d.title);
             (
-                format!("Choose “{title}” again"),
+                tr!("Choose “{}” again", title),
                 vec![
-                    format!("Google doesn’t let {app} open this file. It may have been deleted, or access to it ended."),
-                    "If it’s still in your Drive, choose it in the browser window that opens. The copy on this Mac stays either way.".to_owned(),
+                    tr!("Google doesn’t let {} open this file. It may have been deleted, or access to it ended.", app),
+                    tr!("If it’s still in your Drive, choose it in the browser window that opens. The copy on this Mac stays either way.").to_owned(),
                 ],
             )
         }
@@ -915,9 +923,9 @@ fn google_dialog<S: Shell>(s: &S) -> Option<El> {
     let policy = row()
         .key("privacy")
         .role("link")
-        .label("Privacy policy")
+        .label(tr!("Privacy policy"))
         .on_press(S::show_privacy)
-        .child(text("Privacy policy").font(font(13.0, 500.0)).color(S::theme().accent));
+        .child(text(tr!("Privacy policy")).font(font(13.0, 500.0)).color(S::theme().accent));
     Some(dialog_with(
         "google-dialog",
         title,
@@ -937,7 +945,7 @@ fn notice_dialog<S: Shell>(s: &S) -> Option<El> {
     let notice = s.library().notice.as_ref()?;
     let mut lines: Vec<String> = notice.lines.iter().take(SHOWN).cloned().collect();
     if notice.lines.len() > SHOWN {
-        lines.push(format!("And {} more.", notice.lines.len() - SHOWN));
+        lines.push(tr!("And {} more.", notice.lines.len() - SHOWN));
     }
     let close = dialog_button::<S>("close-notice", "OK", S::theme().accent, white(), |s, _| {
         s.library_mut().notice = None;
@@ -949,7 +957,7 @@ fn notice_dialog<S: Shell>(s: &S) -> Option<El> {
 /// Готовое обновление. Крестика нет: кто не нажмёт, получит его при следующем запуске.
 fn update_button<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
     let version = lib.updates.as_ref()?.ready()?;
-    let label = format!("Restart to update to {version}");
+    let label = tr!("Restart to update to {}", version);
     let button = row()
         .key("restart-update")
         .w_full()
@@ -961,7 +969,7 @@ fn update_button<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
         .fill(S::theme().accent)
         .role("button")
         .label(label.clone())
-        .help(format!("{} saves your work, closes and opens again. If you just quit, it updates then.", S::NAME))
+        .help(tr!("{} saves your work, closes and opens again. If you just quit, it updates then.", S::title()))
         .on_press(S::restart_to_update)
         .child(icon(&ic::REFRESH, 16.0).color(white()))
         .child(text(label).font(font(13.0, 500.0)).color(white()).grow(1.0).min_w(0.0).truncate());
@@ -970,14 +978,14 @@ fn update_button<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
 
 fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
     let u = s.library().updates.as_ref().filter(|u| u.shown)?;
-    let name = S::NAME;
+    let name = S::title();
     let line = match &u.state {
-        State::Idle | State::Checking => "Checking for updates…".to_owned(),
-        State::Latest => "This is the latest version.".into(),
-        State::Loading(v) => format!("Downloading version {v}…"),
-        State::Ready(v, _) => format!("Version {v} is ready. {name} saves your work, closes and opens again. If you just quit, it updates then."),
-        State::Installed => format!("Updated. Open {name} again to use the new version."),
-        State::Local => "This copy can’t update itself. Download the app again to get updates.".into(),
+        State::Idle | State::Checking => tr!("Checking for updates…").to_owned(),
+        State::Latest => tr!("This is the latest version.").into(),
+        State::Loading(v) => tr!("Downloading version {}…", v),
+        State::Ready(v, _) => tr!("Version {} is ready. {} saves your work, closes and opens again. If you just quit, it updates then.", v, name),
+        State::Installed => tr!("Updated. Open {} again to use the new version.", name),
+        State::Local => tr!("This copy can’t update itself. Download the app again to get updates.").into(),
         State::Failed(why) => why.clone(),
     };
     let toggle = (u.state != State::Local).then(|| {
@@ -991,7 +999,7 @@ fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
             .focusable(true)
             .press_on_return()
             .role("checkbox")
-            .label("Update automatically")
+            .label(tr!("Update automatically"))
             .checked(on)
             .on_press(S::toggle_automatic_updates)
             .child(
@@ -1002,7 +1010,7 @@ fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
                     .fill(if on { theme.accent } else { white() })
                     .children(on.then(|| icon(&ic::CHECK, 12.0).color(white()))),
             )
-            .child(text("Update automatically").font(font(13.0, 400.0)))
+            .child(text(tr!("Update automatically")).font(font(13.0, 400.0)))
     });
     let dismiss = |s: &mut S| {
         if let Some(u) = &mut s.library_mut().updates {
@@ -1040,7 +1048,7 @@ pub fn link_popover<S: 'static>(
             .single_line()
             .grow(1.0)
             .min_w(0.0)
-            .label("Link address")
+            .label(tr!("Link address"))
             .placeholder("example.com", muted())
             .caret(theme.accent, theme.accent.alpha(0.22))
             .on_edit(edit)
@@ -1054,14 +1062,14 @@ pub fn link_popover<S: 'static>(
         .radius(6.0)
         .fill(theme.accent)
         .role("button")
-        .label("Apply")
+        .label(tr!("Apply"))
         .on_press(apply)
-        .child(text("Apply").font(font(13.0, 500.0)).color(white()));
+        .child(text(tr!("Apply")).font(font(13.0, 500.0)).color(white()));
     let mut body = col().gap(6.0).child(row().w_full().gap(6.0).child(field).child(button));
     if bad {
-        body = body.child(text("Enter a web or email address").font(font(12.0, 400.0)).color(red()).px(2.0));
+        body = body.child(text(tr!("Enter a web or email address")).font(font(12.0, 400.0)).color(red()).px(2.0));
     }
-    menu(body, "menu-link", dismiss).role("dialog").label("Link").w(300.0)
+    menu(body, "menu-link", dismiss).role("dialog").label(tr!("Link")).w(if is_russian() { 330.0 } else { 300.0 })
 }
 
 /// Рамка вокруг окна, пока над ним держат подходящий файл.
@@ -1077,7 +1085,7 @@ pub fn pill(items: impl IntoIterator<Item = (&'static str, String)>) -> El {
     let item = |(name, value): (&'static str, String)| {
         row()
             .gap(5.0)
-            .child(text(name).font(font(12.0, 400.0)).color(muted()))
+            .child(text(t(name)).font(font(12.0, 400.0)).color(muted()))
             .child(text(value).font(font(12.0, 600.0).features("'tnum' 1")))
     };
     row()

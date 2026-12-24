@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rune::rune_json::{Value as Json, json};
 use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, escape};
+use shelf::tr;
 
 use crate::format::Format;
 use crate::formula::{COLS, CalcError, Pos, ROWS, Value};
@@ -247,13 +248,13 @@ fn notes(sheet: &Json) -> Vec<String> {
     let (_, rows, cols) = size_of(sheet);
     let mut out = Vec::new();
     if rows > ROWS || cols > COLS {
-        out.push("Only columns A–Z and the first 10,000 rows are shown. The rest stays in Google.".into());
+        out.push(tr!("Only columns A–Z and the first 10,000 rows are shown. The rest stays in Google.").into());
     }
     if list(sheet, "charts").next().is_some() {
-        out.push("Charts aren’t shown here. They stay in Google.".into());
+        out.push(tr!("Charts aren’t shown here. They stay in Google.").into());
     }
     if list(sheet, "merges").next().is_some() {
-        out.push("Merged cells look separate here. They stay merged in Google.".into());
+        out.push(tr!("Merged cells look separate here. They stay merged in Google.").into());
     }
     out
 }
@@ -572,11 +573,11 @@ impl Cloud<Book> for Grid {
                 if mine.entry == theirs.entry || side == Some(Side::Mine) {
                     patch.input = None;
                 } else if side.is_none() {
-                    let show = |k: &Known| match k.entry.input(k.style.format) {
+                    let show = |k: &Known| match crate::format::shown(&k.entry.input(k.style.format)) {
                         s if s.is_empty() => "empty".to_owned(),
                         s => format!("“{s}”"),
                     };
-                    clashes.push(format!("{p}: {} here, {} in Google", show(&mine), show(&theirs)));
+                    clashes.push(tr!("{}: {} here, {} in Google", p, show(&mine), show(&theirs)));
                 }
             }
             let patch = keep_ours(patch, &ours);

@@ -1,5 +1,7 @@
 //! Форматы ячеек: как число показывается и как распознаётся введённый текст.
 
+use shelf::lang::is_russian;
+
 use crate::currency::Currency;
 use crate::formula::Value;
 
@@ -55,15 +57,20 @@ pub fn display(v: &Value, f: Format) -> String {
 
 pub fn number(n: f64, f: Format) -> String {
     match f {
-        Format::General => general(n),
+        Format::General => comma(general(n)),
         Format::Number => grouped(n, 2, ""),
         Format::Currency(c) => {
             let (before, after) = c.around();
             grouped(n, 2, before) + &after
         }
         Format::Percent(d) => grouped(n * 100.0, usize::from(d), "") + "%",
-        Format::Date => date(n).unwrap_or_else(|| general(n)),
+        Format::Date => if is_russian() { date_ru(n) } else { date(n) }.unwrap_or_else(|| comma(general(n))),
     }
+}
+
+/// Десятичная запятая вместо точки, если интерфейс русский.
+fn comma(s: String) -> String {
+    if is_russian() { s.replace('.', ",") } else { s }
 }
 
 /// Запись числа для строки формул: без потери точности и с узнаваемым форматом.
@@ -100,6 +107,7 @@ fn general(n: f64) -> String {
 fn grouped(n: f64, decimals: usize, prefix: &str) -> String {
     let s = format!("{:.decimals$}", n.abs());
     let (int, frac) = s.split_once('.').map_or((s.as_str(), None), |(i, f)| (i, Some(f)));
+    let (thousands, point) = if is_russian() { ('\u{A0}', ',') } else { (',', '.') };
     let mut out = String::new();
     // Знак ставим по округлённому значению, иначе −0.001 станет «-$0.00».
     if n < 0.0 && s.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
@@ -108,12 +116,12 @@ fn grouped(n: f64, decimals: usize, prefix: &str) -> String {
     out += prefix;
     for (i, c) in int.chars().enumerate() {
         if i > 0 && (int.len() - i) % 3 == 0 {
-            out.push(',');
+            out.push(thousands);
         }
         out.push(c);
     }
     if let Some(f) = frac {
-        out.push('.');
+        out.push(point);
         out += f;
     }
     out
@@ -140,12 +148,18 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, doy - (153 * mp + 2) / 5 + 1)
 }
 
-fn date(n: f64) -> Option<String> {
+pub fn date(n: f64) -> Option<String> {
     if n.abs() > 3_000_000.0 {
         return None;
     }
     let (y, m, d) = civil_from_days(n.floor() as i64);
     Some(format!("{} {d}, {y}", MONTHS[(m - 1) as usize]))
+}
+
+/// Дата в виде `10.04.2027`.
+fn date_ru(n: f64) -> Option<String> {
+    let (y, m, d) = civil_from_days(n.floor() as i64);
+    (1000..=9999).contains(&y).then(|| format!("{d:02}.{m:02}.{y}"))
 }
 
 /// Дата в виде `2027-04-10`.
@@ -229,6 +243,129 @@ fn parse_number(s: &str, exp: i32) -> Option<f64> {
     format!("{}e{exp}", s.replace(',', "")).parse().ok()
 }
 
+/// `1 234,5` это `1234.5`: такие числа пишут программы там, где поля делит точка с запятой.
+pub fn with_point(s: &str) -> Option<String> {
+    if let Some((amount, c)) = Currency::strip(s) {
+        return Some(with_point(amount)? + c.sign());
+    }
+    let (body, percent) = s.strip_suffix('%').map_or((s, ""), |b| (b.trim_end(), "%"));
+    let (sign, body) = body.strip_prefix('-').map_or(("", body), |b| ("-", b));
+    let (int, frac) = body.split_once(',').map_or((body, None), |(i, f)| (i, Some(f)));
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut groups = int.split([' ', '\u{A0}', '\u{202F}']);
+    let first = groups.next().filter(|g| number(g))?;
+    let mut whole = first.to_owned();
+    for g in groups {
+        if first.len() > 3 || g.len() != 3 || !number(g) {
+            return None;
+        }
+        whole += g;
+    }
+    match frac {
+        Some(f) if number(f) => Some(format!("{sign}{whole}.{f}{percent}")),
+        Some(_) => None,
+        None => Some(format!("{sign}{whole}{percent}")),
+    }
+}
+
+// ── Ввод на языке интерфейса ────────────────────────────────────────────────────────────────────
+//
+// Книга хранит ввод так, как его записал бы английский интерфейс: `1234.5`, `=IF(A1>0,1,2)`. Иначе
+// тот же файл на другом языке стал бы другим. Русские запятые и даты появляются только в поле ввода.
+
+/// Ввод из книги так, как его увидит и сможет поправить пользователь.
+pub fn shown(input: &str) -> String {
+    if !is_russian() || input.is_empty() {
+        return input.into();
+    }
+    if input.starts_with('=') {
+        return formula_shown(input);
+    }
+    match parse_input(input) {
+        (Value::Num(n), Format::Date) => date_ru(n).unwrap_or_else(|| comma(exact(n, Format::Date))),
+        (Value::Num(n), f) => comma(exact(n, f)),
+        // «1,5» текстом осталось бы числом, поэтому у него появляется апостроф.
+        (Value::Text(t), _) => {
+            let same = !t.starts_with('=') && parse_input(&typed(&t)).0 == Value::Text(t.clone());
+            if same { t } else { format!("'{t}") }
+        }
+        _ => input.into(),
+    }
+}
+
+/// Обратное к [`shown`]: набранное пользователем в том виде, в каком его хранит книга. Английская
+/// запись тоже принимается, если её нельзя понять по-русски.
+pub fn typed(text: &str) -> String {
+    let s = text.trim();
+    if !is_russian() || s.starts_with('\'') {
+        return text.into();
+    }
+    if s.starts_with('=') {
+        return formula_typed(text);
+    }
+    match s.to_uppercase().as_str() {
+        "ИСТИНА" => return "TRUE".into(),
+        "ЛОЖЬ" => return "FALSE".into(),
+        _ => {}
+    }
+    let (sign, body) = s.strip_prefix('-').map_or(("", s), |b| ("-", b.trim_start()));
+    let number = with_point(body).filter(|n| !n.starts_with('-')).map(|n| format!("{sign}{n}"));
+    number.or_else(|| parse_date_ru(s).and_then(iso)).unwrap_or_else(|| text.into())
+}
+
+/// Понимает `10.04.2027`, `10.4.27` и `10/04/2027`: день всегда первый.
+fn parse_date_ru(s: &str) -> Option<f64> {
+    let parts: Option<Vec<i64>> = s.split(['.', '/']).map(|p| p.parse().ok()).collect();
+    let [d, m, y] = parts?[..] else { return None };
+    let y = match y {
+        0..70 => y + 2000,
+        70..100 => y + 1900,
+        y => y,
+    };
+    parse_date(&format!("{y}-{m}-{d}"))
+}
+
+/// `=IF(A1>0.5,1,2)` это `=ЕСЛИ` без перевода имени: `=IF(A1>0,5;1;2)`.
+fn formula_shown(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut quoted = false;
+    for c in src.chars() {
+        quoted ^= c == '"';
+        match c {
+            ',' if !quoted => out.push(';'),
+            '.' if !quoted => {
+                if !out.ends_with(|c: char| c.is_ascii_digit()) {
+                    out.push('0');
+                }
+                out.push(',');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Запятая между цифрами числа десятичная, остальные разделяют аргументы.
+fn formula_typed(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut quoted = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        quoted ^= c == '"';
+        match c {
+            ';' if !quoted => out.push(','),
+            ',' if !quoted => {
+                let word = out.rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '.'))).next();
+                let number = word.is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));
+                let next = chars.peek().is_some_and(char::is_ascii_digit);
+                out.push(if number && next { '.' } else { ',' });
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +405,64 @@ mod tests {
             assert_eq!(number(n, Format::Date), s);
         }
         assert_eq!(parse_input("2027-04-10").0, parse_input("4/10/2027").0);
+    }
+
+    #[test]
+    fn russian_numbers_and_dates() {
+        shelf::lang::in_russian(|| {
+            assert_eq!(number(12_500.5, Format::Currency(Currency::Rub)), "12\u{A0}500,50\u{A0}₽");
+            assert_eq!(number(-2400.0, USD), "-2\u{A0}400,00\u{A0}$");
+            assert_eq!(number(0.402_935, Format::Percent(1)), "40,3%");
+            assert_eq!(number(0.1 + 0.2, Format::General), "0,3");
+            let (Value::Num(n), Format::Date) = parse_input(&typed("10.04.2027")) else { panic!() };
+            assert_eq!(number(n, Format::Date), "10.04.2027");
+        });
+    }
+
+    #[test]
+    fn russian_input_is_stored_the_english_way() {
+        shelf::lang::in_russian(|| {
+            for (text, stored) in [
+                ("1,5", "1.5"),
+                ("-1 234,5", "-1234.5"),
+                ("1\u{A0}234,50\u{A0}₽", "1234.50₽"),
+                ("-5 ₽", "-5₽"),
+                ("6,25%", "6.25%"),
+                ("10.04.2027", "2027-04-10"),
+                ("5/4/27", "2027-04-05"),
+                ("истина", "TRUE"),
+                ("1.5", "1.5"),
+                ("1,234,567", "1,234,567"),
+                ("31.04.2027", "31.04.2027"),
+                ("Купить хлеб, 2", "Купить хлеб, 2"),
+                ("'1,5", "'1,5"),
+                ("=IF(A1>0,5;1;-2,5)", "=IF(A1>0.5,1,-2.5)"),
+                ("=SUM(A1,B2)&\"1,5;\"", "=SUM(A1,B2)&\"1,5;\""),
+                ("=SUM(A1,2)", "=SUM(A1,2)"),
+            ] {
+                assert_eq!(typed(text), stored, "{text}");
+            }
+        });
+    }
+
+    #[test]
+    fn what_russian_shows_means_the_same_when_typed_back() {
+        shelf::lang::in_russian(|| {
+            for input in [
+                "1234.5", "$2,400", "-5₽", "6.25%", "Apr 10, 2027", "TRUE", "text", "'42", "1,2", "10.04.2027", "1 234", "'=x",
+                "0.1234567890123", "=ROUND(A1*.5,2)", "=IF(B2>1.25,\"a,b.c\",SUM(A1:A3, 4))", "007",
+            ] {
+                let text = shown(input);
+                let back = typed(&text);
+                if input.starts_with('=') {
+                    assert_eq!(back.replace("0.5", ".5"), input, "{text}");
+                } else {
+                    assert_eq!(parse_input(&back).0, parse_input(input).0, "{input} → {text} → {back}");
+                }
+            }
+            assert_eq!(shown("=IF(B2>1.25,1,2)"), "=IF(B2>1,25;1;2)");
+            assert_eq!([shown("1,2"), shown("$2,400"), shown("Apr 10, 2027")], ["'1,2", "2400", "10.04.2027"]);
+        });
+        assert_eq!([shown("$2,400"), typed("1,5")], ["$2,400", "1,5"]);
     }
 }

@@ -433,3 +433,33 @@ fn a_right_click_in_the_list_acts_on_that_sheet() {
     let titles: Vec<_> = ui.0.state.library.docs.iter().map(|d| d.title.as_str()).collect();
     assert_eq!(titles, ["Untitled", "Home", "Lisbon", "Mortgage Calculator"]);
 }
+
+/// Меню, окошки и ввод на русском: без перевода отладочная сборка падает.
+#[test]
+fn everything_works_in_russian() {
+    shelf::lang::in_russian(|| {
+        let mut ui = Ui::new();
+        for menu in ["menu-format", "menu-color", "menu-more", "menu-fill"] {
+            ui.click_key(menu);
+            ui.key(Key::Escape);
+        }
+        ui.click("A20");
+        ui.type_text("1 234,5 ₽");
+        ui.key(Key::Enter);
+        ui.type_text("=IF(A20>0,5;A20*1,5;0)");
+        ui.key(Key::Enter);
+        assert_eq!((ui.input("A20"), ui.input("A21")), ("1234.5₽".into(), "=IF(A20>0.5,A20*1.5,0)".into()));
+        assert_eq!((ui.shown("A20"), ui.shown("A21")), ("1\u{A0}234,50\u{A0}₽".into(), "1851,75".into()));
+        ui.click("A21");
+        assert_eq!(ui.0.state.field.text, "=IF(A20>0,5;A20*1,5;0)");
+        // Открыть и закрыть правку, ничего не меняя: в книге всё остаётся как было.
+        ui.key(Key::Enter);
+        ui.key(Key::Enter);
+        assert_eq!(ui.input("A21"), "=IF(A20>0.5,A20*1.5,0)");
+        ui.paste("2,5\t10.04.2027");
+        assert_eq!((ui.input("A22"), ui.shown("B22")), ("2.5".into(), "10.04.2027".into()));
+        ui.click_key("menu-more");
+        ui.click_key("item-Move to Trash…");
+        ui.settle();
+    });
+}

@@ -6,13 +6,22 @@ use rune::{Tx, WakeKey};
 
 use crate::google::drive::{AGAIN, EVERY, SOON};
 use crate::google::{ApiError, Cloud, Drive, Event, Google, IDLE, Job, LONGEST, Link, Opened, Side, Status, Trouble, Wish, full_name};
+use crate::lang::{find, is_russian};
 use crate::library::{Body, Library, Notice};
 
 const SYNC: WakeKey = WakeKey::new(0x5359_4E43);
 /// Перед отправкой смотрим, что в Google. Более старый взгляд уже не считается.
 const FRESH: f64 = 2.0;
 
+use crate::tr;
+
 type Cl<B> = <B as Body>::Cloud;
+
+/// Имя приложения на языке интерфейса.
+fn title(app: &str) -> &str {
+    if is_russian() { find(app).unwrap_or(app) } else { app }
+}
+
 type Browse<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
 
 fn notice(title: &str, line: impl Into<String>) -> Option<Notice> {
@@ -21,14 +30,14 @@ fn notice(title: &str, line: impl Into<String>) -> Option<Notice> {
 
 fn explain<B, C: Cloud<B>>(e: &ApiError) -> String {
     match e {
-        ApiError::Offline => "Can’t reach Google. Check the internet connection.".into(),
-        ApiError::Busy => "Google is busy. Try again in a minute.".into(),
-        ApiError::SignIn => "Sign in to Google again.".into(),
-        ApiError::Missing => "The file was deleted, or access to it ended.".into(),
+        ApiError::Offline => tr!("Can’t reach Google. Check the internet connection.").into(),
+        ApiError::Busy => tr!("Google is busy. Try again in a minute.").into(),
+        ApiError::SignIn => tr!("Sign in to Google again.").into(),
+        ApiError::Missing => tr!("The file was deleted, or access to it ended.").into(),
         // Текст Google называет выключенный API и даёт ссылку, где его включить.
         ApiError::Denied(why) if !why.is_empty() => why.clone(),
-        ApiError::Denied(_) => "This Google account can’t change the file.".into(),
-        ApiError::Refused(why) => format!("{} didn’t accept the request: {why}", C::PRODUCT),
+        ApiError::Denied(_) => tr!("This Google account can’t change the file.").into(),
+        ApiError::Refused(why) => tr!("{} didn’t accept the request: {}", C::PRODUCT, why),
     }
 }
 
@@ -104,12 +113,12 @@ impl<B: Body> Library<B> {
                 self.due.get_or_insert(t);
             }
             if put_back {
-                let line = format!(
+                let line = tr!(
                     "{} can’t show tables, images and other special items, so they can only be removed in {}.",
-                    g.app(),
+                    title(g.app()),
                     Cl::<B>::PRODUCT
                 );
-                self.notice = notice("Some things were put back", line);
+                self.notice = notice(tr!("Some things were put back"), line);
             }
             let Some(edits) = edits else {
                 l.clean = Some(d.seen);
@@ -147,18 +156,18 @@ impl<B: Body> Library<B> {
     }
 
     fn on_event(&mut self, g: &mut Google<Cl<B>>, e: Event<Cl<B>>, t: f64, now: i64, browse: Browse) {
-        const CANT_CONNECT: &str = "Can’t connect to Google";
+        let cant_connect = tr!("Can’t connect to Google");
         match e {
             Event::Browse(url) => {
                 if let Err(e) = browse(&url) {
                     g.cancel_sign_in();
-                    self.notice = notice(CANT_CONNECT, format!("The browser didn’t open: {e}"));
+                    self.notice = notice(cant_connect, tr!("The browser didn’t open: {}", e));
                 }
             }
             Event::SignInFailed(why) => {
                 g.signed();
                 g.wish = None;
-                self.notice = notice(CANT_CONNECT, why);
+                self.notice = notice(cant_connect, why);
             }
             Event::SignedIn(files) => {
                 g.signed();
@@ -205,7 +214,7 @@ impl<B: Body> Library<B> {
                     Ok(o) => self.arrived.push((file, o)),
                     Err(e) => {
                         let e = unseen(e);
-                        self.notice = notice("Can’t open the file", explain::<B, Cl<B>>(&e));
+                        self.notice = notice(tr!("Can’t open the file"), explain::<B, Cl<B>>(&e));
                         if let Some(d) = self.drive.as_mut().filter(|_| e == ApiError::SignIn) {
                             d.trouble = Some(e);
                         }
@@ -279,7 +288,7 @@ impl<B: Body> Library<B> {
                     Err(ApiError::Offline | ApiError::Busy) => l.next = t + 5.0,
                     Err(e) => {
                         d.title.clone_from(&l.name);
-                        self.notice = notice("Can’t rename the file", explain::<B, Cl<B>>(&e));
+                        self.notice = notice(tr!("Can’t rename the file"), explain::<B, Cl<B>>(&e));
                     }
                 }
                 self.keep_soon(i, t);
@@ -360,7 +369,7 @@ impl<B: Body> Library<B> {
             Err(ApiError::SignIn) => {
                 self.asking = Some(Wish::Upload(doc.to_owned()));
             }
-            Err(e) => self.notice = notice("Can’t save to Google", explain::<B, Cl<B>>(&e)),
+            Err(e) => self.notice = notice(tr!("Can’t save to Google"), explain::<B, Cl<B>>(&e)),
         }
     }
 
@@ -396,7 +405,7 @@ impl<B: Body> Library<B> {
             d.link = Some(link);
         }
         if !lines.is_empty() {
-            self.notice = Some(Notice { title: "Some things aren’t shown here".into(), lines });
+            self.notice = Some(Notice { title: tr!("Some things aren’t shown here").into(), lines });
         }
     }
 
@@ -463,7 +472,7 @@ impl<B: Body> Library<B> {
 
     pub(crate) fn drive_trouble(&mut self) {
         if let Some(e) = self.drive.as_ref().and_then(|d| d.trouble.as_ref()) {
-            self.notice = notice("Can’t list the files in Google", explain::<B, Cl<B>>(e));
+            self.notice = notice(tr!("Can’t list the files in Google"), explain::<B, Cl<B>>(e));
             self.refresh_drive();
         }
     }
@@ -485,7 +494,7 @@ impl<B: Body> Library<B> {
                 wish => self.asking = Some(wish),
             }
         } else {
-            self.notice = notice("Google isn’t available", format!("This copy of {} was built without Google access.", g.app()));
+            self.notice = notice(tr!("Google isn’t available"), tr!("This copy of {} was built without Google access.", title(g.app())));
         }
         self.google = Some(g);
     }
@@ -584,24 +593,24 @@ impl<B: Body> Library<B> {
         let calm = |text: String| Some(Status { text, bad: false, more: false });
         let act = |text: &str, bad: bool| Some(Status { text: text.into(), bad, more: true });
         if self.google.as_ref().is_some_and(Google::is_signing) {
-            return act("Finish in your browser. Cancel", false);
+            return act(tr!("Finish in your browser. Cancel"), false);
         }
         let d = self.doc();
         if self.creating.contains(&d.id) {
-            return calm("Saving to Google…".into());
+            return calm(tr!("Saving to Google…").into());
         }
         let Some(l) = &d.link else { return self.file_status() };
         let ahead = self.is_ahead(self.current);
         match &l.trouble {
-            _ if l.held.is_some() => act("Choose which changes to keep", true),
-            Some(Trouble::SignIn) => act("Sign in to Google again", true),
-            Some(Trouble::Offline) if ahead => act("Offline. Changes are kept here", false),
-            Some(Trouble::Offline) => act("Offline", false),
-            Some(Trouble::Missing) => act("Not found in Google", true),
-            Some(Trouble::Denied(_)) => act("Google denied access", true),
-            Some(Trouble::Refused(_)) => act("Changes weren’t accepted", true),
-            None if ahead => calm("Saving to Google…".into()),
-            None => calm(format!("Saved in {}", Cl::<B>::PRODUCT)),
+            _ if l.held.is_some() => act(tr!("Choose which changes to keep"), true),
+            Some(Trouble::SignIn) => act(tr!("Sign in to Google again"), true),
+            Some(Trouble::Offline) if ahead => act(tr!("Offline. Changes are kept here"), false),
+            Some(Trouble::Offline) => act(tr!("Offline"), false),
+            Some(Trouble::Missing) => act(tr!("Not found in Google"), true),
+            Some(Trouble::Denied(_)) => act(tr!("Google denied access"), true),
+            Some(Trouble::Refused(_)) => act(tr!("Changes weren’t accepted"), true),
+            None if ahead => calm(tr!("Saving to Google…").into()),
+            None => calm(tr!("Saved in {}", Cl::<B>::PRODUCT)),
         }
     }
 
@@ -623,10 +632,10 @@ impl<B: Body> Library<B> {
                 return self.wish(Wish::Again(file));
             }
             Some(Trouble::Offline) => {
-                ("You’re offline", "Keep working: changes are saved on this Mac and go to Google when the connection is back.".into())
+                (tr!("You’re offline"), tr!("Keep working: changes are saved on this Mac and go to Google when the connection is back.").into())
             }
-            Some(Trouble::Denied(why)) => ("Google denied access", said(ApiError::Denied(why))),
-            Some(Trouble::Refused(why)) => ("Changes weren’t accepted", said(ApiError::Refused(why))),
+            Some(Trouble::Denied(why)) => (tr!("Google denied access"), said(ApiError::Denied(why))),
+            Some(Trouble::Refused(why)) => (tr!("Changes weren’t accepted"), said(ApiError::Refused(why))),
             None => return,
         };
         l.next = 0.0;

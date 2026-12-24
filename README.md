@@ -41,6 +41,9 @@ files aren't supported.
 
 ## Highlights
 
+- **English and Russian.** The apps follow the system language, and you can switch in
+  the app menu. In Russian, numbers, dates and formulas are written the Russian way:
+  `12 500,50 ₽`, `10.04.2027`, `=IF(A1>0,5;1;2)`. Files stay the same in both languages.
 - **Saves as you type.** Your documents are in the sidebar, with search across
   all of them.
 - **iCloud Drive.** Your folders appear in the sidebar. Edits go into the same
@@ -146,6 +149,9 @@ About shows and which tells a new version from an old one. Without a Developer I
 certificate the apps are signed locally and don't update themselves. Google needs
 your own OAuth key of the Desktop type in `google-client.json`, which Git ignores.
 Its project needs the Drive, Docs, Sheets and Picker APIs turned on.
+
+`SHELF_LANG=ru` or `SHELF_LANG=en` picks the interface language. Russian strings are in
+`shelf/src/lang/russian.rs`, and a test fails if one is missing.
 
 `fake-google` is a stand-in for Google that runs on your Mac; `SHELF_GOOGLE_PORT`
 sets its port in the apps. `LEKO_LIBRARY`, `NIMI_LIBRARY` and `PONA_LIBRARY` replace

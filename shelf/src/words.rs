@@ -23,12 +23,13 @@ pub fn link_url(typed: &str) -> Option<String> {
     Some(if s.contains('@') && !s.contains('/') { format!("mailto:{s}") } else { format!("https://{s}") })
 }
 
+/// Целое с разделёнными тысячами: `1,234`, по-русски `1 234`.
 pub fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(if crate::lang::is_russian() { '\u{A0}' } else { ',' });
         }
         out.push(c);
     }

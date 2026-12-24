@@ -17,12 +17,17 @@ use quick_xml::events::{BytesStart, Event};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
+use crate::lang::{is_russian, t};
+use crate::tr;
+
 /// Предел одной распакованной части: защита от архива, который раздувается при распаковке.
 const MAX_PART: u64 = 128 << 20;
 /// Файлы Word вкладывают таблицы друг в друга, но не настолько: обход дерева рекурсивный.
 const MAX_DEPTH: usize = 200;
 
-const DAMAGED: &str = "The file is damaged or isn’t in the right format.";
+fn damaged() -> String {
+    tr!("The file is damaged or isn’t in the right format.").to_owned()
+}
 
 pub const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -109,14 +114,14 @@ pub fn parse(xml: &str) -> Result<Node, String> {
 }
 
 pub fn parse_skipping(xml: &str, skip: Skip) -> Result<Node, String> {
-    let bad = |_| DAMAGED.to_owned();
+    let bad = |_| damaged();
     let mut reader = Reader::from_str(xml);
     // Корень `stack[0]` это сам документ, его единственный ребёнок станет результатом.
     let mut stack = vec![Node::default()];
     let mut skipped = 0;
     loop {
         let from = reader.buffer_position() as usize;
-        match reader.read_event().map_err(|_| DAMAGED)? {
+        match reader.read_event().map_err(|_| damaged())? {
             Event::Start(e) => {
                 let to = reader.buffer_position() as usize;
                 let n = Node { range: from..to, inner: to..to, ..node(&e)? };
@@ -126,7 +131,7 @@ pub fn parse_skipping(xml: &str, skip: Skip) -> Result<Node, String> {
                 } else if skip(&n, false) {
                     skipped = 1;
                 } else if stack.len() > MAX_DEPTH {
-                    return Err(DAMAGED.into());
+                    return Err(damaged());
                 } else {
                     stack.push(n);
                 }
@@ -140,18 +145,18 @@ pub fn parse_skipping(xml: &str, skip: Skip) -> Result<Node, String> {
             }
             Event::End(_) if skipped > 0 => skipped -= 1,
             Event::End(_) => {
-                let mut n = stack.pop().filter(|_| !stack.is_empty()).ok_or(DAMAGED)?;
+                let mut n = stack.pop().filter(|_| !stack.is_empty()).ok_or_else(damaged)?;
                 n.inner.end = from;
                 n.range.end = reader.buffer_position() as usize;
                 push(&mut stack, Child::Node(n));
             }
             _ if skipped > 0 => {}
-            Event::Text(t) => push_text(&mut stack, &t.xml10_content().map_err(|_| DAMAGED)?),
-            Event::CData(t) => push_text(&mut stack, &t.decode().map_err(|_| DAMAGED)?),
+            Event::Text(t) => push_text(&mut stack, &t.xml10_content().map_err(|_| damaged())?),
+            Event::CData(t) => push_text(&mut stack, &t.decode().map_err(|_| damaged())?),
             Event::GeneralRef(r) => {
                 if let Some(c) = r.resolve_char_ref().map_err(bad)? {
                     push_text(&mut stack, c.encode_utf8(&mut [0; 4]));
-                } else if let Some(s) = resolve_predefined_entity(&r.decode().map_err(|_| DAMAGED)?) {
+                } else if let Some(s) = resolve_predefined_entity(&r.decode().map_err(|_| damaged())?) {
                     push_text(&mut stack, s);
                 }
             }
@@ -159,7 +164,7 @@ pub fn parse_skipping(xml: &str, skip: Skip) -> Result<Node, String> {
             _ => {}
         }
     }
-    let [root] = &mut stack[..] else { return Err(DAMAGED.into()) };
+    let [root] = &mut stack[..] else { return Err(damaged()) };
     std::mem::take(root)
         .children
         .into_iter()
@@ -167,15 +172,15 @@ pub fn parse_skipping(xml: &str, skip: Skip) -> Result<Node, String> {
             Child::Node(n) => Some(n),
             Child::Text(_) => None,
         })
-        .ok_or_else(|| DAMAGED.into())
+        .ok_or_else(damaged)
 }
 
 fn node(e: &BytesStart) -> Result<Node, String> {
     let name = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let mut attrs = Vec::new();
     for a in e.attributes() {
-        let a = a.map_err(|_| DAMAGED)?;
-        let value = a.normalized_value(XmlVersion::Implicit1_0).map_err(|_| DAMAGED)?;
+        let a = a.map_err(|_| damaged())?;
+        let value = a.normalized_value(XmlVersion::Implicit1_0).map_err(|_| damaged())?;
         attrs.push((name(a.key.local_name().as_ref()), value.into_owned()));
     }
     Ok(Node { name: name(e.local_name().as_ref()), attrs, ..Node::default() })
@@ -215,20 +220,20 @@ impl Package {
     pub fn open(bytes: Vec<u8>) -> Result<Self, String> {
         // Зашифрованные файлы и форматы до 2007 года лежат в другом контейнере.
         if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-            return Err("The file is password-protected or saved in an older Office format.".into());
+            return Err(tr!("The file is password-protected or saved in an older Office format.").into());
         }
-        Ok(Self { zip: ZipArchive::new(Cursor::new(bytes)).map_err(|_| DAMAGED)? })
+        Ok(Self { zip: ZipArchive::new(Cursor::new(bytes)).map_err(|_| damaged())? })
     }
 
     /// Текст части. `None`, если её нет: большинство частей необязательны.
     pub fn text(&mut self, path: &str) -> Result<Option<String>, String> {
         let Ok(file) = self.zip.by_name(path) else { return Ok(None) };
         let mut out = Vec::new();
-        file.take(MAX_PART + 1).read_to_end(&mut out).map_err(|_| DAMAGED)?;
+        file.take(MAX_PART + 1).read_to_end(&mut out).map_err(|_| damaged())?;
         if out.len() as u64 > MAX_PART {
-            return Err("The file is too large.".into());
+            return Err(tr!("The file is too large.").into());
         }
-        let text = String::from_utf8(out).map_err(|_| DAMAGED)?;
+        let text = String::from_utf8(out).map_err(|_| damaged())?;
         // Без метки порядка байтов места элементов в разобранном XML совпадают с местами в тексте.
         Ok(Some(text.strip_prefix('\u{feff}').map(Into::into).unwrap_or(text)))
     }
@@ -240,7 +245,7 @@ impl Package {
     /// Главная часть документа: `xl/workbook.xml` или `word/document.xml`.
     pub fn main(&mut self) -> Result<String, String> {
         let rels = self.rels("")?;
-        rels.into_iter().find(|r| r.kind == "officeDocument").map(|r| r.target).ok_or_else(|| DAMAGED.into())
+        rels.into_iter().find(|r| r.kind == "officeDocument").map(|r| r.target).ok_or_else(damaged)
     }
 
     pub fn rels(&mut self, part: &str) -> Result<Vec<Rel>, String> {
@@ -319,7 +324,7 @@ impl Splices {
         let mut at = 0;
         for (r, with) in self.0 {
             if r.start < at {
-                return Err("The changes overlap.".into());
+                return Err(tr!("The changes overlap.").into());
             }
             out += &xml[at..r.start];
             out += &with;
@@ -497,6 +502,8 @@ impl Losses {
 
     pub fn into_notes(self) -> Vec<String> {
         let line = |l| match l {
+            // По-русски слова зависели бы от числа, поэтому оно стоит после двоеточия.
+            Loss::Counted(one, _, n) if is_russian() => format!("{}: {}.", t(one), crate::words::grouped(n)),
             Loss::Counted(one, _, 1) => format!("1 {one}"),
             Loss::Counted(_, many, n) => format!("{} {many}", crate::words::grouped(n)),
             Loss::Said(text) => text,
@@ -533,7 +540,9 @@ mod tests {
             sheet.say("Check that it looks right.".into());
             all.join(sheet);
         }
-        assert_eq!(all.into_notes(), ["1,234 links became plain text.", "2 comments were left out.", "Check that it looks right."]);
+        assert_eq!(all.clone().into_notes(), ["1,234 links became plain text.", "2 comments were left out.", "Check that it looks right."]);
+        let ru = crate::lang::in_russian(|| all.into_notes());
+        assert_eq!(ru[..2], ["Ссылки стали обычным текстом: 1\u{A0}234.", "Не перенеслись комментарии: 2."]);
     }
 
     #[test]

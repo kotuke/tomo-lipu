@@ -5,6 +5,7 @@ pub mod diff;
 pub mod google;
 mod icloud;
 pub mod icons;
+pub mod lang;
 mod library;
 pub mod ooxml;
 mod shell;

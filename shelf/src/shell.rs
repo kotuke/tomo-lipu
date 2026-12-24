@@ -1,6 +1,7 @@
 //! Общие для всех приложений действия с документами и сборка окна.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::{
@@ -11,7 +12,9 @@ use rune::{
 use crate::google::{Cloud, Side, Wish, wake_with};
 use crate::icloud::Arrival;
 use crate::library::{Body, Doc, Library, Notice, last_placement, library_folder};
+use crate::lang::{self, is_russian, t};
 use crate::ooxml;
+use crate::tr;
 use crate::ui::{TITLE_FIELD, TITLEBAR, Theme};
 
 /// Пункт меню: название и действие.
@@ -23,6 +26,11 @@ pub trait Shell: Sized + 'static {
     /// Как приложение называет свой документ: «Sheet», «Document».
     const NOUN: &'static str;
     const NEW_DOC: &'static str;
+
+    /// Имя приложения на языке интерфейса. В путях и идентификаторах остаётся `NAME`.
+    fn title() -> &'static str {
+        t(Self::NAME)
+    }
 
     fn theme() -> Theme;
     fn library(&self) -> &Library<Self::Body>;
@@ -120,27 +128,27 @@ pub trait Shell: Sized + 'static {
     /// поле с названием есть лишь у открытого.
     fn doc_menu(&mut self, id: &str, at: PointerPress, tx: &mut Tx) {
         let mut menu = PopupMenu::new()
-            .item(PopupItem::new("rename", "Rename…"))
-            .item(PopupItem::new("export", "Export…"));
+            .item(PopupItem::new("rename", tr!("Rename…")))
+            .item(PopupItem::new("export", tr!("Export…")));
         let lib = self.library();
         let in_icloud = lib.position(id).is_some_and(|i| lib.docs[i].file.is_some());
         if in_icloud {
             menu = menu
                 .separator()
-                .item(PopupItem::new("reveal", "Show in Finder"))
-                .item(PopupItem::new("unlink", "Disconnect from iCloud"));
+                .item(PopupItem::new("reveal", tr!("Show in Finder")))
+                .item(PopupItem::new("unlink", tr!("Disconnect from iCloud")));
         } else if lib.has_google() {
             menu = menu.separator();
             menu = if lib.position(id).is_some_and(|i| lib.docs[i].link.is_some()) {
-                menu.item(PopupItem::new("browse", format!("Open in {}", product::<Self>())))
-                    .item(PopupItem::new("unlink", "Disconnect from Google"))
+                menu.item(PopupItem::new("browse", tr!("Open in {}", product::<Self>())))
+                    .item(PopupItem::new("unlink", tr!("Disconnect from Google")))
             } else {
-                menu.item(PopupItem::new("upload", format!("Save to {}", product::<Self>())))
+                menu.item(PopupItem::new("upload", tr!("Save to {}", product::<Self>())))
             };
         }
         let menu = menu
             .separator()
-            .item(PopupItem::new("delete", "Move to Trash…"));
+            .item(PopupItem::new("delete", tr!("Move to Trash…")));
         self.library_mut().menu_for = Some(id.to_owned());
         let id = id.to_owned();
         tx.popup_menu(menu, at, move |s: &mut Self, picked, tx| {
@@ -190,17 +198,17 @@ pub trait Shell: Sized + 'static {
     fn keep(&mut self, id: &str, why: &str) {
         let lib = self.library_mut();
         lib.leaving(id, false);
-        lib.problem = Some(format!("Can’t delete: {why}"));
+        lib.problem = Some(tr!("Can’t delete: {}", why));
     }
 
     fn import(&mut self, tx: &mut Tx) {
         self.settle(tx);
-        let options = FileDialogOptions { title: "Import".into(), ..Default::default() }
-            .filter(Self::Body::FORMAT, &Self::Body::extensions());
+        let options = FileDialogOptions { title: tr!("Import").into(), ..Default::default() }
+            .filter(t(Self::Body::FORMAT), &Self::Body::extensions());
         tx.open_files(options, |s: &mut Self, picked, tx| match picked {
             Ok(Some(paths)) => s.open_paths(&paths, tx),
             Ok(None) => {}
-            Err(e) => s.library_mut().notice = Some(failure("Can’t show the Import dialog", &e.to_string())),
+            Err(e) => s.library_mut().notice = Some(failure(tr!("Can’t show the Import dialog"), &e.to_string())),
         });
     }
 
@@ -224,12 +232,12 @@ pub trait Shell: Sized + 'static {
         let lib = self.library();
         let Some(doc) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
         let mut options = FileDialogOptions {
-            title: "Export".into(),
+            title: tr!("Export").into(),
             file_name: Some(format!("{}.{}", file_name(&doc.title), Self::Body::EXT)),
-            confirm_label: Some("Export".into()),
+            confirm_label: Some(tr!("Export").into()),
             ..Default::default()
         }
-        .filter(Self::Body::FORMAT, &[Self::Body::EXT]);
+        .filter(t(Self::Body::FORMAT), &[Self::Body::EXT]);
         for (ext, name) in Self::Body::COPIES {
             options = options.filter(*name, &[*ext]);
         }
@@ -240,7 +248,7 @@ pub trait Shell: Sized + 'static {
                 Err(e) => Err(e.to_string()),
             };
             if let Err(e) = done {
-                s.library_mut().notice = Some(failure("Can’t export", &e));
+                s.library_mut().notice = Some(failure(tr!("Can’t export"), &e));
             }
         });
     }
@@ -248,7 +256,7 @@ pub trait Shell: Sized + 'static {
     /// Документ ищем по `id`: пока открыт диалог, текущим мог стать другой.
     fn export_to(&self, id: &str, path: &Path) -> Result<(), String> {
         let doc = self.library().docs.iter().find(|d| d.id == id);
-        let doc = doc.ok_or_else(|| format!("The {} no longer exists.", Self::NOUN.to_lowercase()))?;
+        let doc = doc.ok_or_else(|| tr!("The {} no longer exists.", Self::NOUN.to_lowercase()))?;
         let ext = path.extension().unwrap_or_default().to_string_lossy();
         let bytes = if Self::Body::copy_format(&ext).is_some() { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };
         ooxml::write_file(path, &bytes).map_err(|e| e.to_string())
@@ -276,8 +284,8 @@ pub trait Shell: Sized + 'static {
     }
 
     fn show_privacy(&mut self, tx: &mut Tx) {
-        if let Err(e) = tx.open_url_redacted(PRIVACY) {
-            self.library_mut().notice = Some(failure("Can’t open the browser", &e.to_string()));
+        if let Err(e) = tx.open_url_redacted(if is_russian() { PRIVACY_RU } else { PRIVACY }) {
+            self.library_mut().notice = Some(failure(tr!("Can’t open the browser"), &e.to_string()));
         }
     }
 
@@ -293,9 +301,9 @@ pub trait Shell: Sized + 'static {
     /// Меню у заголовка раздела iCloud Drive.
     fn icloud_menu(&mut self, tx: &mut Tx) {
         let menu = PopupMenu::new()
-            .item(PopupItem::new("refresh", "Refresh"))
+            .item(PopupItem::new("refresh", tr!("Refresh")))
             .separator()
-            .item(PopupItem::new("disconnect", "Disconnect iCloud"));
+            .item(PopupItem::new("disconnect", tr!("Disconnect iCloud")));
         tx.popup_menu(menu, "icloud", |s: &mut Self, picked, tx| match picked {
             Some("refresh") => s.connect_icloud(tx),
             Some("disconnect") => s.library_mut().disconnect_icloud(),
@@ -307,17 +315,17 @@ pub trait Shell: Sized + 'static {
         let lib = self.library_mut();
         let Some(path) = lib.place_of(id) else { return };
         if let Err(e) = tx.reveal_path(path) {
-            lib.notice = Some(failure("Can’t show the file in Finder", &e.to_string()));
+            lib.notice = Some(failure(tr!("Can’t show the file in Finder"), &e.to_string()));
         }
     }
 
     /// Меню под строкой с аккаунтом.
     fn account_menu(&mut self, tx: &mut Tx) {
         let menu = PopupMenu::new()
-            .item(PopupItem::new("pick", "Choose Files…"))
-            .item(PopupItem::new("refresh", "Refresh"))
+            .item(PopupItem::new("pick", tr!("Choose Files…")))
+            .item(PopupItem::new("refresh", tr!("Refresh")))
             .separator()
-            .item(PopupItem::new("sign-out", "Sign Out of Google"));
+            .item(PopupItem::new("sign-out", tr!("Sign Out of Google")));
         tx.popup_menu(menu, "account", |s: &mut Self, picked, tx| match picked {
             Some("pick") => s.pick_google(tx),
             Some("refresh") => {
@@ -337,13 +345,13 @@ pub trait Shell: Sized + 'static {
         self.settle(tx);
         let lib = self.library_mut();
         if lib.position(&id).is_some_and(|i| lib.docs[i].file.is_some()) {
-            let line = "Changes are saved there on their own. To put a copy in Google, choose Disconnect from iCloud first.";
-            lib.notice = Some(failure("Already in iCloud", line));
+            let line = tr!("Changes are saved there on their own. To put a copy in Google, choose Disconnect from iCloud first.");
+            lib.notice = Some(failure(tr!("Already in iCloud"), line));
             return;
         }
         if lib.position(&id).is_some_and(|i| lib.docs[i].link.is_some()) {
-            let line = "Changes are saved there on their own, a moment after you make them.";
-            lib.notice = Some(failure(&format!("Already in {}", product::<Self>()), line));
+            let line = tr!("Changes are saved there on their own, a moment after you make them.");
+            lib.notice = Some(failure(&tr!("Already in {}", product::<Self>()), line));
             return;
         }
         lib.wish(Wish::Upload(id));
@@ -359,13 +367,13 @@ pub trait Shell: Sized + 'static {
         let lib = self.library_mut();
         let link = lib.position(id).and_then(|i| lib.docs[i].link.as_ref());
         let Some(l) = link else {
-            let line = format!("Choose Save to {} first.", product::<Self>());
-            lib.notice = Some(failure(&format!("This {} isn’t in Google", Self::NOUN.to_lowercase()), &line));
+            let line = tr!("Choose Save to {} first.", product::<Self>());
+            lib.notice = Some(failure(&tr!("This {} isn’t in Google", Self::NOUN.to_lowercase()), &line));
             return;
         };
         let url = <Self::Body as Body>::Cloud::url(&l.file, &l.tab);
         if let Err(e) = tx.open_url_redacted(&url) {
-            lib.notice = Some(failure("Can’t open the browser", &e.to_string()));
+            lib.notice = Some(failure(tr!("Can’t open the browser"), &e.to_string()));
         }
     }
 
@@ -475,6 +483,23 @@ pub trait Shell: Sized + 'static {
         }
     }
 
+    /// Пункты строки меню, которые есть только у этого приложения.
+    fn own_menu() -> Vec<MenuItem<Self>> {
+        Vec::new()
+    }
+
+    fn switch_language(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        lang::switch(Self::NAME);
+        self.enter_language();
+        if let Some(f) = REMENU.get() {
+            f();
+        }
+    }
+
+    /// Язык сменился: пора обновить то, что показано не прямо из документа.
+    fn enter_language(&mut self) {}
+
     fn check_updates(&mut self, tx: &mut Tx) {
         if let Some(u) = &mut self.library_mut().updates {
             u.shown = true;
@@ -497,20 +522,25 @@ pub trait Shell: Sized + 'static {
         let lib = self.library_mut();
         let done = lib.updates.as_mut().map(|u| u.set_automatic(!u.automatic));
         if let Some(Err(e)) = done {
-            lib.problem = Some(format!("Can’t save: {e}"));
+            lib.problem = Some(tr!("Can’t save: {}", e));
         }
         tx.request_poll();
     }
 }
 
+/// Собирает строку меню заново, когда сменился язык.
+static REMENU: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
 /// Дольше закрытие не задерживаем: правки уже на диске и уйдут при следующем запуске.
 const FAREWELL: f64 = 4.0;
 
-/// Политика конфиденциальности. Тот же адрес указан в Google Cloud.
+/// Политика конфиденциальности. Английский адрес указан в Google Cloud.
 const PRIVACY: &str = "https://kotuke.ru/tomo-lipu/en/privacy/";
+const PRIVACY_RU: &str = "https://kotuke.ru/tomo-lipu/privacy/";
 
 fn product<S: Shell>() -> &'static str {
-    <S::Body as Body>::Cloud::PRODUCT
+    let name = <S::Body as Body>::Cloud::PRODUCT;
+    if name.is_empty() { name } else { t(name) }
 }
 
 fn failure(title: &str, why: &str) -> Notice {
@@ -534,6 +564,10 @@ pub fn restore<S: Shell>(app: App<S>) -> App<S> {
     wake_with(move || {
         handle.wake();
     });
+    let handle = app.handle();
+    let _ = REMENU.set(Box::new(move || {
+        let _ = handle.set_menu(menu::<S>());
+    }));
     match library_folder(S::NAME).and_then(|folder| last_placement(&folder)) {
         Some(p) => app.window_placement(p),
         None => app,
@@ -550,47 +584,42 @@ pub fn window<S: Shell>(
         on_key,
         poll: Some(S::poll),
         min_size: Some((760.0, 420.0)),
-        ..AppSpec::new(S::NAME, (1180.0, 696.0), init, view)
+        ..AppSpec::new(S::title(), (1180.0, 696.0), init, view)
     })
     .titlebar(Titlebar::new(TITLEBAR).traffic_lights(15.0, 19.0))
-    .menu_item(
-        MenuItem::new(S::NEW_DOC, S::new_doc)
-            .id("new-doc")
-            .menu("File")
-            .key_equivalent("cmd+n".parse().expect("сочетание задано верно")),
-    )
-    .menu_item(
-        MenuItem::new("Import…", S::import)
-            .id("import")
-            .menu("File")
-            .key_equivalent("cmd+o".parse().expect("сочетание задано верно")),
-    )
-    .menu_item(
-        MenuItem::new("Export…", S::export)
-            .id("export")
-            .menu("File")
-            .key_equivalent("cmd+shift+e".parse().expect("сочетание задано верно")),
-    );
-    let app = if product::<S>().is_empty() { app } else { google_menu(app) };
-    let app = app.menu_item(MenuItem::new("Connect iCloud…", S::connect_icloud).id("connect-icloud").menu("File"));
-    app.menu_item(MenuItem::new("Check for Updates…", S::check_updates).id("updates").after("orderFrontStandardAboutPanel:"))
-    .menu_item(MenuItem::new("Rename…", S::start_rename).id("rename").menu("File"))
-    .menu_item(MenuItem::new("Move to Trash…", S::ask_delete).id("delete").menu("File"))
     .on_open_files(S::open_paths)
     .on_close_request(|s, tx| if s.hold(tx) { CloseResponse::Defer } else { CloseResponse::Close })
     .on_quit_request(|s, tx| if s.hold(tx) { QuitResponse::Defer } else { QuitResponse::Quit })
     .on_close(S::finish)
-    .on_quit(S::quit)
+    .on_quit(S::quit);
+    menu::<S>().into_iter().fold(app, App::menu_item)
 }
 
-fn google_menu<S: Shell>(app: App<S>) -> App<S> {
-    app.menu_item(
-        MenuItem::new("Open from Google Drive…", S::pick_google)
-            .id("open-google")
-            .menu("File")
-            .key_equivalent("cmd+shift+o".parse().expect("сочетание задано верно")),
-    )
-    .menu_item(MenuItem::new("Save to Google", S::save_to_google).id("save-google").menu("File"))
-    .menu_item(MenuItem::new("Open in Browser", S::open_in_browser).id("browse").menu("File"))
-    .menu_item(MenuItem::new("Sign Out of Google", S::sign_out).id("sign-out").menu("File"))
+/// Строка меню на языке интерфейса.
+fn menu<S: Shell>() -> Vec<MenuItem<S>> {
+    let key = |k: &str| k.parse().expect("сочетание задано верно");
+    let file = |name: &'static str, id: &str, f: fn(&mut S, &mut Tx)| MenuItem::new(t(name), f).id(id).menu("File");
+    let mut items = vec![
+        file(S::NEW_DOC, "new-doc", S::new_doc).key_equivalent(key("cmd+n")),
+        file("Import…", "import", S::import).key_equivalent(key("cmd+o")),
+        file("Export…", "export", S::export).key_equivalent(key("cmd+shift+e")),
+    ];
+    if !product::<S>().is_empty() {
+        items.extend([
+            file("Open from Google Drive…", "open-google", S::pick_google).key_equivalent(key("cmd+shift+o")),
+            file("Save to Google", "save-google", S::save_to_google),
+            file("Open in Browser", "browse", S::open_in_browser),
+            file("Sign Out of Google", "sign-out", S::sign_out),
+        ]);
+    }
+    items.push(file("Connect iCloud…", "connect-icloud", S::connect_icloud));
+    let about = "orderFrontStandardAboutPanel:";
+    items.push(MenuItem::new(tr!("Check for Updates…"), S::check_updates).id("updates").after(about));
+    // Название языка понятно и тому, кто не читает на нынешнем.
+    let other = if is_russian() { "Switch to English" } else { "Переключить на русский" };
+    items.push(MenuItem::new(other, S::switch_language).id("language").after(about));
+    items.push(file("Rename…", "rename", S::start_rename));
+    items.push(file("Move to Trash…", "delete", S::ask_delete));
+    items.extend(S::own_menu());
+    items
 }

@@ -2,8 +2,12 @@
 
 use rune::LocalTime;
 
+use crate::lang::is_russian;
+use crate::tr;
+
 const DAY: i64 = 86_400;
 const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const WEEKDAYS_RU: [&str; 7] = ["Воскресенье", "Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота"];
 
 fn day(epoch_ms: i64, t: &LocalTime) -> i64 {
     (epoch_ms.div_euclid(1000) + i64::from(t.offset)).div_euclid(DAY)
@@ -16,14 +20,18 @@ pub fn label(epoch_ms: i64, now_ms: i64) -> String {
 
 fn label_at(epoch_ms: i64, t: LocalTime, now_ms: i64, now: LocalTime) -> String {
     let days = day(epoch_ms, &t);
+    let ru = is_russian();
+    let names = if ru { WEEKDAYS_RU } else { WEEKDAYS };
     match day(now_ms, &now) - days {
+        0 if ru => format!("{}:{:02}", t.hour, t.minute),
         0 => {
             let hour = (t.hour + 11) % 12 + 1;
             format!("{hour}:{:02} {}", t.minute, if t.hour < 12 { "AM" } else { "PM" })
         }
-        1 => "Yesterday".into(),
+        1 => tr!("Yesterday").into(),
         // 1970-01-01 был четвергом.
-        2..=6 => WEEKDAYS[(days + 4).rem_euclid(7) as usize].into(),
+        2..=6 => names[(days + 4).rem_euclid(7) as usize].into(),
+        _ if ru => format!("{:02}.{:02}.{:02}", t.day, t.month, t.year.rem_euclid(100)),
         _ => format!("{}/{}/{:02}", t.month, t.day, t.year.rem_euclid(100)),
     }
 }
@@ -51,5 +59,11 @@ mod tests {
         assert_eq!(show(now - 6 * 24 * hour), "Thursday");
         assert_eq!(show(now - 7 * 24 * hour), "12/16/26");
         assert_eq!(show(now + 24 * hour), "12/24/26");
+        crate::lang::in_russian(|| {
+            assert_eq!(show(now + 5 * hour), "14:05");
+            assert_eq!(show(now - 10 * hour), "Вчера");
+            assert_eq!(show(now - 48 * hour), "Понедельник");
+            assert_eq!(show(now - 7 * 24 * hour), "16.12.26");
+        });
     }
 }
