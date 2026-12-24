@@ -27,8 +27,12 @@ FONT = "/System/Library/Fonts/SFNS.ttf"
 APPS = ["Nimi", "Leko", "Pona"]
 
 # Файлы в подставном iCloud. Содержимое не нужно: в кадр попадают только названия.
-ICLOUD = ["Work/Interview Questions", "Work/Offer to Alder Street", "Home/Lease", "Travel/Packing List", "Cover Letter"]
+ICLOUD = ["Work/Interview Questions", "Home/Lease", "Travel/Packing List", "Cover Letter"]
 WORK = "fold-com~apple~CloudDocs/Work"
+# Поддельный Google из этого же репозитория. Кнопка Connect Google и с ним открыла бы браузер, поэтому
+# приложение находит Google уже подключённым, как после перезапуска.
+GOOGLE_PORT = 8099
+CONNECTED = {"version": 1, "account": "", "loaded": False, "open": ["library"], "items": []}
 
 
 def tap(t, key=None, **more):
@@ -42,7 +46,7 @@ def away(t, x, y):
 
 # Сцена: приложение, размер окна в пунктах, время кадра, ввод. Координаты верны для этого размера.
 SCENES = {
-    "nimi": ("nimi", (1000, 640), 3.0, [tap(0.3, "connect-icloud"), tap(1.5, WORK, wait_s=3), away(2.2, 985, 300)]),
+    "nimi": ("nimi", (1000, 640), 4.0, [tap(0.3, "connect-icloud"), tap(2.0, WORK, wait_s=3), away(2.6, 985, 300)]),
     "leko": ("leko", (1100, 640), 1.5, [{"t": 0.3, "type": "drag", "key": "E2", "to": "E11", "dur": 0.4}, away(1.0, 1000, 500)]),
     "pona": ("pona", (1000, 640), 0.9, [tap(0.3, x=440, y=390), away(0.6, 985, 300)]),
     "leko-formats": ("leko", (1000, 640), 1.2, [tap(0.3, "C4"), tap(0.7, "menu-format"), away(0.9, 300, 600)]),
@@ -56,16 +60,17 @@ SCENES = {
     ]),
     "hero-pona": ("pona", (760, 640), 0.9, [tap(0.3, "hide-sidebar"), away(0.6, 750, 300)]),
 }
-# iCloud читает отдельный поток, и на виртуальных часах съёмка его обгоняет.
+# iCloud и Google читают отдельные потоки, и на виртуальных часах съёмка их обгоняет.
 REALTIME = {"nimi"}
+WITH_GOOGLE = {"nimi"}
 
 # Крупные планы: сцена, левый верхний угол вырезки в пунктах, подпись.
 CLOSEUP = (470, 300)
 FEATURES = [
-    ("nimi", (0, 92), "Папки iCloud в боковой панели"),
-    ("leko-formats", (530, 0), "Форматы чисел, дат и валют"),
-    ("pona", (300, 285), "Знаки Markdown видны только у курсора"),
-    ("pona-reading", (300, 245), "Режим чтения с готовыми таблицами"),
+    ("nimi", (0, 240), "iCloud and Google Drive in the sidebar"),
+    ("leko-formats", (530, 0), "Number, percent and date formats"),
+    ("pona", (300, 285), "Markdown signs show only at the caret"),
+    ("pona-reading", (300, 245), "Reading view with finished tables"),
 ]
 
 THEMES = {
@@ -83,7 +88,7 @@ TINTS = {
 # --- Съёмка ---------------------------------------------------------------------------------------
 
 
-def run(app, folder, events, args):
+def run(app, folder, events, args, google=False):
     """Запускает приложение без окна на свежих примерах."""
     with tempfile.TemporaryDirectory(dir=folder) as home:
         home = Path(home)
@@ -100,14 +105,24 @@ def run(app, folder, events, args):
             # Сервера обновлений на этом порту нет, поэтому кнопка обновления в кадре не появится.
             "SHELF_UPDATE_PORT": "1",
         }
-        cmd = [TARGET / "debug" / app, "--script", script, "--scale", "2", "--settle", *map(str, args)]
-        subprocess.run(cmd, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if google:
+            env["SHELF_GOOGLE_PORT"] = str(GOOGLE_PORT)
+
+        def start(*args):
+            subprocess.run([TARGET / "debug" / app, *map(str, args)], env=env, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        if google:
+            # Примеры появляются только в новой папке, поэтому состояние кладём после первого запуска.
+            start("--snap", home / "first.png")
+            (home / "library" / "drive.state").write_text(json.dumps(CONNECTED))
+        start("--script", script, "--scale", "2", "--settle", *args)
 
 
 def shoot(folder):
     for name, (app, (w, h), at, events) in SCENES.items():
         args = ["--size", f"{w}x{h}", "--at", at, "--snap", folder / f"{name}.png"]
-        run(app, folder, events, args + (["--realtime"] if name in REALTIME else []))
+        run(app, folder, events, args + (["--realtime"] if name in REALTIME else []), name in WITH_GOOGLE)
         if not (folder / f"{name}.png").exists():
             sys.exit(f"{app} ничего не нарисовал. Закройте установленное приложение и повторите.")
 
@@ -309,11 +324,18 @@ def demo(folder):
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cargo", "build", "-p", "nimi", "-p", "leko", "-p", "pona"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "-p", "nimi", "-p", "leko", "-p", "pona", "-p", "fake-google"], cwd=ROOT, check=True)
     icons()
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        shoot(folder)
+        google = subprocess.Popen([TARGET / "debug" / "fake-google", str(GOOGLE_PORT)], stdout=subprocess.PIPE, text=True)
+        try:
+            # Адрес печатается, когда сервер уже слушает порт.
+            google.stdout.readline()
+            shoot(folder)
+        finally:
+            google.kill()
+            google.wait()
         for theme in THEMES:
             hero(folder, theme)
             features(folder, theme)
