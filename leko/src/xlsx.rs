@@ -394,7 +394,8 @@ pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
     if one {
         first.name = None;
     }
-    first.notes.splice(0..0, left.into_notes());
+    left.join(std::mem::take(&mut first.notes));
+    first.notes = left;
     Ok(out)
 }
 
@@ -463,7 +464,7 @@ fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, Strin
     Ok(Some((rel.target, xml, app)))
 }
 
-fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Vec<String>), String> {
+fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Losses), String> {
     let xml = pkg.text(path)?.ok_or("A sheet is missing from the file.")?;
     let mut outside = 0;
     // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
@@ -515,7 +516,7 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Vec<
             lost.add("comment was left out.", "comments were left out.", n);
         }
     }
-    Ok((book, lost.into_notes()))
+    Ok((book, lost))
 }
 
 fn is_on(n: &Node, attr: &str) -> bool {

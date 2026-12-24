@@ -47,9 +47,8 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     }
     lost.add(OUTSIDE.0, OUTSIDE.1, outside);
     lost.add("cell had line breaks, now spaces.", "cells had line breaks, now spaces.", breaks);
-    let mut notes = lost.into_notes();
     if let Some(name) = legacy {
-        notes.push(format!("The file isn’t Unicode, so its text was read as {name}. Check that it looks right."));
+        lost.say(format!("The file isn’t Unicode, so its text was read as {name}. Check that it looks right."));
     }
     let mut body = Book::new(Sheet::from_cells(cells));
     let mut longest = [0; COLS];
@@ -59,7 +58,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     for (w, n) in body.widths.iter_mut().zip(longest).filter(|(_, n)| *n > 0) {
         *w = (n as f32 * LETTER + PADDING).round().clamp(WIDTH.0, WIDTH.1);
     }
-    Ok(vec![Imported { name: None, place: String::new(), body, notes }])
+    Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])
 }
 
 /// Значения листа без оформления: числа без округления, даты в виде `2027-04-10`.
@@ -264,7 +263,7 @@ mod tests {
 
     fn open(bytes: &[u8]) -> (Book, Vec<String>) {
         let one = read(bytes).unwrap().remove(0);
-        (one.body, one.notes)
+        (one.body, one.notes.into_notes())
     }
 
     fn shown(b: &Book, rows: usize, cols: usize) -> Vec<Vec<String>> {

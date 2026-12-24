@@ -19,6 +19,7 @@ use rune::{Tx, WakeKey};
 use crate::google::drive::{Drive, Item, Listing, ROOT};
 use crate::google::{Side, Status, wake};
 use crate::library::{Body, Foreign, Imported, Library, Notice};
+use crate::ooxml::Losses;
 use crate::shell::file_name;
 
 /// Как раздел называется в окне.
@@ -179,7 +180,7 @@ struct Sheet {
     place: String,
     name: Option<String>,
     body: Value,
-    notes: Vec<String>,
+    notes: Losses,
 }
 
 pub(crate) struct Found {
@@ -336,10 +337,7 @@ fn list(base: &Path, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) 
                     out.push(Item::new(path.clone(), name, id.clone(), true));
                     queue.push((path.clone(), path, depth + 1));
                 }
-            } else if theirs {
-                // Расширение видно: такой файл откроется копией.
-                out.push(Item::new(path, name, id.clone(), false));
-            } else if kind.is_file() && kinds.contains(&ext.as_str()) {
+            } else if theirs || kind.is_file() && kinds.contains(&ext.as_str()) {
                 let stem = name[..name.len() - ext.len() - 1].to_owned();
                 out.push(Item::new(path, stem, id.clone(), false));
             }
@@ -779,12 +777,11 @@ impl<B: Body> Library<B> {
     fn shelve(&mut self, path: String, copy: bool, found: Found, now: i64) {
         let sole = found.docs.len() == 1;
         let title = stem(&path);
-        let mut lines = Vec::new();
+        let mut notes = Losses::default();
         for s in found.docs.into_iter().rev() {
             let Some(body) = B::load(&s.body) else { continue };
             let sheet = s.name.unwrap_or_else(|| s.place.clone());
-            let about = if sole { String::new() } else { format!("{sheet}: ") };
-            lines.splice(0..0, s.notes.into_iter().map(|n| format!("{about}{n}")));
+            notes.join(s.notes);
             let name = full_name(sole, &title, &sheet);
             self.insert(name.clone(), body, now);
             if !copy {
@@ -797,10 +794,13 @@ impl<B: Body> Library<B> {
         if let Some(d) = self.icloud.as_mut().and_then(|c| c.tree.as_mut()).filter(|_| !sole && !copy) {
             d.unfold(&path);
         }
+        let mut lines = notes.into_notes();
         let app = B::copy_format(&extension(&path)).or(B::FOREIGN.map(|f| f.app)).unwrap_or_default();
         if copy {
-            let first = format!("{app} files can’t be edited here, so the one in iCloud stays as it is. This copy is on this Mac.");
-            lines.insert(0, first);
+            if !lines.is_empty() {
+                lines.insert(0, "What’s different in the copy:".into());
+            }
+            lines.insert(0, format!("Edits stay in this copy on your Mac. The {app} file in iCloud doesn’t change."));
             self.notice = Some(Notice { title: "Opened as a copy".into(), lines });
         } else if !lines.is_empty() {
             lines.insert(0, "They stay in the file when you save.".into());

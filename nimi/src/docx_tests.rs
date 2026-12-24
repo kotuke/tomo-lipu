@@ -16,7 +16,7 @@ fn open(body: &str, styles: &str, numbering: &str) -> (Text, Vec<String>) {
     );
     let mut docs = read(ooxml::build(&parts, &rels).unwrap()).unwrap();
     let d = docs.remove(0);
-    (d.body, d.notes)
+    (d.body, d.notes.into_notes())
 }
 
 fn p(style: &str, text: &str) -> String {
@@ -36,7 +36,7 @@ fn marked(t: &Text) -> Vec<(&str, Mark)> {
 fn assert_round_trip(t: &Text) {
     let mut docs = read(write(t).unwrap()).unwrap();
     let back = docs.remove(0);
-    assert_eq!(back.notes, Vec::<String>::new());
+    assert!(back.notes.clone().into_notes().is_empty());
     assert_eq!(back.body.edit.text, t.edit.text);
     assert_eq!(back.body.edit.paragraphs(), t.edit.paragraphs());
     assert_eq!(back.body.edit.marks(), t.edit.marks());

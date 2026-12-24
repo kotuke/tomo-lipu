@@ -452,23 +452,56 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Что не перенеслось при импорте: одинаковые замечания складываются в одно со счётом.
-#[derive(Default)]
-pub struct Losses(Vec<(&'static str, &'static str, usize)>);
+#[derive(Clone, Debug, Default)]
+pub struct Losses(Vec<Loss>);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Loss {
+    /// Концовки для одного и нескольких и сам счёт: «1 image was left out».
+    Counted(&'static str, &'static str, usize),
+    Said(String),
+}
 
 impl Losses {
-    /// `one` и `many` это концовки для одного и нескольких: «1 image was left out».
     pub fn add(&mut self, one: &'static str, many: &'static str, n: usize) {
         if n == 0 {
             return;
         }
-        match self.0.iter_mut().find(|(o, _, _)| *o == one) {
-            Some(l) => l.2 += n,
-            None => self.0.push((one, many, n)),
+        let same = self.0.iter_mut().find_map(|l| match l {
+            Loss::Counted(o, _, count) if *o == one => Some(count),
+            _ => None,
+        });
+        match same {
+            Some(count) => *count += n,
+            None => self.0.push(Loss::Counted(one, many, n)),
+        }
+    }
+
+    /// Замечание, которое не считают.
+    pub fn say(&mut self, text: String) {
+        let said = Loss::Said(text);
+        if !self.0.contains(&said) {
+            self.0.push(said);
+        }
+    }
+
+    /// Складывает замечания к разным листам одного файла: порознь у книги за год их не прочитать.
+    pub fn join(&mut self, other: Self) {
+        for l in other.0 {
+            match l {
+                Loss::Counted(one, many, n) => self.add(one, many, n),
+                Loss::Said(text) => self.say(text),
+            }
         }
     }
 
     pub fn into_notes(self) -> Vec<String> {
-        self.0.into_iter().map(|(one, many, n)| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }).collect()
+        let line = |l| match l {
+            Loss::Counted(one, _, 1) => format!("1 {one}"),
+            Loss::Counted(_, many, n) => format!("{} {many}", crate::words::grouped(n)),
+            Loss::Said(text) => text,
+        };
+        self.0.into_iter().map(line).collect()
     }
 }
 
@@ -489,6 +522,19 @@ pub fn by_id(rels: Vec<Rel>) -> RelMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_losses_of_many_sheets_are_told_once() {
+        let mut all = Losses::default();
+        for n in [1, 0, 1233] {
+            let mut sheet = Losses::default();
+            sheet.add("link became plain text.", "links became plain text.", n);
+            sheet.add("comment was left out.", "comments were left out.", n % 2);
+            sheet.say("Check that it looks right.".into());
+            all.join(sheet);
+        }
+        assert_eq!(all.into_notes(), ["1,234 links became plain text.", "2 comments were left out.", "Check that it looks right."]);
+    }
 
     #[test]
     fn xml_becomes_a_tree_without_prefixes() {

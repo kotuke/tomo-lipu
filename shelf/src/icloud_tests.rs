@@ -98,7 +98,7 @@ fn folders_show_only_our_files() {
         fs::write(base.join(p), "").unwrap();
     }
     let names: Vec<_> = list(&base, &["txt"], &[], Some(pages)).unwrap().into_iter().filter(|f| !f.folder).map(|f| f.name).collect();
-    assert!(names.contains(&"plan.pages".to_owned()) && names.contains(&"One.pages".to_owned()));
+    assert!(names.contains(&"plan".to_owned()) && names.contains(&"One".to_owned()));
 }
 
 #[test]
@@ -271,12 +271,12 @@ fn a_document_from_an_older_version_is_read_again() {
 fn simple_formats_open_as_a_copy() {
     const LOG: &str = "com~apple~CloudDocs/Work/x.LOG";
     let mut d = Disk::new("cloud-copy", &[(LOG, "one")]);
-    assert_eq!(d.tree(), ["Work/", "x.LOG"], "расширение видно");
+    assert_eq!(d.tree(), ["Work/", "x"], "расширения в списке не нужны");
     d.open(LOG);
     let doc = d.lib.doc();
     assert_eq!((doc.title.as_str(), doc.0.as_str(), doc.file.is_none()), ("x", "log: one", true));
     let said = d.lib.notice.take().unwrap();
-    assert!(said.title == "Opened as a copy" && said.lines[0].starts_with("Log files can’t be edited here"));
+    assert!(said.title == "Opened as a copy" && said.lines == ["Edits stay in this copy on your Mac. The Log file in iCloud doesn’t change."]);
     d.lib.doc_mut().0.push('!');
     d.settle(1.0);
     d.settle(10.0);
