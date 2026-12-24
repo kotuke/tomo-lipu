@@ -48,17 +48,21 @@ fn positions(a: &Book, b: &Book) -> BTreeSet<Pos> {
     a.sheet.cells().chain(b.sheet.cells()).map(|(p, ..)| p).collect()
 }
 
-/// Книга, сохранённая на листе меньшей высоты, вместе со строками файла, которых она не видела.
-/// Без них правка выглядела бы как удаление всего, что ниже. `None`, если книга видела всё.
+/// Книга прежней версии вместе с тем в файле, чего та не видела: строками ниже её листа и знаками
+/// валют. Без них правка выглядела бы как их удаление. `None`, если книга видела всё.
 fn grown(now: &Book, file: &Book) -> Option<Book> {
-    if now.rows >= file.rows {
+    if now.rows >= file.rows && now.currencies {
         return None;
     }
     let mut cells: BTreeMap<Pos, (String, Style)> = BTreeMap::new();
     for (p, input, style) in file.sheet.cells().filter(|(p, ..)| p.row >= now.rows) {
         cells.insert(p, (input.to_owned(), style));
     }
-    for (p, input, style) in now.sheet.cells() {
+    for (p, input, mut style) in now.sheet.cells() {
+        let theirs = file.sheet.style(p).format;
+        if !now.currencies && style.format == Format::Number && matches!(theirs, Format::Currency(_)) {
+            style.format = theirs;
+        }
         let formula = file.sheet.input(p);
         // Сумма всего столбца на коротком листе не сходилась с файлом, и чтение оставляло вместо неё число.
         let swapped = !input.starts_with('=') && near(&now.sheet.value(p), &file.sheet.value(p));
@@ -214,17 +218,17 @@ impl Looks {
 
     fn number(&mut self, f: Format) -> u32 {
         let (id, Some(code)) = number_format(f) else { return number_format(f).0 };
-        let known = self.group("numFmts").into_iter().find(|n| n.attr("formatCode") == Some(code));
+        let known = self.group("numFmts").into_iter().find(|n| n.attr("formatCode") == Some(&code));
         if let Some(id) = known.and_then(|n| n.attr_as("numFmtId")) {
             return id;
         }
-        if let Some((id, _)) = self.numbers.iter().find(|(_, c)| c == code) {
+        if let Some((id, _)) = self.numbers.iter().find(|(_, c)| *c == code) {
             return *id;
         }
         let taken: Vec<u32> = self.group("numFmts").iter().filter_map(|n| n.attr_as("numFmtId")).collect();
         let taken = taken.into_iter().chain(self.numbers.iter().map(|(id, _)| *id)).max();
         let id = taken.map_or(id, |t| id.max(t + 1));
-        self.numbers.push((id, code.to_owned()));
+        self.numbers.push((id, code));
         id
     }
 

@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use shelf::Imported;
 use shelf::ooxml::{self, Losses, Node, Package, Part, RELS, Rel, esc, hex_color};
 
+use crate::currency::Currency;
 use crate::format::{self, Format};
 use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, shift, whole_columns};
 use crate::sheet::{Alert, HAlign, Sheet, Style};
@@ -55,7 +56,7 @@ fn to_serial(days: f64) -> Option<f64> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Cell(Format),
-    /// Валюта, знака которой в приложении нет.
+    /// Валюта, которой в приложении нет.
     OtherCurrency,
     /// Дата, время или то и другое. Времени в приложении нет, такие ячейки становятся текстом.
     Time { date: bool, elapsed: bool },
@@ -74,7 +75,7 @@ impl Kind {
 fn builtin(id: u32) -> Kind {
     Kind::Cell(match id {
         3 | 4 | 37..=41 | 43 | 2 => Format::Number,
-        5..=8 | 42 | 44 => Format::Currency,
+        5..=8 | 42 | 44 => Format::Currency(Currency::Usd),
         9 => Format::Percent(0),
         10 => Format::Percent(2),
         14..=17 | 27..=31 | 36 | 50..=54 | 57 | 58 => Format::Date,
@@ -112,7 +113,7 @@ fn classify(code: &str) -> Kind {
                     plain += &inside.to_ascii_lowercase();
                 }
             }
-            '$' | '€' | '£' | '¥' | '₽' => label.push(c),
+            '$' | '€' | '£' | '¥' | '\u{20A0}'..='\u{20CF}' => label.push(c),
             c => plain.extend(c.to_lowercase()),
         }
     }
@@ -130,20 +131,23 @@ fn classify(code: &str) -> Kind {
     if plain.contains('%') {
         return Kind::Cell(Format::Percent(decimals.min(6) as u8));
     }
-    let label = label.trim().to_lowercase();
-    if digits && !label.is_empty() {
-        // «US$» это доллар, а «R$» и «HK$» уже другие валюты.
-        let dollars = label.trim_start_matches("us").starts_with('$');
-        let currency = label.contains(['$', '€', '£', '¥', '₽', '₴', '₸', '₺', '₹', '₩', '₪', '₫', '฿'])
-            || ["руб", "р.", "usd", "eur", "gbp", "rub", "chf", "kr", "zł", "kč"].iter().any(|c| label.starts_with(c));
-        if dollars {
-            return Kind::Cell(Format::Currency);
+    if digits {
+        if let Some(c) = Currency::from_label(&label) {
+            return Kind::Cell(Format::Currency(c));
         }
-        if currency {
+        if Currency::is_foreign(&label) {
             return Kind::OtherCurrency;
         }
     }
     Kind::Cell(if digits && (decimals > 0 || plain.contains(',')) { Format::Number } else { Format::General })
+}
+
+/// Валюта числового формата. У Google коды устроены так же, как у Excel.
+pub fn currency(code: &str) -> Option<Currency> {
+    match classify(code) {
+        Kind::Cell(Format::Currency(c)) => Some(c),
+        _ => None,
+    }
 }
 
 fn clock(days: f64, date: bool, elapsed: bool) -> String {
@@ -801,20 +805,21 @@ fn escape(s: &str) -> String {
     if s.contains("_x") && looks(0) { s.replace("_x", "_x005F_x") } else { s.to_owned() }
 }
 
-fn number_format(f: Format) -> (u32, Option<&'static str>) {
+fn number_format(f: Format) -> (u32, Option<String>) {
     const CUSTOM: [&str; 5] = ["0.0%", "0.000%", "0.0000%", "0.00000%", "0.000000%"];
     match f {
         Format::General => (0, None),
         Format::Number => (4, None),
-        Format::Currency => (164, Some(r##""$"#,##0.00"##)),
+        Format::Currency(Currency::Usd) => (164, Some(Currency::Usd.code())),
+        Format::Currency(c) => (171 + c as u32, Some(c.code())),
         Format::Percent(0) => (9, None),
         Format::Percent(2) => (10, None),
-        Format::Percent(1) => (165, Some(CUSTOM[0])),
+        Format::Percent(1) => (165, Some(CUSTOM[0].into())),
         Format::Percent(d) => {
             let i = usize::from(d.clamp(3, 6)) - 2;
-            (165 + i as u32, Some(CUSTOM[i]))
+            (165 + i as u32, Some(CUSTOM[i].into()))
         }
-        Format::Date => (170, Some("mmm d, yyyy")),
+        Format::Date => (170, Some("mmm d, yyyy".into())),
     }
 }
 
@@ -833,7 +838,7 @@ impl<T: PartialEq> Table<T> {
 fn style_sheet(styles: &[Style]) -> String {
     let mut fonts = Table(vec![(false, false, None)]);
     let mut fills = Table(vec![None]);
-    let mut numbers: Table<(u32, &str)> = Table(Vec::new());
+    let mut numbers: Table<(u32, String)> = Table(Vec::new());
     let mut xfs = String::new();
     for st in styles {
         let font = fonts.id((st.bold, st.italic, st.color));
