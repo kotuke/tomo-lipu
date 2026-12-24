@@ -21,7 +21,7 @@ on your Mac, in iCloud Drive and in Google Drive.
   <img src="docs/images/hero-light.png" alt="The three apps side by side: a monthly budget in Leko, a document in Nimi and a note in Pona">
 </picture>
 
-[Download](https://github.com/kotuke/tomo-lipu/releases/latest) · [Questions and bugs](https://github.com/kotuke/tomo-lipu/issues)
+[Download](https://github.com/kotuke/tomo-lipu/releases/latest) · [Website](https://kotuke.ru/tomo-lipu/en/) · [Questions and bugs](https://github.com/kotuke/tomo-lipu/issues)
 
 </div>
 
@@ -153,6 +153,8 @@ it again after visible changes to the interface.
 1. `./release.sh` builds, signs and notarizes the apps into `dist/release`.
 2. The commit with the new `build-number` has to reach `main`.
 3. `./release.sh --publish [notes file]` publishes the result on GitHub.
+4. If features or the interface changed, update the [website](https://kotuke.ru/tomo-lipu/en/): its repository
+   describes how in `docs/howto-app-sites.md`.
 
 Installed apps read `update.json` from the latest release and install only what is
 signed with the same Developer ID certificate. See [updates.rs](shelf/src/updates.rs).
