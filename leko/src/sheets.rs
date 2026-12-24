@@ -751,6 +751,26 @@ mod tests {
         assert_eq!(shelf::Body::revision(&s.book), before, "пересчёт это не правка документа");
     }
 
+    /// Прежняя версия читала только первую тысячу строк. Остальные приходят как чужие правки.
+    #[test]
+    fn rows_an_older_version_never_saw_arrive_from_google() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            let mut b = fake_google::sheets::Book::new("Long");
+            b.tabs[0].rows = 1500;
+            (0..1500).for_each(|r| b.tabs[0].put(r, 0, json!({ "numberValue": 1.0 })));
+            g.sheets.insert("long".into(), b);
+        });
+        let mut s = Sync::open(google.port, "long");
+        s.base.cells.retain(|p, _| p.row < crate::formula::OLD_ROWS);
+        s.book = s.base.body();
+        s.book.sheet.set(p("A2"), "5");
+        assert_eq!(s.see("A1500"), "");
+        s.round();
+        assert_eq!((s.see("A1500"), s.see("A2")), ("1".into(), "5".into()));
+        google.lock(|g| assert_eq!(g.sheets["long"].tabs[0].cells.len(), 1500, "в Google ничего не стёрто"));
+    }
+
     #[test]
     fn dates_and_formats_survive_the_trip() {
         let google = fake_google::start(0);
