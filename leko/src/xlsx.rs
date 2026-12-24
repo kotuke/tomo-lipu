@@ -1,0 +1,1068 @@
+//! Чтение и запись книг Excel (`.xlsx`).
+//!
+//! Главное правило чтения: число на экране должно быть тем же, что показывал Excel. Поэтому
+//! результат каждой формулы сверяется со значением, сохранённым в файле, и формула, которую
+//! приложение считает иначе или не знает, заменяется этим значением.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+
+use shelf::Imported;
+use shelf::ooxml::{self, Losses, Node, Package, Part, RELS, Rel, esc, hex_color};
+
+use crate::format::{self, Format};
+use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, shift, whole_columns};
+use crate::sheet::{Alert, HAlign, Sheet, Style};
+use crate::state::{Book, MIN_COL};
+
+#[path = "xlsx_patch.rs"]
+mod patch;
+
+pub use patch::{is_same, patch};
+
+/// Ширина столбца в файле измеряется цифрами основного шрифта. И в Calibri 11, и в Arial 10, с которым
+/// пишем мы, цифра занимает 7 точек.
+const DIGIT: f32 = 7.0;
+/// Наше имя в сведениях о файле. Excel при сохранении заменит его своим.
+const APP: &str = "Leko";
+/// Чёрный из Excel это обычный цвет текста, а не выбранный.
+const BLACK: u32 = 0;
+
+// ── Даты ────────────────────────────────────────────────────────────────────────────────────────
+
+/// Дни от 1970-01-01 из порядкового номера Excel. Он считает 1900 год високосным, поэтому номера
+/// до 1 марта 1900 года сдвинуты на день.
+fn from_serial(n: f64, since_1904: bool) -> f64 {
+    let n = if since_1904 { n + 1462.0 } else { n };
+    if n < 60.0 { n - 25_568.0 } else { n - 25_569.0 }
+}
+
+/// `None` для дат раньше 1900 года: в Excel их нет.
+fn to_serial(days: f64) -> Option<f64> {
+    let n = days + 25_569.0;
+    let n = if n < 61.0 { n - 1.0 } else { n };
+    (n >= 1.0).then_some(n)
+}
+
+// ── Числовые форматы ────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Cell(Format),
+    /// Валюта, знака которой в приложении нет.
+    OtherCurrency,
+    /// Дата, время или то и другое. Времени в приложении нет, такие ячейки становятся текстом.
+    Time { date: bool, elapsed: bool },
+}
+
+impl Kind {
+    fn format(self) -> Format {
+        match self {
+            Self::Cell(f) => f,
+            Self::OtherCurrency => Format::Number,
+            Self::Time { .. } => Format::General,
+        }
+    }
+}
+
+fn builtin(id: u32) -> Kind {
+    Kind::Cell(match id {
+        3 | 4 | 37..=41 | 43 | 2 => Format::Number,
+        5..=8 | 42 | 44 => Format::Currency,
+        9 => Format::Percent(0),
+        10 => Format::Percent(2),
+        14..=17 | 27..=31 | 36 | 50..=54 | 57 | 58 => Format::Date,
+        18..=21 | 32..=35 | 45 | 47 | 55 | 56 => return Kind::Time { date: false, elapsed: false },
+        46 => return Kind::Time { date: false, elapsed: true },
+        22 => return Kind::Time { date: true, elapsed: false },
+        _ => Format::General,
+    })
+}
+
+/// Узнаёт формат по коду вида `"$"#,##0.00;[Red]…`. Смотрим только раздел для положительных чисел.
+fn classify(code: &str) -> Kind {
+    if code.trim().eq_ignore_ascii_case("general") {
+        return Kind::Cell(Format::General);
+    }
+    // Символы самого формата отдельно от подписей, которые печатаются как есть.
+    let mut plain = String::new();
+    let mut label = String::new();
+    let mut elapsed = false;
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => break,
+            '"' => label.extend(chars.by_ref().take_while(|c| *c != '"')),
+            '\\' => label.extend(chars.next()),
+            '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                let inside: String = chars.by_ref().take_while(|c| *c != ']').collect();
+                if let Some(symbol) = inside.strip_prefix('$') {
+                    label += symbol.rsplit_once('-').map_or(symbol, |(s, _)| s);
+                } else if matches!(inside.to_ascii_lowercase().as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss") {
+                    elapsed = true;
+                    plain += &inside.to_ascii_lowercase();
+                }
+            }
+            '$' | '€' | '£' | '¥' | '₽' => label.push(c),
+            c => plain.extend(c.to_lowercase()),
+        }
+    }
+    let plain = plain.replace("am/pm", "").replace("a/p", "");
+    let has = |set: &str| plain.contains(|c| set.contains(c));
+    let digits = has("0#?");
+    let date = has("yd") || (has("m") && !has("hs") && !digits);
+    if elapsed || has("hs") {
+        return Kind::Time { date, elapsed };
+    }
+    if date {
+        return Kind::Cell(Format::Date);
+    }
+    let decimals = plain.split_once('.').map_or(0, |(_, f)| f.chars().take_while(|c| "0#?".contains(*c)).count());
+    if plain.contains('%') {
+        return Kind::Cell(Format::Percent(decimals.min(6) as u8));
+    }
+    let label = label.trim().to_lowercase();
+    if digits && !label.is_empty() {
+        // «US$» это доллар, а «R$» и «HK$» уже другие валюты.
+        let dollars = label.trim_start_matches("us").starts_with('$');
+        let currency = label.contains(['$', '€', '£', '¥', '₽', '₴', '₸', '₺', '₹', '₩', '₪', '₫', '฿'])
+            || ["руб", "р.", "usd", "eur", "gbp", "rub", "chf", "kr", "zł", "kč"].iter().any(|c| label.starts_with(c));
+        if dollars {
+            return Kind::Cell(Format::Currency);
+        }
+        if currency {
+            return Kind::OtherCurrency;
+        }
+    }
+    Kind::Cell(if digits && (decimals > 0 || plain.contains(',')) { Format::Number } else { Format::General })
+}
+
+fn clock(days: f64, date: bool, elapsed: bool) -> String {
+    // Секунды округляем до выделения суток: 0.99999… это полночь следующего дня.
+    let total = (days * 86_400.0).round();
+    let (day, secs) = ((total / 86_400.0).floor(), total.rem_euclid(86_400.0) as u64);
+    let hours = secs / 3600 + if elapsed { day.max(0.0) as u64 * 24 } else { 0 };
+    let mut out = if date { format::number(day, Format::Date) + " " } else { String::new() };
+    let _ = write!(out, "{hours}:{:02}", secs / 60 % 60);
+    if secs % 60 != 0 {
+        let _ = write!(out, ":{:02}", secs % 60);
+    }
+    out
+}
+
+// ── Оформление ──────────────────────────────────────────────────────────────────────────────────
+
+/// Палитра, на которую старые файлы ссылаются номерами 8–63.
+const INDEXED: [u32; 56] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000,
+    0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080, 0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF,
+    0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000,
+    0x008080, 0x0000FF, 0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99,
+    0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696, 0x003366, 0x339966,
+    0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+];
+
+/// Осветляет или затемняет цвет, меняя только яркость в HSL, как это делает Excel.
+fn tinted(rgb: u32, tint: f64) -> u32 {
+    if tint == 0.0 {
+        return rgb;
+    }
+    let c = [16, 8, 0].map(|s| f64::from(rgb >> s & 0xFF) / 255.0);
+    let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+    let l = (max + min) / 2.0;
+    let spread = 1.0 - (2.0 * l - 1.0).abs();
+    let saturation = if spread > 0.0 { (max - min) / spread } else { 0.0 };
+    let l2 = if tint < 0.0 { l * (1.0 + tint.max(-1.0)) } else { l + (1.0 - l) * tint.min(1.0) };
+    let chroma = saturation * (1.0 - (2.0 * l2 - 1.0).abs());
+    c.iter().fold(0, |out, v| {
+        // Место канала между самым тёмным и самым светлым и есть оттенок, он не меняется.
+        let place = if max > min { (v - min) / (max - min) } else { 0.5 };
+        let v = l2 + chroma * (place - 0.5);
+        out << 8 | (v.clamp(0.0, 1.0) * 255.0).round() as u32
+    })
+}
+
+/// Цвета темы в порядке, в котором на них ссылаются номерами: светлый и тёмный переставлены парами.
+fn theme_colors(theme: &Node) -> Vec<u32> {
+    let Some(scheme) = theme.find(&["themeElements", "clrScheme"]) else { return Vec::new() };
+    let mut out: Vec<u32> = scheme
+        .nodes()
+        .map(|n| {
+            let c = n.nodes().next();
+            let hex = c.and_then(|c| c.attr("lastClr").or_else(|| c.attr("val")));
+            hex.and_then(hex_color).unwrap_or(BLACK)
+        })
+        .collect();
+    if out.len() >= 4 {
+        out.swap(0, 1);
+        out.swap(2, 3);
+    }
+    out
+}
+
+fn color(n: Option<&Node>, theme: &[u32]) -> Option<u32> {
+    let n = n?;
+    let base = if let Some(rgb) = n.attr("rgb") {
+        hex_color(rgb)?
+    } else if let Some(i) = n.attr_as::<usize>("theme") {
+        *theme.get(i)?
+    } else {
+        // Номера 64 и 65 это системные цвета текста и фона, то есть цвета по умолчанию.
+        let i = n.attr_as::<usize>("indexed")?;
+        *INDEXED.get(if i < 8 { i } else { i - 8 })?
+    };
+    Some(tinted(base, n.attr_as("tint").unwrap_or(0.0)))
+}
+
+#[derive(Default)]
+struct Styles {
+    cells: Vec<(Style, Kind)>,
+    /// Цвет текста в правилах условного форматирования.
+    rules: Vec<Option<u32>>,
+}
+
+impl Default for Kind {
+    fn default() -> Self {
+        Self::Cell(Format::General)
+    }
+}
+
+impl Styles {
+    fn read(root: &Node, theme: &[u32]) -> Self {
+        let list = |group: &str, item: &'static str| -> Vec<&Node> {
+            root.child(group).map(|g| g.nodes().filter(|n| n.name == item).collect()).unwrap_or_default()
+        };
+        let codes: HashMap<u32, Kind> = list("numFmts", "numFmt")
+            .into_iter()
+            .filter_map(|n| Some((n.attr_as("numFmtId")?, classify(n.attr("formatCode")?))))
+            .collect();
+        let fonts = list("fonts", "font");
+        let fills = list("fills", "fill");
+        let cells = list("cellXfs", "xf")
+            .into_iter()
+            .map(|xf| {
+                let id = |name: &str| xf.attr_as::<usize>(name).unwrap_or(0);
+                let number = id("numFmtId") as u32;
+                let kind = codes.get(&number).copied().unwrap_or_else(|| builtin(number));
+                let mut st = Style { format: kind.format(), ..Style::default() };
+                if let Some(font) = fonts.get(id("fontId")) {
+                    st.bold = font.flag("b").unwrap_or(false);
+                    st.italic = font.flag("i").unwrap_or(false);
+                    st.color = color(font.child("color"), theme).filter(|c| *c != BLACK);
+                }
+                let pattern = fills.get(id("fillId")).and_then(|f| f.child("patternFill"));
+                if let Some(p) = pattern.filter(|p| p.attr("patternType") == Some("solid")) {
+                    st.fill = color(p.child("fgColor"), theme);
+                }
+                st.align = match xf.child("alignment").and_then(|a| a.attr("horizontal")) {
+                    Some("left") => Some(HAlign::Left),
+                    Some("center" | "centerContinuous") => Some(HAlign::Center),
+                    Some("right") => Some(HAlign::Right),
+                    _ => None,
+                };
+                (st, kind)
+            })
+            .collect();
+        let rules =
+            list("dxfs", "dxf").into_iter().map(|d| color(d.find(&["font", "color"]), theme)).collect();
+        Self { cells, rules }
+    }
+
+    fn cell(&self, n: &Node) -> (Style, Kind) {
+        n.attr_as::<usize>("s").and_then(|i| self.cells.get(i)).copied().unwrap_or_default()
+    }
+}
+
+// ── Чтение ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Значение, которое Excel сохранил в ячейке.
+#[derive(Clone, Debug, PartialEq)]
+enum Saved {
+    Nothing,
+    Num(f64),
+    Text(String),
+    Bool(bool),
+    Err(String),
+}
+
+struct Cell {
+    style: Style,
+    kind: Kind,
+    /// Без знака `=`.
+    formula: Option<String>,
+    saved: Saved,
+}
+
+struct Context {
+    strings: Vec<String>,
+    styles: Styles,
+    since_1904: bool,
+    /// Программа, которая не считает формулы, просит пересчитать всё при открытии и пишет вместо
+    /// значений нули: сверяться с ними нельзя.
+    stale: bool,
+}
+
+/// Адрес любой ячейки Excel, в том числе за пределами нашего листа.
+fn address(s: &str) -> Option<Pos> {
+    let s = s.replace('$', "");
+    let split = s.find(|c: char| c.is_ascii_digit())?;
+    let (letters, row) = s.split_at(split);
+    if letters.is_empty() || letters.len() > 3 || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let col = letters.bytes().fold(0, |n, b| n * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1);
+    Some(Pos::new(row.parse::<usize>().ok()?.checked_sub(1)?, col - 1))
+}
+
+fn on_sheet(p: Pos) -> bool {
+    p.row < ROWS && p.col < COLS
+}
+
+/// Диапазоны из `sqref`, обрезанные по нашему листу.
+fn areas(sqref: &str) -> impl Iterator<Item = Range> {
+    sqref.split_whitespace().filter_map(|r| {
+        let (a, b) = r.split_once(':').unwrap_or((r, r));
+        let (a, b) = (address(a)?, address(b)?);
+        on_sheet(a).then(|| Range::new(a, Pos::new(b.row.min(ROWS - 1), b.col.min(COLS - 1))))
+    })
+}
+
+/// Управляющие символы Excel записывает как `_x000D_`.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("_x") {
+        out += &rest[..i];
+        rest = &rest[i..];
+        let code = rest.get(2..6).filter(|h| rest[6..].starts_with('_') && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        match code.and_then(|h| char::from_u32(u32::from_str_radix(h, 16).ok()?)) {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[7..];
+            }
+            None => {
+                out += "_x";
+                rest = &rest[2..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// Текст строки из таблицы или ячейки: куски с разным оформлением склеиваются, фонетика выпадает.
+fn string(si: &Node) -> String {
+    let mut out = String::new();
+    for n in si.nodes() {
+        match n.name.as_str() {
+            "t" => out += &n.text(),
+            "r" => out += &n.child("t").map(Node::text).unwrap_or_default(),
+            _ => {}
+        }
+    }
+    unescape(&out)
+}
+
+pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
+    let mut out = Vec::new();
+    let mut left = Losses::default();
+    let mut file = Opened::new(bytes)?;
+    for s in file.sheets(&mut left) {
+        let (body, notes) = read_sheet(&mut file.pkg, &s.path, &file.cx)?;
+        out.push(Imported { name: Some(s.name.clone()), place: s.name, body, notes });
+    }
+    // Пустые листы Excel добавлял в каждую новую книгу, отдельные документы из них не нужны.
+    if let Some(keep) = out.iter().position(|d| d.body.sheet.cells().next().is_some()) {
+        let mut i = 0;
+        out.retain(|d| {
+            i += 1;
+            i - 1 == keep || d.body.sheet.cells().next().is_some()
+        });
+    } else {
+        out.truncate(1);
+    }
+    let one = out.len() == 1;
+    let first = out.first_mut().ok_or("There are no sheets to open in this file.")?;
+    if one {
+        first.name = None;
+    }
+    first.notes.splice(0..0, left.into_notes());
+    Ok(out)
+}
+
+/// Открытая книга: всё, что нужно для чтения любого её листа.
+struct Opened {
+    pkg: Package,
+    main: String,
+    book: Node,
+    rels: Vec<Rel>,
+    cx: Context,
+}
+
+struct SheetAt {
+    name: String,
+    path: String,
+}
+
+impl Opened {
+    fn new(bytes: Vec<u8>) -> Result<Self, String> {
+        let mut pkg = Package::open(bytes)?;
+        let ours = saved_by(&mut pkg)?.is_some_and(|(_, _, app)| app == APP);
+        let main = pkg.main()?;
+        let book = pkg.part(&main)?.filter(|n| n.name == "workbook").ok_or("The file isn’t an Excel workbook.")?;
+        let rels = pkg.rels(&main)?;
+        let mut part = |kind: &str| match rels.iter().find(|r| r.kind == kind && !r.external) {
+            Some(r) => pkg.part(&r.target),
+            None => Ok(None),
+        };
+        let theme = part("theme")?.map(|t| theme_colors(&t)).unwrap_or_default();
+        let cx = Context {
+            strings: part("sharedStrings")?.map(|s| s.all("si").map(string).collect()).unwrap_or_default(),
+            styles: part("styles")?.map(|s| Styles::read(&s, &theme)).unwrap_or_default(),
+            since_1904: book.child("workbookPr").and_then(|p| p.attr("date1904")).is_some_and(|v| v == "1" || v == "true"),
+            // Сами мы просим Excel о пересчёте после каждой правки, но значения пишем верные.
+            stale: !ours
+                && book.child("calcPr").and_then(|p| p.attr("fullCalcOnLoad")).is_some_and(|v| v == "1" || v == "true"),
+        };
+
+        Ok(Self { pkg, main, book, rels, cx })
+    }
+
+    /// Листы с ячейками в порядке вкладок.
+    fn sheets(&self, left: &mut Losses) -> Vec<SheetAt> {
+        let mut out = Vec::new();
+        for s in self.book.child("sheets").iter().flat_map(|s| s.all("sheet")) {
+            if s.attr("state").is_some_and(|v| v != "visible") {
+                left.add("hidden sheet was left out.", "hidden sheets were left out.", 1);
+                continue;
+            }
+            let rel = s.attr("id").and_then(|id| self.rels.iter().find(|r| r.id == id));
+            let Some(rel) = rel.filter(|r| r.kind == "worksheet") else {
+                left.add("chart sheet was left out.", "chart sheets were left out.", 1);
+                continue;
+            };
+            out.push(SheetAt { name: s.attr("name").unwrap_or("Sheet").to_owned(), path: rel.target.clone() });
+        }
+        out
+    }
+}
+
+/// Программа, которая сохранила файл последней: путь части, её XML и название.
+fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, String> {
+    let Some(rel) = pkg.rels("")?.into_iter().find(|r| r.kind == "extended-properties") else { return Ok(None) };
+    let Some(xml) = pkg.text(&rel.target)? else { return Ok(None) };
+    let app = ooxml::parse(&xml)?.child("Application").map(Node::text).unwrap_or_default();
+    Ok(Some((rel.target, xml, app)))
+}
+
+fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Vec<String>), String> {
+    let xml = pkg.text(path)?.ok_or("A sheet is missing from the file.")?;
+    let mut outside = 0;
+    // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
+    let root = ooxml::parse_skipping(&xml, &mut |n, skipped| {
+        if skipped {
+            outside += usize::from(n.name == "v" || n.name == "is");
+            return false;
+        }
+        match n.name.as_str() {
+            "row" => n.attr_as::<usize>("r").is_some_and(|r| r > ROWS),
+            "c" => n.attr("r").and_then(address).is_some_and(|p| !on_sheet(p)),
+            _ => false,
+        }
+    })?;
+    drop(xml);
+    let mut lost = Losses::default();
+    lost.add(
+        "cell beyond column Z or row 1000 was left out.",
+        "cells beyond column Z or row 1000 were left out.",
+        outside,
+    );
+    let mut cells = read_cells(&root, cx, &mut lost);
+    read_rules(&root, &cx.styles, &mut cells, &mut lost);
+    let mut book = Book::new(settle(cells, cx, &mut lost));
+
+    let mut hidden = root.child("sheetData").map_or(0, |d| d.all("row").filter(|r| is_on(r, "hidden")).count());
+    for c in root.child("cols").iter().flat_map(|c| c.all("col")) {
+        let (Some(min), Some(max)) = (c.attr_as::<usize>("min"), c.attr_as::<usize>("max")) else { continue };
+        if is_on(c, "hidden") {
+            hidden += usize::from(min <= COLS);
+            continue;
+        }
+        let Some(width) = c.attr_as::<f32>("width").filter(|w| w.is_finite()) else { continue };
+        for col in min.max(1)..=max.min(COLS) {
+            book.widths[col - 1] = (width * DIGIT).round().clamp(MIN_COL, 255.0 * DIGIT);
+        }
+    }
+    lost.add("hidden row or column is now visible.", "hidden rows or columns are now visible.", hidden);
+
+    let count = |group: &str| root.child(group).map_or(0, |g| g.nodes().count());
+    lost.add("merged area was split into cells.", "merged areas were split into cells.", count("mergeCells"));
+    lost.add("link became plain text.", "links became plain text.", count("hyperlinks"));
+    lost.add("input rule was left out.", "input rules were left out.", count("dataValidations"));
+    for r in pkg.rels(path)? {
+        let n = match r.kind.as_str() {
+            "drawing" => pkg.part(&r.target)?.map_or(0, |d| d.nodes().filter(|n| n.name.ends_with("Anchor")).count()),
+            "comments" => pkg.part(&r.target)?.and_then(|c| Some(c.child("commentList")?.nodes().count())).unwrap_or(0),
+            _ => 0,
+        };
+        if r.kind == "drawing" {
+            lost.add("chart or image was left out.", "charts or images were left out.", n);
+        } else {
+            lost.add("comment was left out.", "comments were left out.", n);
+        }
+    }
+    Ok((book, lost.into_notes()))
+}
+
+fn is_on(n: &Node, attr: &str) -> bool {
+    matches!(n.attr(attr), Some("1" | "true"))
+}
+
+fn read_cells(root: &Node, cx: &Context, lost: &mut Losses) -> BTreeMap<Pos, Cell> {
+    let mut cells = BTreeMap::new();
+    // Общая формула записана целиком только в первой ячейке, остальные ссылаются на неё номером.
+    let mut shared: HashMap<&str, (Pos, String)> = HashMap::new();
+    let mut breaks = 0;
+    let mut row = 0;
+    for r in root.child("sheetData").iter().flat_map(|d| d.all("row")) {
+        // Номера строк и ячеек необязательны: без них содержимое идёт подряд.
+        row = r.attr_as::<usize>("r").unwrap_or(row + 1);
+        let mut col = 0;
+        for c in r.all("c") {
+            let p = c.attr("r").and_then(address).unwrap_or(Pos::new(row.saturating_sub(1), col));
+            col = p.col + 1;
+            if !on_sheet(p) {
+                continue;
+            }
+            let v = c.child("v").map(Node::text);
+            let number = |v: &str| v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+            let mut saved = match (c.attr("t"), v) {
+                (Some("inlineStr"), _) => Saved::Text(c.child("is").map(string).unwrap_or_default()),
+                (_, None) => Saved::Nothing,
+                (Some("s"), Some(v)) => {
+                    Saved::Text(v.trim().parse::<usize>().ok().and_then(|i| cx.strings.get(i).cloned()).unwrap_or_default())
+                }
+                (Some("b"), Some(v)) => Saved::Bool(v.trim() == "1" || v.trim() == "true"),
+                (Some("e"), Some(v)) => Saved::Err(v),
+                (Some("str" | "d"), Some(v)) => Saved::Text(unescape(&v)),
+                // openpyxl пишет у формулы пустое значение: это не пустой текст, а «не посчитано».
+                (_, Some(v)) if v.trim().is_empty() => Saved::Nothing,
+                (_, Some(v)) => number(&v).map_or_else(|| Saved::Text(v), Saved::Num),
+            };
+            if let Saved::Text(t) = &mut saved
+                && t.contains(['\n', '\r'])
+            {
+                *t = t.replace("\r\n", " ").replace(['\n', '\r'], " ");
+                breaks += 1;
+            }
+            let formula = c.child("f").and_then(|f| {
+                let src = f.text();
+                let id = f.attr("si").filter(|_| f.attr("t") == Some("shared"));
+                match (id, src.is_empty()) {
+                    (Some(id), true) => {
+                        let (from, src) = shared.get(id)?;
+                        Some(shift(src, p.row as isize - from.row as isize, p.col as isize - from.col as isize))
+                    }
+                    (Some(id), false) => {
+                        let src = whole_columns(&src);
+                        shared.insert(id, (p, src.clone()));
+                        Some(src)
+                    }
+                    (None, true) => None,
+                    (None, false) => Some(whole_columns(src.trim_start_matches('='))),
+                }
+            });
+            let (style, kind) = cx.styles.cell(c);
+            if formula.is_some() || saved != Saved::Nothing || style != Style::default() {
+                cells.insert(p, Cell { style, kind, formula, saved });
+            }
+        }
+    }
+    lost.add("cell had line breaks, now spaces.", "cells had line breaks, now spaces.", breaks);
+    cells
+}
+
+/// Правила «меньше нуля» и «больше единицы» с красным текстом совпадают с нашими пометками.
+fn read_rules(root: &Node, styles: &Styles, cells: &mut BTreeMap<Pos, Cell>, lost: &mut Losses) {
+    let mut other = 0;
+    for cf in root.all("conditionalFormatting") {
+        for rule in cf.all("cfRule") {
+            let color = rule.attr_as::<usize>("dxfId").and_then(|i| *styles.rules.get(i)?);
+            let red = color.is_some_and(|c| c >> 16 > 0x90 && c >> 8 & 0xFF < 0x60 && c & 0xFF < 0x60);
+            let bound = rule.child("formula").map(Node::text);
+            let alert = match (rule.attr("operator"), bound.as_deref().map(str::trim)) {
+                (Some("lessThan"), Some("0")) => Alert::Negative,
+                (Some("greaterThan"), Some("1")) => Alert::OverOne,
+                _ => {
+                    other += 1;
+                    continue;
+                }
+            };
+            if !red {
+                other += 1;
+                continue;
+            }
+            for p in areas(cf.attr("sqref").unwrap_or("")).flat_map(Range::cells) {
+                let blank = || Cell {
+                    style: Style::default(),
+                    kind: Kind::default(),
+                    formula: None,
+                    saved: Saved::Nothing,
+                };
+                cells.entry(p).or_insert_with(blank).style.alert = Some(alert);
+            }
+        }
+    }
+    lost.add("conditional formatting rule was left out.", "conditional formatting rules were left out.", other);
+}
+
+/// Ввод и формат для значения без формулы. `None` вместо ввода у пустой ячейки.
+fn constant(c: &Cell, since_1904: bool) -> (String, Format) {
+    let format = c.style.format;
+    match &c.saved {
+        Saved::Nothing => (String::new(), format),
+        Saved::Num(n) => match c.kind {
+            Kind::Time { date: true, .. } if n.fract() == 0.0 => {
+                (format::exact(from_serial(*n, since_1904), Format::Date), Format::Date)
+            }
+            Kind::Time { date, elapsed } => {
+                let n = if date { from_serial(*n, since_1904) } else { *n };
+                (format::literal(&clock(n, date, elapsed)), Format::General)
+            }
+            _ if format == Format::Date => (format::exact(from_serial(*n, since_1904), format), format),
+            _ => (format::exact(*n, format), format),
+        },
+        Saved::Text(t) if t.trim().is_empty() => (String::new(), format),
+        Saved::Text(t) | Saved::Err(t) => (format::literal(t), format),
+        Saved::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.into(), format),
+    }
+}
+
+/// Собирает лист и сверяет формулы со значениями из файла.
+fn settle(cells: BTreeMap<Pos, Cell>, cx: &Context, lost: &mut Losses) -> Sheet {
+    let mut amounts = 0;
+    let mut times = 0;
+    let mut unknown = 0;
+    let mut valued = 0;
+    let mut kept: HashMap<Pos, Expr> = HashMap::new();
+    let mut ready: BTreeMap<Pos, (String, Style)> = BTreeMap::new();
+    for (p, c) in &cells {
+        let has_value = !matches!(c.saved, Saved::Nothing | Saved::Err(_));
+        let time = matches!(c.kind, Kind::Time { .. });
+        amounts += usize::from(c.kind == Kind::OtherCurrency && has_value);
+        times += usize::from(time && matches!(c.saved, Saved::Num(n) if n.fract() != 0.0));
+        if let Some(src) = &c.formula {
+            let known = Expr::parse(src).ok().filter(Expr::supported);
+            // Ноль или пустота в файле, который просит пересчёта, ничего не значат.
+            let blank = c.saved == Saved::Num(0.0) || c.saved == Saved::Text(String::new());
+            let usable = has_value && !(cx.stale && blank);
+            if (known.is_some() && !(time && usable)) || !usable {
+                unknown += usize::from(known.is_none());
+                ready.insert(*p, (format!("={src}"), c.style));
+                kept.extend(known.map(|e| (*p, e)));
+                continue;
+            }
+            valued += 1;
+        }
+        let (input, format) = constant(c, cx.since_1904);
+        ready.insert(*p, (input, Style { format, ..c.style }));
+    }
+    let build = |ready: &BTreeMap<Pos, (String, Style)>| {
+        Sheet::from_cells(ready.iter().map(|(p, (input, st))| (*p, input.clone(), *st)))
+    };
+    let mut sheet = build(&ready);
+    // Ошибка в одной формуле портит все зависимые, поэтому сначала заменяются только те, чьи
+    // собственные исходные значения верны, и лист пересчитывается.
+    for round in 0.. {
+        if cx.stale {
+            break;
+        }
+        let wrong: Vec<Pos> = kept.keys().copied().filter(|p| !agrees(&sheet, *p, &cells[p], cx)).collect();
+        if wrong.is_empty() {
+            break;
+        }
+        let map = Marked::new(&wrong);
+        let roots: Vec<Pos> = wrong
+            .iter()
+            .copied()
+            .filter(|p| {
+                let mut refs = Vec::new();
+                kept[p].refs(&mut refs);
+                !refs.iter().any(|r| map.any(*r))
+            })
+            .collect();
+        for p in if roots.is_empty() || round > 20 { wrong } else { roots } {
+            kept.remove(&p);
+            valued += 1;
+            let (input, format) = constant(&cells[&p], cx.since_1904);
+            ready.insert(p, (input, Style { format, ..cells[&p].style }));
+        }
+        sheet = build(&ready);
+    }
+    lost.add("formula was replaced with its value.", "formulas were replaced with their values.", valued);
+    lost.add(
+        "formula uses something Leko can’t calculate.",
+        "formulas use something Leko can’t calculate.",
+        unknown,
+    );
+    lost.add("amount lost its currency symbol.", "amounts lost their currency symbol.", amounts);
+    lost.add("time became text.", "times became text.", times);
+    sheet
+}
+
+/// Совпадает ли посчитанное с сохранённым. Без сохранённого значения сверять не с чем.
+fn agrees(sheet: &Sheet, p: Pos, c: &Cell, cx: &Context) -> bool {
+    match (sheet.value(p), &c.saved) {
+        (_, Saved::Nothing | Saved::Err(_)) => true,
+        (Value::Num(a), Saved::Num(b)) => {
+            let b = if c.style.format == Format::Date { from_serial(*b, cx.since_1904) } else { *b };
+            (a - b).abs() <= 1e-9 * b.abs().max(1.0)
+        }
+        (Value::Empty, Saved::Num(n)) => *n == 0.0,
+        (Value::Empty, Saved::Text(t)) => t.is_empty(),
+        (Value::Text(a), Saved::Text(b)) => a == *b,
+        (Value::Bool(a), Saved::Bool(b)) => a == *b,
+        _ => false,
+    }
+}
+
+/// Отмеченные ячейки с быстрым ответом, есть ли они в прямоугольнике (суммы от угла листа).
+struct Marked(Vec<u32>);
+
+impl Marked {
+    const W: usize = COLS + 1;
+
+    fn new(cells: &[Pos]) -> Self {
+        let mut v = vec![0; (ROWS + 1) * Self::W];
+        for p in cells {
+            v[(p.row + 1) * Self::W + p.col + 1] = 1;
+        }
+        for i in Self::W..v.len() {
+            if i % Self::W != 0 {
+                v[i] = v[i] + v[i - 1] + v[i - Self::W] - v[i - Self::W - 1];
+            }
+        }
+        Self(v)
+    }
+
+    fn any(&self, r: Range) -> bool {
+        let at = |row: usize, col: usize| self.0[row * Self::W + col];
+        at(r.hi.row + 1, r.hi.col + 1) + at(r.lo.row, r.lo.col) > at(r.lo.row, r.hi.col + 1) + at(r.hi.row + 1, r.lo.col)
+    }
+}
+
+// ── Запись ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Формула в виде, который понимает Excel. `None`, если такую формулу он не примет.
+fn foreign_formula(src: &str) -> Option<String> {
+    if !Expr::parse(src).ok()?.arity_ok() {
+        return None;
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut quoted = false;
+    // По открытым скобкам: `ROUND` ли это и сколько в ней запятых. У Excel второй аргумент обязателен.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    for c in src.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if quoted {
+            out.push(c);
+            continue;
+        }
+        match c {
+            '(' => {
+                let word = out.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+                open.push((word == Some("ROUND"), 0));
+            }
+            ')' if open.pop() == Some((true, 0)) => out += ",0",
+            ',' | ';' => {
+                if let Some(top) = open.last_mut() {
+                    top.1 += 1;
+                }
+                out.push(',');
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c.to_ascii_uppercase());
+    }
+    Some(out)
+}
+
+/// Обратное к [`unescape`]: текст, похожий на код символа, не должен превратиться в символ.
+fn escape(s: &str) -> String {
+    let looks = |i: usize| unescape(&s[i..]).len() != s[i..].len();
+    if s.contains("_x") && looks(0) { s.replace("_x", "_x005F_x") } else { s.to_owned() }
+}
+
+fn number_format(f: Format) -> (u32, Option<&'static str>) {
+    const CUSTOM: [&str; 5] = ["0.0%", "0.000%", "0.0000%", "0.00000%", "0.000000%"];
+    match f {
+        Format::General => (0, None),
+        Format::Number => (4, None),
+        Format::Currency => (164, Some(r##""$"#,##0.00"##)),
+        Format::Percent(0) => (9, None),
+        Format::Percent(2) => (10, None),
+        Format::Percent(1) => (165, Some(CUSTOM[0])),
+        Format::Percent(d) => {
+            let i = usize::from(d.clamp(3, 6)) - 2;
+            (165 + i as u32, Some(CUSTOM[i]))
+        }
+        Format::Date => (170, Some("mmm d, yyyy")),
+    }
+}
+
+/// Номера одинаковых элементов таблицы стилей: каждый записывается один раз.
+struct Table<T>(Vec<T>);
+
+impl<T: PartialEq> Table<T> {
+    fn id(&mut self, v: T) -> usize {
+        self.0.iter().position(|x| *x == v).unwrap_or_else(|| {
+            self.0.push(v);
+            self.0.len() - 1
+        })
+    }
+}
+
+fn style_sheet(styles: &[Style]) -> String {
+    let mut fonts = Table(vec![(false, false, None)]);
+    let mut fills = Table(vec![None]);
+    let mut numbers: Table<(u32, &str)> = Table(Vec::new());
+    let mut xfs = String::new();
+    for st in styles {
+        let font = fonts.id((st.bold, st.italic, st.color));
+        // Номер 1 занят узором `gray125`, который Excel требует держать на этом месте.
+        let fill = match fills.id(st.fill) {
+            0 => 0,
+            i => i + 1,
+        };
+        let (number, code) = number_format(st.format);
+        if let Some(code) = code {
+            numbers.id((number, code));
+        }
+        let align = st.align.map(|a| match a {
+            HAlign::Left => "left",
+            HAlign::Center => "center",
+            HAlign::Right => "right",
+        });
+        let _ = write!(
+            xfs,
+            r#"<xf numFmtId="{number}" fontId="{font}" fillId="{fill}" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1""#
+        );
+        match align {
+            Some(a) => {
+                let _ = write!(xfs, r#" applyAlignment="1"><alignment horizontal="{a}"/></xf>"#);
+            }
+            None => xfs += "/>",
+        }
+    }
+    let numbers_xml: String = numbers
+        .0
+        .iter()
+        .map(|(id, code)| format!(r#"<numFmt numFmtId="{id}" formatCode="{}"/>"#, esc(code)))
+        .collect();
+    let numbers_xml = match numbers.0.len() {
+        0 => String::new(),
+        n => format!(r#"<numFmts count="{n}">{numbers_xml}</numFmts>"#),
+    };
+    let fonts_xml: String = fonts
+        .0
+        .iter()
+        .map(|(bold, italic, color)| {
+            let b = if *bold { "<b/>" } else { "" };
+            let i = if *italic { "<i/>" } else { "" };
+            let c = color.map_or(r#"<color theme="1"/>"#.into(), |c| format!(r#"<color rgb="FF{c:06X}"/>"#));
+            format!(r#"<font>{b}{i}<sz val="10"/>{c}<name val="Arial"/><family val="2"/></font>"#)
+        })
+        .collect();
+    let fills_xml: String = fills
+        .0
+        .iter()
+        .flatten()
+        .map(|c| {
+            format!(r#"<fill><patternFill patternType="solid"><fgColor rgb="FF{c:06X}"/><bgColor indexed="64"/></patternFill></fill>"#)
+        })
+        .collect();
+    format!(
+        concat!(
+            r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{}"#,
+            r#"<fonts count="{}">{}</fonts>"#,
+            r#"<fills count="{}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>{}</fills>"#,
+            r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+            r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
+            r#"<cellXfs count="{}">{}</cellXfs>"#,
+            r#"<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#,
+            r#"<dxfs count="1"><dxf><font><color rgb="FFC9342B"/></font></dxf></dxfs></styleSheet>"#,
+        ),
+        numbers_xml,
+        fonts.0.len(),
+        fonts_xml,
+        fills.0.len() + 1,
+        fills_xml,
+        styles.len(),
+        xfs,
+    )
+}
+
+/// Атрибут типа и содержимое ячейки.
+fn content(value: &Value, input: &str, format: Format, since_1904: bool) -> (&'static str, String) {
+    let text = |t: &str| {
+        // Схема этого атрибута у ячеек не знает, но Excel сам пишет его там, где без него пропали бы пробелы.
+        let space = if t.trim() == t { "" } else { r#" xml:space="preserve""# };
+        ("inlineStr", format!("<is><t{space}>{}</t></is>", esc(&escape(t))))
+    };
+    let source = input.strip_prefix('=');
+    let formula = source.and_then(foreign_formula);
+    if source.is_some() && formula.is_none() {
+        // Excel отказался бы открывать файл с такой формулой.
+        return text(input);
+    }
+    match (value, formula) {
+        (Value::Text(t), None) => text(t),
+        (Value::Num(n), None) if format == Format::Date && to_serial(*n).is_none() => text(&format::number(*n, format)),
+        (v, f) => {
+            let f = f.map_or(String::new(), |f| format!("<f>{}</f>", esc(&f)));
+            let (kind, v) = result(v, format, since_1904);
+            (kind, f + &v)
+        }
+    }
+}
+
+/// Значение, посчитанное формулой или введённое числом.
+fn result(value: &Value, format: Format, since_1904: bool) -> (&'static str, String) {
+    match value {
+        Value::Num(n) if format == Format::Date => {
+            let n = to_serial(*n).map(|n| if since_1904 { n - 1462.0 } else { n });
+            ("", n.filter(|n| *n >= 0.0).map_or(String::new(), |n| format!("<v>{n}</v>")))
+        }
+        Value::Num(n) => ("", format!("<v>{n}</v>")),
+        Value::Bool(b) => ("b", format!("<v>{}</v>", u8::from(*b))),
+        Value::Text(t) => ("str", format!("<v>{}</v>", esc(&escape(t)))),
+        // Этих двух ошибок в Excel нет: значение он посчитает сам.
+        Value::Empty | Value::Err(CalcError::Syntax | CalcError::Cycle) => ("", String::new()),
+        Value::Err(e) => ("e", format!("<v>{e}</v>")),
+    }
+}
+
+fn cell_xml(p: Pos, style: usize, kind: &str, inside: &str) -> String {
+    let kind = if kind.is_empty() { String::new() } else { format!(r#" t="{kind}""#) };
+    if inside.is_empty() {
+        format!(r#"<c r="{p}" s="{style}"/>"#)
+    } else {
+        format!(r#"<c r="{p}" s="{style}"{kind}>{inside}</c>"#)
+    }
+}
+
+/// Имя листа: без запрещённых знаков, не длиннее 31.
+fn sheet_name(title: &str) -> String {
+    let clean: String = title.chars().map(|c| if "[]:*?/\\".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    // Длину Excel считает в единицах UTF-16.
+    let mut units = 0;
+    let short: String = clean
+        .trim()
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 31
+        })
+        .collect();
+    let name = short.trim_matches(|c: char| c == '\'' || c == ' ');
+    if name.is_empty() || name.eq_ignore_ascii_case("history") { "Sheet1".into() } else { name.into() }
+}
+
+pub fn write(book: &Book, title: &str) -> Result<Vec<u8>, String> {
+    let sheet = &book.sheet;
+    let mut styles = Table(vec![Style::default()]);
+    let mut rows = String::new();
+    let mut row = None;
+    let mut alerts: [Vec<Pos>; 2] = Default::default();
+    for (p, input, st) in sheet.cells() {
+        // Пометки уходят в условное форматирование, в стиле ячейки их нет.
+        let id = styles.id(Style { alert: None, ..st });
+        match st.alert {
+            Some(Alert::Negative) => alerts[0].push(p),
+            Some(Alert::OverOne) => alerts[1].push(p),
+            None => {}
+        }
+        if input.is_empty() && id == 0 {
+            continue;
+        }
+        if row != Some(p.row) {
+            if row.is_some() {
+                rows += "</row>";
+            }
+            let _ = write!(rows, r#"<row r="{}">"#, p.row + 1);
+            row = Some(p.row);
+        }
+        let (kind, inside) = content(&sheet.value(p), input, st.format, false);
+        rows += &cell_xml(p, id, kind, &inside);
+    }
+    if row.is_some() {
+        rows += "</row>";
+    }
+    let cols: String = book
+        .widths
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!(r#"<col min="{0}" max="{0}" width="{1}" customWidth="1"/>"#, i + 1, w / DIGIT))
+        .collect();
+    let rules: String = [("lessThan", "0"), ("greaterThan", "1")]
+        .iter()
+        .zip(&alerts)
+        .enumerate()
+        .filter(|(_, (_, cells))| !cells.is_empty())
+        .map(|(i, ((op, bound), cells))| {
+            format!(
+                r#"<conditionalFormatting sqref="{}"><cfRule type="cellIs" dxfId="0" priority="{}" operator="{op}"><formula>{bound}</formula></cfRule></conditionalFormatting>"#,
+                columns(cells),
+                i + 1
+            )
+        })
+        .collect();
+    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let kind = |s: &str| format!("application/vnd.openxmlformats-officedocument.spreadsheetml.{s}+xml");
+    let (book_kind, sheet_kind, style_kind) = (kind("sheet.main"), kind("worksheet"), kind("styles"));
+    let parts = [
+        Part {
+            path: "xl/workbook.xml",
+            content_type: &book_kind,
+            xml: format!(
+                r#"<workbook xmlns="{NS}" xmlns:r="{RELS}"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>"#,
+                esc(&sheet_name(title))
+            ),
+        },
+        Part {
+            path: "xl/worksheets/sheet1.xml",
+            content_type: &sheet_kind,
+            xml: format!(
+                r#"<worksheet xmlns="{NS}"><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols><sheetData>{rows}</sheetData>{rules}</worksheet>"#
+            ),
+        },
+        Part { path: "xl/styles.xml", content_type: &style_kind, xml: style_sheet(&styles.0) },
+    ];
+    let rels = format!(
+        r#"<Relationship Id="rId1" Type="{RELS}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{RELS}/styles" Target="styles.xml"/>"#
+    );
+    ooxml::build(&parts, &rels)
+}
+
+/// Ячейки списком диапазонов, соседние в столбце вместе: `D2:D9 E4`.
+fn columns(cells: &[Pos]) -> String {
+    let mut cells = cells.to_vec();
+    cells.sort_by_key(|p| (p.col, p.row));
+    let mut runs: Vec<Range> = Vec::new();
+    for p in cells {
+        match runs.last_mut() {
+            Some(r) if r.lo.col == p.col && r.hi.row + 1 == p.row => r.hi = p,
+            _ => runs.push(Range::new(p, p)),
+        }
+    }
+    runs.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+#[path = "xlsx_tests.rs"]
+mod tests;

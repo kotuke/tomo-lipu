@@ -1,0 +1,1043 @@
+//! Детали окна, одинаковые во всех приложениях. Цвета продукта приходят из `Theme`.
+
+use std::collections::HashMap;
+
+use rune::tok::TextStyle;
+use rune::{Align, Color, Cx, El, Icon, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
+
+use crate::dates;
+use crate::google::drive::{Drive, Item, ROOT, SHARED};
+use crate::google::{ApiError, Side as GoogleSide, Status};
+use crate::icons as ic;
+use crate::library::{Body, Doc, Library, Notice, Offer};
+use crate::updates::State;
+use crate::shell::Shell;
+
+pub const TITLEBAR: f32 = 52.0;
+pub const SIDEBAR: f32 = 247.0;
+pub const SEARCH_FIELD: &str = "search-field";
+pub const TITLE_FIELD: &str = "title-field";
+pub const LINK_FIELD: &str = "link-field";
+
+pub const CLEAR: Color = Color::TRANSPARENT;
+
+#[macro_export]
+macro_rules! palette {
+    ($($name:ident = $value:expr;)*) => {$(
+        pub fn $name() -> Color {
+            $value
+        }
+    )*};
+}
+
+// `Color::srgb` не const, поэтому палитра собрана из функций.
+palette! {
+    ink = Color::srgb(0x1D1D1F);
+    icon_ink = Color::srgb(0x48484A);
+    muted = Color::srgb(0x6E6E73);
+    hairline = Color::srgb(0xE4E4E7);
+    panel = Color::srgb(0xF4F4F6);
+    white = Color::srgb(0xFFFFFF);
+    red = Color::srgb(0xC9342B);
+    hover = Color::srgba(0x0000000D);
+}
+
+/// Цвет продукта: зелёный у таблиц, синий у текстов, фиолетовый у заметок.
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub accent: Color,
+    /// Открытый документ в списке и выбранный пункт меню.
+    pub selected: Color,
+    /// Нажатая кнопка панели и значок на ней.
+    pub pressed: Color,
+    pub pressed_ink: Color,
+}
+
+pub fn font(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight)
+}
+
+/// Собирает окно: боковая панель слева, `main` справа, поверх меню и вопрос об удалении.
+pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El {
+    // Без этого текст, которому не задан цвет, рисуется белым.
+    cx.foreground(ink());
+    cx.focus_ring(2.0, 1.0, S::theme().accent.alpha(0.6));
+    let now = cx.unix_ms();
+    cx.wake_at_unix(dates::next_midnight(now));
+    let mut root = row().w_full().h_full().fill(white());
+    if s.library().sidebar {
+        root = root.child(sidebar(s, now));
+    }
+    root.child(main.grow(1.0).min_w(0.0).h_full())
+        .children(menu)
+        .children(delete_dialog(s))
+        .children(clash_dialog(s))
+        .children(notice_dialog(s))
+        .children(updates_dialog(s))
+        .children(s.library().dropping.then(|| drop_frame(S::theme())))
+        .accepts_extensions(&S::Body::extensions())
+        .on_drop_files(S::open_paths)
+        .on_drop_hover(|s: &mut S, over, _| s.library_mut().dropping = over)
+        .on_drop_rejected(|s: &mut S, _, _| {
+            s.library_mut().notice = Some(Notice {
+                title: "Can’t open this kind of file".into(),
+                lines: vec![format!("{} opens .{} files.", S::NAME, S::Body::EXT)],
+            });
+        })
+}
+
+pub fn icon_button<S: 'static>(
+    theme: Theme,
+    key: &'static str,
+    label: &'static str,
+    i: &'static Icon,
+    on: bool,
+    f: fn(&mut S, &mut Tx),
+) -> El {
+    el().key(key)
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .center()
+        .fill(if on { theme.pressed } else { CLEAR })
+        .hover(if on { theme.pressed } else { hover() })
+        .role("button")
+        .label(label)
+        .help(label)
+        .on_press(f)
+        .child(icon(i, 16.0).color(if on { theme.pressed_ink } else { icon_ink() }))
+}
+
+/// Кнопка выбора цвета: под значком полоска с текущим цветом.
+pub fn swatch_button<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    i: &'static Icon,
+    c: Color,
+    f: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    el().key(key)
+        .size(28.0, 28.0)
+        .radius(6.0)
+        .hover(hover())
+        .role("button")
+        .label(label)
+        .help(label)
+        .on_press(f)
+        .child(icon(i, 14.0).color(icon_ink()).absolute(7.0, 4.0))
+        .child(el().absolute(7.0, 21.0).size(14.0, 3.0).radius(1.5).fill(c))
+}
+
+/// Кнопка с названием и стрелкой, открывающая список.
+pub fn dropdown<S: 'static>(
+    key: &'static str,
+    label: &'static str,
+    value: &'static str,
+    f: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .h(28.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .radius(6.0)
+        .hover(hover())
+        .role("button")
+        .label(label)
+        .on_press(f)
+        .child(text(value).font(font(13.0, 500.0)).color(muted()))
+        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
+}
+
+pub fn gap() -> El {
+    el().w(10.0)
+}
+
+/// Панель инструментов с названием документа. Кнопки приложение добавляет само.
+pub fn toolbar<S: Shell>(s: &S) -> El {
+    let lib = s.library();
+    let mut bar = row()
+        .w_full()
+        .h(TITLEBAR)
+        .px(12.0)
+        .gap(2.0)
+        .items_center()
+        .window_drag()
+        .border_sides([0.0, 0.0, 1.0, 0.0], hairline());
+    if !lib.sidebar {
+        // Слева остаются кнопки окна, поэтому отступ больше.
+        bar = bar.pl(82.0).child(icon_button(
+            S::theme(),
+            "show-sidebar",
+            "Show Sidebar",
+            &ic::LAYOUT_SIDEBAR,
+            false,
+            |s: &mut S, _| s.library_mut().sidebar = true,
+        ));
+    }
+    let accent = S::theme().accent;
+    let title = if lib.renaming {
+        row().h(28.0).px(6.0).items_center().radius(6.0).border(1.0, accent).w_full().max_w(280.0).child(
+            text_input(&lib.title, font(14.0, 600.0))
+                .key(TITLE_FIELD)
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .label("Title")
+                .caret(accent, accent.alpha(0.25))
+                .on_edit(|s: &mut S| &mut s.library_mut().title)
+                .on_input_key(S::rename_key)
+                .on_focus_change(|s: &mut S, on, tx| {
+                    if !on {
+                        s.library_mut().rename(tx.unix_ms());
+                    }
+                }),
+        )
+    } else {
+        row()
+            .key("title")
+            .h(28.0)
+            .px(7.0)
+            .min_w(0.0)
+            .items_center()
+            .radius(6.0)
+            .hover(hover())
+            .role("button")
+            .label("Rename")
+            .help("Rename")
+            .on_press(S::start_rename)
+            .child(text(lib.doc().title.clone()).font(font(14.0, 600.0)).min_w(0.0).truncate())
+    };
+    bar.child(row().grow(1.0).min_w(0.0).child(title))
+}
+
+// --- Боковая панель -----------------------------------------------------------------------------
+
+fn sidebar<S: Shell>(s: &S, now: i64) -> El {
+    let theme = S::theme();
+    let lib = s.library();
+    let head = row()
+        .w_full()
+        .h(TITLEBAR)
+        .px(10.0)
+        .gap(2.0)
+        .items_center()
+        .justify_end()
+        .window_drag()
+        .child(icon_button(theme, "hide-sidebar", "Hide Sidebar", &ic::LAYOUT_SIDEBAR, false, |s: &mut S, _| {
+            s.library_mut().sidebar = false;
+        }))
+        .child(icon_button(theme, "new-doc", S::NEW_DOC, &ic::EDIT, false, S::new_doc));
+    let search = row()
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(7.0)
+        .fill(Color::srgb(0xE7E7EA))
+        .child(icon(&ic::SEARCH, 14.0).color(muted()))
+        .child(
+            text_input(&lib.search, font(13.0, 400.0))
+                .key(SEARCH_FIELD)
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .label("Search")
+                .placeholder("Search", muted())
+                .caret(theme.accent, theme.accent.alpha(0.25))
+                .on_edit(|s: &mut S| &mut s.library_mut().search),
+        );
+    let connected = lib.drive().is_some() || lib.icloud_tree().is_some();
+    let list = if connected && lib.search.text.trim().is_empty() { tree(s) } else { found_list(s, now) };
+    let foot = row().w_full().h(36.0).px(16.0).gap(7.0).items_center();
+    let foot = match &lib.problem {
+        Some(p) => foot.key("problem").help(p.clone()).child(icon(&ic::ALERT_CIRCLE, 14.0).color(red())).child(
+            text(p.clone()).font(font(12.0, 500.0)).color(red()).grow(1.0).min_w(0.0).truncate(),
+        ),
+        None => match lib.status() {
+            Some(st) => cloud_status::<S>(st, if lib.doc().file.is_some() { &ic::APPLE } else { &ic::GOOGLE }, foot),
+            None => foot
+                .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
+                .child(text("On This Mac").font(font(12.0, 400.0)).color(muted())),
+        },
+    };
+    col()
+        .w(SIDEBAR)
+        .h_full()
+        .fill(panel())
+        .border_sides([0.0, 1.0, 0.0, 0.0], hairline())
+        .child(head)
+        .child(col().key("search").w_full().px(10.0).pb(10.0).child(search))
+        .child(col().key("documents").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).child(list))
+        .children(connect_buttons::<S>(lib))
+        .children(update_button::<S>(lib))
+        .child(col().key("foot").w_full().child(foot))
+        .children(lib.drive().map(account_row::<S>))
+}
+
+/// Облачный диск, чьё дерево видно в панели.
+struct Source<'a, S> {
+    name: &'static str,
+    drive: &'a Drive,
+    /// Файлы, которые сейчас открываются.
+    opening: &'a [String],
+    mark: &'static Icon,
+    /// Документы на полке, разложенные по файлам. У книги с несколькими листами их несколько.
+    shelved: HashMap<&'a str, Vec<usize>>,
+    open: fn(&mut S, &str, &mut Tx),
+    toggle: fn(&mut S, &str),
+}
+
+fn google<S: Shell>(s: &S) -> Option<Source<'_, S>> {
+    let lib = s.library();
+    let mut shelved: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in lib.docs.iter().enumerate() {
+        if let Some(l) = &d.link {
+            shelved.entry(&l.file).or_default().push(i);
+        }
+    }
+    Some(Source {
+        name: "Google Drive",
+        drive: lib.drive()?,
+        opening: &lib.opening,
+        mark: &ic::GOOGLE,
+        shelved,
+        open: S::open_file,
+        toggle: |s, id| s.library_mut().toggle(id),
+    })
+}
+
+fn icloud<S: Shell>(s: &S) -> Option<Source<'_, S>> {
+    let lib = s.library();
+    let mut shelved: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in lib.docs.iter().enumerate() {
+        if let Some(l) = &d.file {
+            shelved.entry(&l.path).or_default().push(i);
+        }
+    }
+    Some(Source {
+        name: crate::icloud::NAME,
+        drive: lib.icloud_tree()?,
+        opening: &lib.icloud.as_ref()?.opening,
+        mark: &ic::APPLE,
+        shelved,
+        open: S::open_icloud_file,
+        toggle: |s, id| s.library_mut().toggle_icloud(id),
+    })
+}
+
+/// Откуда документ: из Google, из iCloud или только с этого Mac.
+fn mark<B: Body>(d: &Doc<B>) -> Option<&'static Icon> {
+    match (&d.link, &d.file) {
+        (Some(_), _) => Some(&ic::GOOGLE),
+        (_, Some(_)) => Some(&ic::APPLE),
+        _ => None,
+    }
+}
+
+/// Плоский список: всё подряд, пока облака не подключены, и результаты поиска.
+fn found_list<S: Shell>(s: &S, now: i64) -> El {
+    /// Больше чужих строк за раз не просмотреть, а на диске могут быть тысячи файлов.
+    const SHOWN: usize = 100;
+    let lib = s.library();
+    let mut list = col().w_full().gap(2.0).px(8.0);
+    let mut none = true;
+    for i in lib.found() {
+        let d = &lib.docs[i];
+        none = false;
+        list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), now));
+    }
+    let q = lib.search.text.trim().to_lowercase();
+    for source in [google(s), icloud(s)].into_iter().flatten() {
+        for f in source.drive.found(&q).filter(|f| !source.shelved.contains_key(f.id.as_str())).take(SHOWN) {
+            none = false;
+            list = list.child(remote_item(&source, f));
+        }
+    }
+    if none {
+        let none = format!("No {}s found", S::NOUN.to_lowercase());
+        list = list.child(text(none).font(font(12.0, 400.0)).color(muted()).px(10.0).py(8.0));
+    }
+    list
+}
+
+/// Найденный файл, который ещё не открывали: вместо начала текста папка.
+fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
+    let (id, open) = (f.id.clone(), source.open);
+    let path = Some(source.drive.path(&id)).filter(|p| !p.is_empty()).unwrap_or(source.name.into());
+    let opening = source.opening.contains(&id);
+    col()
+        .key(format!("file-{}", f.id))
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(3.0)
+        .radius(8.0)
+        .hover(hover())
+        .role("button")
+        .label(f.name.clone())
+        .on_press(move |s: &mut S, tx: &mut Tx| open(s, &id, tx))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(text(f.name.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
+                .child(icon(source.mark, 14.0).color(muted())),
+        )
+        .child(
+            text(if opening { "Opening…".into() } else { path })
+                .font(font(12.0, 400.0))
+                .color(muted())
+                .w_full()
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+// --- Дерево документов ----------------------------------------------------------------------------
+
+fn tree<S: Shell>(s: &S) -> El {
+    let lib = s.library();
+    let mut rows = Vec::new();
+    let local = |i: &usize| lib.docs[*i].link.is_none() && lib.docs[*i].file.is_none();
+    if (0..lib.docs.len()).any(|i| local(&i)) {
+        rows.push(section("On This Mac"));
+        rows.extend((0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
+    }
+    if let Some(source) = icloud(s) {
+        rows.push(icloud_section::<S>());
+        let missing = lib.icloud_trouble().is_some();
+        roots(s, &source, missing, &mut rows);
+    }
+    if let Some(source) = google(s) {
+        rows.push(section(source.name));
+        roots(s, &source, source.drive.trouble.is_some(), &mut rows);
+        if source.drive.kids(SHARED).next().is_some() {
+            let open = source.drive.is_open(SHARED);
+            rows.push(shared_section::<S>(open));
+            if open {
+                branch(s, &source, SHARED, 0, &mut rows);
+            }
+        }
+    }
+    col().key("tree").role("tree").label("Documents").w_full().gap(2.0).px(8.0).pb(8.0).children(rows)
+}
+
+/// Верхний уровень диска.
+fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>) {
+    let lib = s.library();
+    let before = rows.len();
+    branch(s, source, ROOT, 0, rows);
+    // Только что созданный файл в список ещё не попал, а удалённый в нём уже не появится.
+    // Копия на этом Mac есть у обоих, поэтому терять их из виду нельзя.
+    let mut lost: Vec<usize> =
+        source.shelved.iter().filter(|(id, _)| !source.drive.has(id)).flat_map(|(_, docs)| docs.clone()).collect();
+    lost.sort_unstable();
+    rows.extend(lost.into_iter().map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
+    if rows.len() == before {
+        let empty = if trouble {
+            "Can’t list the files".to_owned()
+        } else if source.drive.loaded {
+            format!("No {}s yet", S::NOUN.to_lowercase())
+        } else {
+            "Loading…".to_owned()
+        };
+        rows.push(text(empty).font(font(12.0, 400.0)).color(muted()).px(10.0).py(6.0));
+    }
+}
+
+fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows: &mut Vec<El>) {
+    let lib = s.library();
+    for f in source.drive.kids(folder) {
+        let docs = source.shelved.get(f.id.as_str()).map_or(&[][..], Vec::as_slice);
+        let open = source.drive.is_open(&f.id);
+        match docs {
+            _ if f.folder => {
+                rows.push(fold_row(source, f, &ic::FOLDER, S::theme().accent, open, level));
+                if open {
+                    branch(s, source, &f.id, level + 1, rows);
+                }
+            }
+            [] => {
+                let (id, press) = (f.id.clone(), source.open);
+                let mut line = tree_row(format!("file-{id}"), &f.name, level, None, source.mark, muted(), false)
+                    .on_press(move |s: &mut S, tx: &mut Tx| press(s, &id, tx));
+                if source.opening.contains(&f.id) {
+                    line = line.child(text("Opening…").font(font(12.0, 400.0)).color(muted()));
+                }
+                rows.push(line);
+            }
+            [i] => rows.push(shelf_row(s, *i, lib.docs[*i].title.clone(), level)),
+            tabs => {
+                rows.push(fold_row(source, f, source.mark, muted(), open, level));
+                if open {
+                    for i in tabs {
+                        // Имя файла уже стоит строкой выше.
+                        let title = &lib.docs[*i].title;
+                        let tab = title.strip_prefix(f.name.as_str()).and_then(|t| t.strip_prefix(" – "));
+                        rows.push(shelf_row(s, *i, tab.unwrap_or(title).to_owned(), level + 1));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// У Google о входе говорит строка внизу, а у iCloud своего аккаунта в окне нет: меню у заголовка.
+fn icloud_section<S: Shell>() -> El {
+    section(crate::icloud::NAME)
+        .key("icloud")
+        .items_center()
+        .radius(6.0)
+        .hover(hover())
+        .role("button")
+        .label("iCloud options")
+        .on_press(S::icloud_menu)
+        .child(el().grow(1.0))
+        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
+}
+
+fn section(name: &'static str) -> El {
+    row().w_full().px(10.0).pt(10.0).pb(3.0).child(text(name).font(font(11.0, 600.0)).color(muted()))
+}
+
+fn shared_section<S: Shell>(open: bool) -> El {
+    section("Shared with Me")
+        .key("shared")
+        .items_center()
+        .radius(6.0)
+        .hover(hover())
+        .role("treeitem")
+        .label(if open { "Shared with Me, expanded" } else { "Shared with Me, collapsed" })
+        .on_press(|s: &mut S, _: &mut Tx| s.library_mut().toggle(SHARED))
+        .child(el().grow(1.0))
+        .child(chevron(open))
+}
+
+fn chevron(open: bool) -> El {
+    icon(if open { &ic::CHEVRON_DOWN } else { &ic::CHEVRON_RIGHT }, 12.0).color(muted())
+}
+
+/// Строка дерева. `fold` это стрелка у того, что раскрывается.
+fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: &'static Icon, ink: Color, on: bool) -> El {
+    /// Дальше отступ не растёт: названию нужно место.
+    const DEEPEST: usize = 6;
+    let label = match fold {
+        Some(true) => format!("{name}, expanded"),
+        Some(false) => format!("{name}, collapsed"),
+        None => name.to_owned(),
+    };
+    row()
+        .key(key)
+        .w_full()
+        .h(28.0)
+        .pl(6.0 + 14.0 * level.min(DEEPEST) as f32)
+        .pr(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(7.0)
+        .hover(hover())
+        .role("treeitem")
+        .label(label)
+        .help(name)
+        .child(el().size(12.0, 12.0).children(fold.map(chevron)))
+        .child(icon(i, 15.0).color(ink))
+        .child(text(name).font(font(13.0, if on { 600.0 } else { 400.0 })).grow(1.0).min_w(0.0).truncate())
+}
+
+fn fold_row<S: Shell>(source: &Source<S>, f: &Item, i: &'static Icon, ink: Color, open: bool, level: usize) -> El {
+    let (id, toggle) = (f.id.clone(), source.toggle);
+    tree_row(format!("fold-{id}"), &f.name, level, Some(open), i, ink, false)
+        .on_press(move |s: &mut S, _: &mut Tx| toggle(s, &id))
+}
+
+/// Документ, который уже лежит на этом Mac.
+fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
+    let lib = s.library();
+    let theme = S::theme();
+    let d = &lib.docs[i];
+    let id = d.id.clone();
+    let on = i == lib.current;
+    let under_menu = lib.menu_for.as_ref() == Some(&d.id);
+    let line = tree_row(format!("doc-{id}"), &title, level, None, mark(d).unwrap_or(&ic::FILE_TEXT), if on { ink() } else { muted() }, on)
+        .border(1.5, if under_menu { theme.accent } else { CLEAR })
+        .on_press(move |s: &mut S, tx: &mut Tx| s.open_doc(i, tx))
+        .on_secondary_press(move |s: &mut S, at, tx| s.doc_menu(&id, at, tx));
+    if on { line.fill(theme.selected).hover(theme.selected) } else { line }
+}
+
+/// Предложения подключить облака. Каждое можно убрать крестиком, тогда остаётся пункт в меню File.
+fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
+    let button = |key: &'static str, name: &'static str, mark: &'static Icon, offer: Offer, f: Press<S>| {
+        let hide = format!("hide-{key}");
+        row()
+            .key(format!("offer-{key}"))
+            .w_full()
+            .h(38.0)
+            .pr(8.0)
+            .items_center()
+            .radius(9.0)
+            .fill(white())
+            .border(1.0, hairline())
+            .shadow(1.0, 3.0, Color::srgba(0x00000014))
+            .child(
+                row()
+                    .key(key)
+                    .grow(1.0)
+                    .h(36.0)
+                    .pl(12.0)
+                    .gap(9.0)
+                    .items_center()
+                    .radius(8.0)
+                    .role("button")
+                    .label(name)
+                    .on_press(f)
+                    .child(icon(mark, 17.0))
+                    .child(text(name).font(font(13.0, 500.0))),
+            )
+            .child(
+                el().key(hide)
+                    .size(22.0, 22.0)
+                    .radius(5.0)
+                    .center()
+                    .hover(hover())
+                    .role("button")
+                    .label(format!("Hide {name}"))
+                    .help("Hide. You can still connect from the File menu.")
+                    .on_press(move |s: &mut S, _: &mut Tx| s.library_mut().hide_offer(offer))
+                    .child(icon(&ic::X, 13.0).color(muted())),
+            )
+    };
+    let list: Vec<_> = [
+        (lib.has_icloud() && lib.icloud_tree().is_none(), "connect-icloud", "Connect iCloud", &ic::APPLE, Offer::Icloud, S::connect_icloud as Press<S>),
+        (lib.can_connect(), "connect-google", "Connect Google", &ic::GOOGLE, Offer::Google, S::connect_google),
+    ]
+    .into_iter()
+    .filter(|(can, .., offer, _)| *can && !lib.is_offer_hidden(*offer))
+    .map(|(_, key, name, mark, offer, f)| button(key, name, mark, offer, f))
+    .collect();
+    (!list.is_empty()).then(|| col().key("connect").w_full().px(10.0).pt(8.0).pb(2.0).gap(6.0).children(list))
+}
+
+/// Подключённый аккаунт. Если с ним что-то не так, строка говорит об этом и помогает исправить.
+fn account_row<S: Shell>(d: &Drive) -> El {
+    let line = row()
+        .key("account")
+        .w_full()
+        .h(42.0)
+        .px(15.0)
+        .gap(8.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], hairline())
+        .hover(hover())
+        .role("button")
+        .child(icon(&ic::GOOGLE, 15.0));
+    let says = |t: &str, ink: Color| text(t).font(font(12.0, 500.0)).color(ink).grow(1.0).min_w(0.0).truncate();
+    match &d.trouble {
+        Some(ApiError::SignIn) => line
+            .label("Sign in to Google again")
+            .on_press(S::connect_google)
+            .child(says("Sign in to Google again", red())),
+        Some(ApiError::Missing | ApiError::Denied(_) | ApiError::Refused(_)) => line
+            .label("Can’t list the files")
+            .on_press(|s: &mut S, tx: &mut Tx| {
+                s.library_mut().drive_trouble();
+                tx.request_poll();
+            })
+            .child(says("Can’t list the files", red())),
+        // Без сети дерево остаётся на месте, а о самом документе говорит строка выше.
+        None | Some(ApiError::Offline | ApiError::Busy) => {
+            let name = if d.account.is_empty() { "Google" } else { &d.account };
+            line.label(format!("Google account {name}"))
+                .help(name)
+                .on_press(S::account_menu)
+                .child(says(name, ink()))
+                .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
+        }
+    }
+}
+
+/// Что с документом в облаке. Нажатие рассказывает подробнее или чинит связь.
+fn cloud_status<S: Shell>(st: Status, mark: &'static Icon, foot: El) -> El {
+    let ink = if st.bad { red() } else { muted() };
+    let foot = foot
+        .key("cloud-status")
+        .help(st.text.clone())
+        .child(icon(if st.bad { &ic::ALERT_CIRCLE } else { mark }, 14.0).color(ink))
+        .child(text(st.text.clone()).font(font(12.0, 400.0)).color(ink).grow(1.0).min_w(0.0).truncate());
+    if !st.more {
+        return foot;
+    }
+    foot.hover(hover()).role("button").label(st.text).on_press(|s: &mut S, tx: &mut Tx| {
+        s.library_mut().status_press();
+        tx.request_poll();
+    })
+}
+
+/// `under_menu`: рамка показывает, к какому документу относится открытое контекстное меню.
+fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, now: i64) -> El {
+    let id = d.id.clone();
+    let theme = S::theme();
+    let preview = d.preview();
+    let preview = if preview.is_empty() { format!("Empty {}", S::NOUN.to_lowercase()) } else { preview };
+    col()
+        .key(format!("doc-{}", d.id))
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(if on { theme.selected } else { CLEAR })
+        .hover(if on { theme.selected } else { hover() })
+        .border(1.5, if under_menu { theme.accent } else { CLEAR })
+        .role("button")
+        .label(d.title.clone())
+        .on_press(move |s: &mut S, tx: &mut Tx| s.open_doc(i, tx))
+        .on_secondary_press(move |s: &mut S, at, tx| s.doc_menu(&id, at, tx))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(text(d.title.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
+                .children(mark(d).map(|i| icon(i, 14.0).color(muted()))),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                // У пустого документа, который ещё не правили, даты нет.
+                .children((d.modified > 0).then(|| text(dates::label(d.modified, now)).font(font(12.0, 400.0))))
+                .child(text(preview).font(font(12.0, 400.0)).color(muted()).grow(1.0).min_w(0.0).truncate()),
+        )
+}
+
+// --- Меню, вопрос и плашка --------------------------------------------------------------------------
+
+/// Всплывающий список под кнопкой `anchor`.
+pub fn menu<S: 'static>(list: El, anchor: &'static str, dismiss: fn(&mut S)) -> El {
+    list.key("menu")
+        .w(168.0)
+        .padding(5.0)
+        .radius(9.0)
+        .fill(white())
+        .border(1.0, hairline())
+        .shadow(6.0, 24.0, Color::srgba(0x0000002E))
+        .role("menu")
+        .modal(true, dismiss)
+        .anchored(anchor, Side::Bottom, Align::Start, 5.0)
+}
+
+pub fn menu_item<S: 'static>(
+    theme: Theme,
+    name: &'static str,
+    on: bool,
+    dot: Option<Color>,
+    f: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let dot = dot.map(|c| el().size(14.0, 14.0).radius(7.0).fill(c).border(1.0, Color::srgba(0x00000026)));
+    row()
+        .key(format!("item-{name}"))
+        .w_full()
+        .h(28.0)
+        .px(9.0)
+        .gap(8.0)
+        .items_center()
+        .radius(5.0)
+        .fill(if on { theme.selected } else { CLEAR })
+        .hover(if on { theme.selected } else { hover() })
+        .role("menuitem")
+        .label(name)
+        .on_press(f)
+        .children(dot)
+        .child(text(name).font(font(13.0, 400.0)))
+}
+
+type Press<S> = fn(&mut S, &mut Tx);
+
+fn dialog_button<S: 'static>(key: &'static str, label: &'static str, fill: Color, ink: Color, f: Press<S>) -> El {
+    el().key(key)
+        .h(30.0)
+        .px(14.0)
+        .center()
+        .radius(7.0)
+        .fill(fill)
+        .focusable(true)
+        .press_on_return()
+        .role("button")
+        .label(label)
+        .on_press(f)
+        .child(text(label).font(font(13.0, 500.0)).color(ink))
+}
+
+/// Окошко поверх затемнённого окна: заголовок, пояснения и кнопки.
+fn dialog<S: 'static>(
+    key: &'static str,
+    title: String,
+    lines: Vec<String>,
+    dismiss: fn(&mut S),
+    buttons: Vec<El>,
+) -> El {
+    dialog_with(key, title, lines, None, dismiss, buttons)
+}
+
+/// `extra` стоит между пояснениями и кнопками.
+fn dialog_with<S: 'static>(
+    key: &'static str,
+    title: String,
+    lines: Vec<String>,
+    extra: Option<El>,
+    dismiss: fn(&mut S),
+    buttons: Vec<El>,
+) -> El {
+    let line = |t: String| text(t).font(font(13.0, 400.0)).color(muted()).w_full().wrap_anywhere();
+    let panel = col()
+        .key(key)
+        .w(340.0)
+        .padding(20.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(white())
+        .shadow(12.0, 40.0, Color::srgba(0x00000040))
+        .role("alertdialog")
+        .label(title.clone())
+        .modal(true, dismiss)
+        .child(text(title).font(font(14.0, 600.0)).w_full().wrap_anywhere())
+        .child(
+            // Самое низкое окно всё равно вмещает окошко целиком, длинный список прокручивается.
+            col()
+                .w_full()
+                .gap(8.0)
+                .max_h(240.0)
+                .scroll(rune::ScrollSpec::default())
+                .children(lines.into_iter().map(line)),
+        )
+        .children(extra)
+        .child(row().w_full().pt(8.0).gap(8.0).justify_end().children(buttons));
+    el().key("scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color::srgba(0x00000033))
+        .child(panel)
+}
+
+fn delete_dialog<S: Shell>(s: &S) -> Option<El> {
+    let lib = s.library();
+    let doc = &lib.docs[lib.position(lib.confirm_delete.as_ref()?)?];
+    let line = if doc.link.is_some() {
+        "Only the copy on this Mac is removed, together with any changes that haven’t reached Google. \
+         The file in Google stays."
+            .to_owned()
+    } else if doc.file.is_some() {
+        format!("Only {}’s own copy is removed. The file in iCloud stays.", S::NAME)
+    } else {
+        format!("The {} file stays there until you empty it.", S::NOUN.to_lowercase())
+    };
+    Some(dialog(
+        "delete-dialog",
+        format!("Move “{}” to the Trash?", doc.title),
+        vec![line],
+        |s: &mut S| s.library_mut().confirm_delete = None,
+        vec![
+            dialog_button::<S>("cancel-delete", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| {
+                s.library_mut().confirm_delete = None;
+            }),
+            dialog_button::<S>("confirm-delete", "Move to Trash", red(), white(), S::delete_doc),
+        ],
+    ))
+}
+
+/// Документ поправили и здесь, и в облаке.
+fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
+    let lib = s.library();
+    let in_file = lib.has_file_clash();
+    let mut lines = vec![if in_file {
+        "The document was changed here and in iCloud. Which version should stay?".to_owned()
+    } else {
+        "The same place was changed here and in Google. Which version should stay?".to_owned()
+    }];
+    let clashes = if in_file { &[] } else { lib.clash()? };
+    lines.extend(clashes.iter().take(20).cloned());
+    if clashes.len() > 20 {
+        lines.push(format!("And {} more.", clashes.len() - 20));
+    }
+    Some(dialog(
+        "clash",
+        format!("Changes to “{}” clash", lib.doc().title),
+        lines,
+        |s: &mut S| s.library_mut().postpone(),
+        vec![
+            dialog_button::<S>("use-theirs", if in_file { "Use iCloud’s" } else { "Use Google’s" }, Color::srgb(0xEDEDF0), ink(), |s, tx| {
+                s.answer(GoogleSide::Google, tx);
+            }),
+            dialog_button::<S>("keep-mine", "Keep Mine", S::theme().accent, white(), |s, tx| {
+                s.answer(GoogleSide::Mine, tx);
+            }),
+        ],
+    ))
+}
+
+fn notice_dialog<S: Shell>(s: &S) -> Option<El> {
+    /// Столько строк ещё прочтут, а у книги на сотню листов их может быть сколько угодно.
+    const SHOWN: usize = 60;
+    let notice = s.library().notice.as_ref()?;
+    let mut lines: Vec<String> = notice.lines.iter().take(SHOWN).cloned().collect();
+    if notice.lines.len() > SHOWN {
+        lines.push(format!("And {} more.", notice.lines.len() - SHOWN));
+    }
+    let close = dialog_button::<S>("close-notice", "OK", S::theme().accent, white(), |s, _| {
+        s.library_mut().notice = None;
+    });
+    let dismiss = |s: &mut S| s.library_mut().notice = None;
+    Some(dialog("notice", notice.title.clone(), lines, dismiss, vec![close]))
+}
+
+/// Готовое обновление. Крестика нет: кто не нажмёт, получит его при следующем запуске.
+fn update_button<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
+    let version = lib.updates.as_ref()?.ready()?;
+    let label = format!("Restart to update to {version}");
+    let button = row()
+        .key("restart-update")
+        .w_full()
+        .h(38.0)
+        .px(12.0)
+        .gap(9.0)
+        .items_center()
+        .radius(9.0)
+        .fill(S::theme().accent)
+        .role("button")
+        .label(label.clone())
+        .help(format!("{} saves your work, closes and opens again. If you just quit, it updates then.", S::NAME))
+        .on_press(S::restart_to_update)
+        .child(icon(&ic::REFRESH, 16.0).color(white()))
+        .child(text(label).font(font(13.0, 500.0)).color(white()).grow(1.0).min_w(0.0).truncate());
+    Some(col().key("update").w_full().px(10.0).pt(8.0).pb(2.0).child(button))
+}
+
+fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
+    let u = s.library().updates.as_ref().filter(|u| u.shown)?;
+    let name = S::NAME;
+    let line = match &u.state {
+        State::Idle | State::Checking => "Checking for updates…".to_owned(),
+        State::Latest => "This is the latest version.".into(),
+        State::Loading(v) => format!("Downloading version {v}…"),
+        State::Ready(v, _) => format!("Version {v} is ready. {name} saves your work, closes and opens again. If you just quit, it updates then."),
+        State::Installed => format!("Updated. Open {name} again to use the new version."),
+        State::Local => "This copy can’t update itself. Download the app again to get updates.".into(),
+        State::Failed(why) => why.clone(),
+    };
+    let toggle = (u.state != State::Local).then(|| {
+        let on = u.automatic;
+        let theme = S::theme();
+        row()
+            .key("automatic-updates")
+            .h(26.0)
+            .gap(8.0)
+            .items_center()
+            .focusable(true)
+            .press_on_return()
+            .role("checkbox")
+            .label("Update automatically")
+            .checked(on)
+            .on_press(S::toggle_automatic_updates)
+            .child(
+                el().size(16.0, 16.0)
+                    .radius(4.0)
+                    .center()
+                    .border(1.0, if on { theme.accent } else { muted() })
+                    .fill(if on { theme.accent } else { white() })
+                    .children(on.then(|| icon(&ic::CHECK, 12.0).color(white()))),
+            )
+            .child(text("Update automatically").font(font(13.0, 400.0)))
+    });
+    let dismiss = |s: &mut S| {
+        if let Some(u) = &mut s.library_mut().updates {
+            u.shown = false;
+        }
+    };
+    let ready = u.ready().is_some();
+    let (fill, ink) = if ready { (Color::srgb(0xEDEDF0), ink()) } else { (S::theme().accent, white()) };
+    let mut buttons = vec![dialog_button::<S>("close-updates", if ready { "Later" } else { "OK" }, fill, ink, |s, _| {
+        if let Some(u) = &mut s.library_mut().updates {
+            u.shown = false;
+        }
+    })];
+    if ready {
+        buttons.push(dialog_button::<S>("restart-now", "Restart Now", S::theme().accent, white(), S::restart_to_update));
+    }
+    let title = u.current.map_or_else(|| name.to_owned(), |v| format!("{name} {v}"));
+    Some(dialog_with("updates", title, vec![line], toggle, dismiss, buttons))
+}
+
+/// Окошко с адресом ссылки под кнопкой `menu-link`.
+pub fn link_popover<S: 'static>(
+    theme: Theme,
+    typed: &TextEdit,
+    bad: bool,
+    edit: fn(&mut S) -> &mut TextEdit,
+    key: fn(&mut S, &KeyEvent, &mut Tx) -> bool,
+    apply: Press<S>,
+    dismiss: fn(&mut S),
+) -> El {
+    let edge = if bad { red() } else { hairline() };
+    let field = row().h(28.0).px(8.0).items_center().radius(6.0).border(1.0, edge).grow(1.0).min_w(0.0).child(
+        text_input(typed, font(13.0, 400.0))
+            .key(LINK_FIELD)
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .label("Link address")
+            .placeholder("example.com", muted())
+            .caret(theme.accent, theme.accent.alpha(0.22))
+            .on_edit(edit)
+            .on_input_key(key),
+    );
+    let button = el()
+        .key("apply-link")
+        .h(28.0)
+        .px(12.0)
+        .center()
+        .radius(6.0)
+        .fill(theme.accent)
+        .role("button")
+        .label("Apply")
+        .on_press(apply)
+        .child(text("Apply").font(font(13.0, 500.0)).color(white()));
+    let mut body = col().gap(6.0).child(row().w_full().gap(6.0).child(field).child(button));
+    if bad {
+        body = body.child(text("Enter a web or email address").font(font(12.0, 400.0)).color(red()).px(2.0));
+    }
+    menu(body, "menu-link", dismiss).role("dialog").label("Link").w(300.0)
+}
+
+/// Рамка вокруг окна, пока над ним держат подходящий файл.
+fn drop_frame(theme: Theme) -> El {
+    el().key("drop-frame")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .border(3.0, theme.accent)
+        .fill(theme.accent.alpha(0.08))
+}
+
+/// Плашка со счётчиками в правом нижнем углу.
+pub fn pill(items: impl IntoIterator<Item = (&'static str, String)>) -> El {
+    let item = |(name, value): (&'static str, String)| {
+        row()
+            .gap(5.0)
+            .child(text(name).font(font(12.0, 400.0)).color(muted()))
+            .child(text(value).font(font(12.0, 600.0).features("'tnum' 1")))
+    };
+    row()
+        .key("stats")
+        .pin(None, None, Some(18.0), Some(18.0))
+        .h(30.0)
+        .px(14.0)
+        .gap(14.0)
+        .items_center()
+        .radius(15.0)
+        .fill(white())
+        .border(1.0, hairline())
+        .shadow(3.0, 12.0, Color::srgba(0x0000001F))
+        .children(items.into_iter().map(item))
+}

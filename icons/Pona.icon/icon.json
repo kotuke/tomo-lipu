@@ -1,0 +1,101 @@
+{
+  "features": [
+    "refractivity"
+  ],
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:0.72549,0.63529,0.96078,1.00000",
+      "extended-srgb:0.33725,0.21176,0.69020,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "name": "Leaf",
+      "lighting": "individual",
+      "specular": true,
+      "blur-material": 0.4,
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.6
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.15
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.6,
+        "depth": 0.5
+      },
+      "layers": [
+        {
+          "name": "leaf",
+          "image-name": "leaf.svg",
+          "fill": {
+            "linear-gradient": [
+              "extended-srgb:0.92549,0.90196,0.98431,1.00000",
+              "extended-srgb:0.70196,0.62745,0.89412,1.00000"
+            ],
+            "orientation": {
+              "start": {
+                "x": 0.1,
+                "y": 0
+              },
+              "stop": {
+                "x": 0.9,
+                "y": 1
+              }
+            }
+          },
+          "glass": true,
+          "opacity": 1
+        }
+      ]
+    },
+    {
+      "name": "Hash",
+      "lighting": "individual",
+      "specular": true,
+      "blur-material": 0.4,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.35
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.45
+      },
+      "refractivity": {
+        "enabled": true,
+        "strength": 0.5,
+        "depth": 0.5
+      },
+      "layers": [
+        {
+          "name": "hash",
+          "image-name": "hash.svg",
+          "fill": {
+            "solid": "extended-srgb:1.00000,1.00000,1.00000,1.00000"
+          },
+          "glass": true,
+          "opacity": 0.62
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

@@ -1,0 +1,30 @@
+[workspace]
+members = ["shelf", "leko", "nimi", "pona", "fake-google"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", features = ["native-file-dialog"] }
+quick-xml = "0.41"
+rune-base64 = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+rune-rand = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["markdown", "syntax"] }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+rune-sha = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+shelf = { path = "shelf" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+# В Rune 080b627 отладочная проверка `sticky_nodes must stay sorted` роняет окно, когда включён
+# VoiceOver или автоматизация, а строки таблицы уже пересоздавались при прокрутке. Сам список
+# нужен только кешу подписей, релизная сборка работает без проверки. Убрать после исправления в Rune.
+[profile.dev.package.rune-runtime-a11y]
+opt-level = 2
+debug-assertions = false

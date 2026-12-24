@@ -1,0 +1,12 @@
+[package]
+name = "nimi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+shelf.workspace = true
+
+[dev-dependencies]
+fake-google = { path = "../fake-google" }

@@ -1,0 +1,272 @@
+use super::*;
+
+const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+fn at(s: &str) -> Pos {
+    Pos::parse(s).unwrap()
+}
+
+/// Книга из готовых кусков XML: так проверяется то, чего сами мы не пишем.
+struct File {
+    workbook: &'static str,
+    styles: &'static str,
+    strings: &'static str,
+    sheets: Vec<&'static str>,
+}
+
+impl File {
+    fn sheet(xml: &'static str) -> Self {
+        Self { workbook: "", styles: "", strings: "", sheets: vec![xml] }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        const PATHS: [&str; 3] = ["xl/worksheets/s1.xml", "xl/worksheets/s2.xml", "xl/worksheets/s3.xml"];
+        let mut list = String::new();
+        let mut rels = String::new();
+        let mut parts = Vec::new();
+        for (i, xml) in self.sheets.iter().enumerate() {
+            list += &format!(r#"<sheet name="S{i}" sheetId="{0}" r:id="w{i}"/>"#, i + 1);
+            rels += &format!(r#"<Relationship Id="w{i}" Type="{RELS}/worksheet" Target="/{}"/>"#, PATHS[i]);
+            parts.push(Part { path: PATHS[i], content_type: "s", xml: format!(r#"<worksheet xmlns="{NS}">{xml}</worksheet>"#) });
+        }
+        for (path, name, root, xml) in
+            [("xl/st.xml", "styles", "styleSheet", self.styles), ("xl/ss.xml", "sharedStrings", "sst", self.strings)]
+        {
+            rels += &format!(r#"<Relationship Id="{name}" Type="{RELS}/{name}" Target="{}"/>"#, &path[3..]);
+            parts.push(Part { path, content_type: "s", xml: format!("<{root}>{xml}</{root}>") });
+        }
+        let xml = format!(r#"<workbook xmlns:r="r">{}<sheets>{list}</sheets></workbook>"#, self.workbook);
+        parts.insert(0, Part { path: "xl/workbook.xml", content_type: "w", xml });
+        ooxml::build(&parts, &rels).unwrap()
+    }
+
+    fn open(&self) -> Vec<Imported<Book>> {
+        read(self.bytes()).unwrap()
+    }
+
+    fn one(&self) -> (Sheet, Vec<String>) {
+        let mut docs = self.open();
+        assert_eq!(docs.len(), 1);
+        let d = docs.remove(0);
+        (d.body.sheet, d.notes)
+    }
+}
+
+fn round_trip(book: &Book) -> Book {
+    let mut docs = read(write(book, "T").unwrap()).unwrap();
+    assert_eq!(docs[0].notes, Vec::<String>::new());
+    docs.remove(0).body
+}
+
+#[test]
+fn every_sample_comes_back_the_same() {
+    for d in crate::samples::all(0) {
+        let back = round_trip(&d);
+        let list = |b: &Book| b.sheet.cells().map(|(p, i, s)| (p, i.to_owned(), s)).collect::<Vec<_>>();
+        let (was, now) = (list(&d), list(&back));
+        for (p, _, st) in &was {
+            assert_eq!(back.sheet.display(*p), d.sheet.display(*p), "{} {p}", d.title);
+            assert_eq!(back.sheet.style(*p), *st, "{} {p}", d.title);
+        }
+        assert_eq!(was.len(), now.len());
+        let formulas = |l: &[(Pos, String, Style)]| l.iter().filter(|c| c.1.starts_with('=')).cloned().collect::<Vec<_>>();
+        assert_eq!(formulas(&was), formulas(&now));
+        assert_eq!(back.widths, d.widths);
+    }
+}
+
+#[test]
+fn unusual_cells_come_back_the_same() {
+    let mut s = Sheet::default();
+    let cells = [
+        ("A1", "'007"),
+        ("A2", "'=not a formula"),
+        ("A3", "a <b> & \"c\" _x0041_ 🫐"),
+        ("A4", "TRUE"),
+        ("A5", "0.1234567890123456"),
+        ("A6", "Dec 31, 2027"),
+        ("A7", "6.25%"),
+        ("A8", "=1/0"),
+        ("A9", "=\"a;b\"&\"\"\"q\""),
+        ("A10", "123456789012345"),
+        ("A11", "=foo(1)"),
+        ("A12", "=1+"),
+        ("A13", "Jan 15, 1900"),
+        ("A14", "Dec 31, 1899"),
+    ];
+    s.set_many(cells.iter().map(|(p, v)| (at(p), (*v).to_owned())));
+    s.set(at("B1"), "=round(1.5;0)+Round(2.5)+sum(a7; a7)");
+    let back = read(write(&Book::new(s), "T").unwrap()).unwrap().remove(0).body.sheet;
+    for (p, input) in &cells[..11] {
+        assert_eq!(back.input(at(p)), if *p == "A11" { "=FOO(1)" } else { *input }, "{p}");
+    }
+    assert_eq!(back.input(at("A12")), "'=1+", "сломанная формула уходит текстом");
+    assert_eq!(back.input(at("A13")), "Jan 15, 1900");
+    assert_eq!(back.display(at("A14")), "Dec 31, 1899");
+    assert_eq!(back.value(at("A14")), Value::Text("Dec 31, 1899".into()));
+    assert_eq!(back.input(at("B1")), "=ROUND(1.5,0)+ROUND(2.5,0)+SUM(A7, A7)");
+}
+
+#[test]
+fn number_formats_are_recognised_by_their_code() {
+    let cell = Kind::Cell;
+    for (code, kind) in [
+        ("General", cell(Format::General)),
+        ("0", cell(Format::General)),
+        ("#,##0", cell(Format::Number)),
+        ("0.00", cell(Format::Number)),
+        (r##""$"#,##0.00_);[Red]\("$"#,##0.00\)"##, cell(Format::Currency)),
+        (r##"_-[$$-409]* #,##0.00_ ;_-[$$-409]* \-#,##0.00\ "##, cell(Format::Currency)),
+        (r##"[$US$-409]#,##0"##, cell(Format::Currency)),
+        (r##"_-* #,##0.00\ "₽"_-;\-* #,##0.00\ "₽"_-"##, Kind::OtherCurrency),
+        (r##"#,##0.00\ [$€-407]"##, Kind::OtherCurrency),
+        (r##"[$R$-416]\ #,##0.00"##, Kind::OtherCurrency),
+        (r###"#,##0" pcs""###, cell(Format::Number)),
+        ("0.0%", cell(Format::Percent(1))),
+        ("dd.mm.yyyy", cell(Format::Date)),
+        ("[$-409]mmmm d, yyyy;@", cell(Format::Date)),
+        ("mmm", cell(Format::Date)),
+        ("h:mm AM/PM", Kind::Time { date: false, elapsed: false }),
+        ("[h]:mm:ss", Kind::Time { date: false, elapsed: true }),
+        ("yyyy-mm-dd hh:mm", Kind::Time { date: true, elapsed: false }),
+        ("@", cell(Format::General)),
+        ("", cell(Format::General)),
+        ("\"open", cell(Format::General)),
+    ] {
+        assert_eq!(classify(code), kind, "{code}");
+    }
+}
+
+#[test]
+fn values_and_styles_are_read() {
+    let file = File {
+        workbook: "",
+        strings: "<si><t>plain</t></si><si><r><t>ri</t></r><r><rPr><b/></rPr><t xml:space=\"preserve\">ch </t></r><rPh><t>x</t></rPh></si>",
+        styles: concat!(
+            r#"<numFmts><numFmt numFmtId="164" formatCode="[h]:mm"/><numFmt numFmtId="165" formatCode="0 &quot;₽&quot;"/></numFmts>"#,
+            r#"<fonts><font/><font><b/><i val="0"/><color indexed="10"/></font></fonts>"#,
+            r#"<fills><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/></patternFill></fill></fills>"#,
+            r#"<cellXfs><xf/><xf numFmtId="14" fontId="1" fillId="1"><alignment horizontal="center"/></xf><xf numFmtId="164"/><xf numFmtId="22"/><xf numFmtId="165"/></cellXfs>"#,
+        ),
+        sheets: vec![concat!(
+            r#"<cols><col min="2" max="3" width="20" customWidth="1"/><col min="4" max="16384" hidden="1"/></cols><sheetData>"#,
+            r#"<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>99</v></c></row>"#,
+            r#"<row r="3"><c r="B3" s="1"><v>46387</v></c><c r="C3" s="2"><v>1.5</v></c><c r="D3" s="3"><v>46387.75</v></c><c r="E3" s="4"><v>10</v></c></row>"#,
+            r#"<row r="4"><c r="A4" t="b"><v>1</v></c><c r="B4" t="e"><v>#N/A</v></c><c r="C4" t="inlineStr"><is><t>two&#10;lines</t></is></c></row>"#,
+            r#"<row r="5"><c r="AA5"><v>1</v></c><c r="A5"/></row><row r="1001"><c r="A1001"><v>1</v></c><c r="B1001"/></row>"#,
+            r#"</sheetData><mergeCells><mergeCell ref="A1:B1"/></mergeCells>"#,
+        )],
+    };
+    let docs = file.open();
+    assert_eq!(docs[0].name, None);
+    let (s, notes) = file.one();
+    let shown = |p: &str| s.display(at(p));
+    assert_eq!([shown("A1"), shown("B1"), shown("C1")], ["plain", "rich ", ""]);
+    assert_eq!([shown("B3"), shown("C3"), shown("D3"), shown("E3")], ["Dec 31, 2026", "36:00", "Dec 31, 2026 18:00", "10.00"]);
+    assert_eq!([shown("A4"), shown("B4"), shown("C4")], ["TRUE", "#N/A", "two lines"]);
+    let st = s.style(at("B3"));
+    assert_eq!((st.bold, st.italic, st.color, st.fill), (true, false, Some(0xFF0000), Some(0x00FF00)));
+    assert_eq!((st.align, st.format), (Some(HAlign::Center), Format::Date));
+    assert_eq!(docs[0].body.widths[1..4], [140.0, 140.0, 104.0]);
+    assert_eq!(notes, [
+        "2 cells beyond column Z or row 1000 were left out.",
+        "1 cell had line breaks, now spaces.",
+        "1 amount lost its currency symbol.",
+        "2 times became text.",
+        "1 hidden row or column is now visible.",
+        "1 merged area was split into cells.",
+    ]);
+}
+
+#[test]
+fn formulas_stay_only_while_they_agree_with_excel() {
+    let (s, notes) = File::sheet(concat!(
+        r#"<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" si="0" ref="B1:B3">A1*$A$1</f><v>1</v></c></row>"#,
+        r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="0"/><v>2</v></c></row>"#,
+        r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><f t="shared" si="0"/><v>3</v></c></row>"#,
+        // Неизвестная функция, она же под IFERROR, другой лист и расхождение в значении.
+        r#"<row r="4"><c r="A4"><f>MEDIAN(A1:A3)</f><v>2</v></c><c r="B4"><f>IFERROR(VLOOKUP(1,A1:B3,2),"none")</f><v>1</v></c>"#,
+        r#"<c r="C4"><f>Other!A1</f><v>7</v></c><c r="D4"><f>ROUND(-2.5,0)*A1</f><v>-99</v></c><c r="E4"><f>D4+1</f><v>-98</v></c></row>"#,
+        r#"<row r="5"><c r="A5"><f>1/0</f><v>1</v></c><c r="B5"><f>1/0</f></c><c r="C5" t="e"><f>LOOKUP(1)</f><v>#N/A</v></c></row></sheetData>"#,
+    ))
+    .one();
+    let input = |p: &str| s.input(at(p)).to_owned();
+    assert_eq!([input("B1"), input("B2"), input("B3")], ["=A1*$A$1", "=A2*$A$1", "=A3*$A$1"]);
+    assert_eq!([input("A4"), input("B4"), input("C4"), input("D4")], ["2", "1", "7", "-99"]);
+    assert_eq!(input("E4"), "=D4+1", "зависимая формула верна, раз верен её источник");
+    assert_eq!([input("A5"), input("B5"), input("C5")], ["1", "=1/0", "=LOOKUP(1)"]);
+    assert_eq!(notes, [
+        "5 formulas were replaced with their values.",
+        "1 formula uses something Leko can’t calculate.",
+    ]);
+}
+
+#[test]
+fn whole_columns_become_full_height_ranges() {
+    assert_eq!(whole_columns("SUM(B:B,$C:D,B2:B3)&\"A:A\""), "SUM(B$1:B$1000,$C$1:D$1000,B2:B3)&\"A:A\"");
+    let (s, notes) = File::sheet(
+        r#"<sheetData><row><c><v>1</v></c><c><f>SUM(A:A)</f><v>3</v></c></row><row><c><v>2</v></c></row></sheetData>"#,
+    )
+    .one();
+    assert_eq!((s.input(at("B1")), notes.len()), ("=SUM(A$1:A$1000)", 0));
+}
+
+#[test]
+fn values_from_programs_that_do_not_calculate_are_not_trusted() {
+    let mut f = File::sheet(
+        r#"<sheetData><row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>A1*2</f><v>0</v></c><c r="C1"><f>MEDIAN(A1)</f><v>0</v></c><c r="D1"><f>MEDIAN(A1)</f><v></v></c></row></sheetData>"#,
+    );
+    f.workbook = r#"<calcPr fullCalcOnLoad="1"/>"#;
+    let (s, notes) = f.one();
+    assert_eq!((s.input(at("B1")), s.display(at("B1")).as_str()), ("=A1*2", "4"));
+    assert_eq!([s.input(at("C1")), s.input(at("D1"))], ["=MEDIAN(A1)"; 2]);
+    assert_eq!(notes, ["2 formulas use something Leko can’t calculate."]);
+}
+
+#[test]
+fn sheets_become_documents_and_empty_ones_do_not() {
+    const A: &str = "<sheetData><row><c><v>1</v></c></row></sheetData>";
+    let names = |sheets: Vec<&'static str>| -> Vec<Option<String>> {
+        File { sheets, ..File::sheet("") }.open().into_iter().map(|d| d.name).collect()
+    };
+    assert_eq!(names(vec![A, "", A]), [Some("S0".into()), Some("S2".into())]);
+    assert_eq!(names(vec!["", A]), [None]);
+    assert_eq!(names(vec!["", ""]), [None]);
+}
+
+#[test]
+fn dates_from_the_1904_system_are_shifted() {
+    let mut f = File::sheet(r#"<sheetData><row><c s="1"><v>0</v></c></row></sheetData>"#);
+    f.workbook = r#"<workbookPr date1904="1"/>"#;
+    f.styles = r#"<cellXfs><xf/><xf numFmtId="14"/></cellXfs>"#;
+    assert_eq!(f.one().0.display(at("A1")), "Jan 1, 1904");
+    assert_eq!(from_serial(1.0, false), -25_567.0);
+    for days in [-25_567.0, -25_509.0, -25_508.0, 0.0, 20_000.0] {
+        assert_eq!(from_serial(to_serial(days).unwrap(), false), days);
+    }
+    assert_eq!(to_serial(-25_568.0), None);
+}
+
+#[test]
+fn tints_and_sheet_names_follow_excel() {
+    assert_eq!(tinted(0x4472C4, 0.0), 0x4472C4);
+    assert_eq!(tinted(0x000000, 0.5), 0x808080);
+    assert_eq!(tinted(0xFFFFFF, -0.05), 0xF2F2F2);
+    let light = tinted(0x4472C4, 0.8);
+    assert!([16, 8, 0].iter().all(|s| (light >> s & 0xFF).abs_diff(0xDAE3F3 >> s & 0xFF) <= 1), "{light:06X}");
+    assert_eq!(sheet_name("Q1/Q2: [draft]?"), "Q1 Q2   draft");
+    assert_eq!(sheet_name("''"), "Sheet1");
+    assert_eq!(sheet_name(&"я".repeat(40)).chars().count(), 31);
+}
+
+#[test]
+fn broken_workbooks_are_refused() {
+    let doc = Part { path: "word/document.xml", content_type: "w", xml: "<document/>".into() };
+    assert!(read(ooxml::build(&[doc], "").unwrap()).err().unwrap().contains("Excel"));
+    let empty = Part { path: "xl/workbook.xml", content_type: "w", xml: "<workbook/>".into() };
+    assert!(read(ooxml::build(&[empty], "").unwrap()).is_err());
+    let good = File::sheet("<sheetData/>").bytes();
+    for cut in (0..good.len()).step_by(37) {
+        let _ = read(good[..cut].to_vec());
+    }
+}

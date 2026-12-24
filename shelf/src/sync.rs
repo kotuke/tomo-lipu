@@ -1,0 +1,850 @@
+//! Связь полки с Google: когда проверять чужие правки, когда отправлять свои и что показать.
+
+use std::time::Duration;
+
+use rune::{Tx, WakeKey};
+
+use crate::google::drive::{AGAIN, EVERY};
+use crate::google::{ApiError, Cloud, Drive, Event, Google, IDLE, Job, LONGEST, Link, Opened, Side, Status, Trouble, Wish, full_name};
+use crate::library::{Body, Library, Notice};
+
+const SYNC: WakeKey = WakeKey::new(0x5359_4E43);
+/// Перед отправкой смотрим, что в Google. Более старый взгляд уже не считается.
+const FRESH: f64 = 2.0;
+
+type Cl<B> = <B as Body>::Cloud;
+type Browse<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
+
+fn notice(title: &str, line: impl Into<String>) -> Option<Notice> {
+    Some(Notice { title: title.into(), lines: vec![line.into()] })
+}
+
+fn explain<B, C: Cloud<B>>(e: &ApiError) -> String {
+    match e {
+        ApiError::Offline => "Can’t reach Google. Check the internet connection.".into(),
+        ApiError::Busy => "Google is busy. Try again in a minute.".into(),
+        ApiError::SignIn => "Sign in to Google again.".into(),
+        ApiError::Missing => "The file was deleted, or this Google account can’t open it.".into(),
+        // Текст Google называет выключенный API и даёт ссылку, где его включить.
+        ApiError::Denied(why) if !why.is_empty() => why.clone(),
+        ApiError::Denied(_) => "This Google account can’t change the file.".into(),
+        ApiError::Refused(why) => format!("{} didn’t accept the request: {why}", C::PRODUCT),
+    }
+}
+
+impl<B: Body> Library<B> {
+    pub(crate) fn sync(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let now = tx.unix_ms();
+        let (changed, next) = self.advance(t, now, &mut |url| tx.open_url_redacted(url).map_err(|e| e.to_string()));
+        if next.is_finite() {
+            tx.wake_after_key(SYNC, Duration::from_secs_f64((next - t).max(0.0) + 0.001));
+        }
+        changed
+    }
+
+    /// Разбирает ответы Google и решает, что делать дальше. Отдаёт, пора ли перерисовать окно
+    /// и когда заглянуть снова.
+    fn advance(&mut self, t: f64, now: i64, browse: Browse) -> (bool, f64) {
+        // На время работы вынимаем: обработчикам нужны и вход, и документы.
+        let Some(mut g) = self.google.take() else { return (false, f64::INFINITY) };
+        let mut changed = false;
+        while let Some(e) = g.next_event() {
+            self.on_event(&mut g, e, t, now, browse);
+            changed = true;
+        }
+        // Окно, закрытое другими, может проспать сигнал фонового потока, а вход всегда идёт в браузере
+        // поверх окна. Поэтому пока ждём ответ, заглядываем сами.
+        let mut next = if g.is_waiting() { t + 1.0 } else { f64::INFINITY };
+        if let Some(d) = self.drive.as_mut().filter(|d| !d.busy) {
+            if t >= d.next {
+                d.busy = true;
+                g.send::<B>(Job::List);
+            } else {
+                next = next.min(d.next);
+            }
+        }
+        for i in 0..self.docs.len() {
+            next = next.min(self.step(&mut g, i, t));
+        }
+        self.google = Some(g);
+        (changed, next)
+    }
+
+    /// Очередное действие для документа. Отдаёт время, когда к нему вернуться.
+    fn step(&mut self, g: &mut Google<Cl<B>>, i: usize, t: f64) -> f64 {
+        const NEVER: f64 = f64::INFINITY;
+        let current = i == self.current;
+        let d = &mut self.docs[i];
+        let Some(l) = &mut d.link else { return NEVER };
+        if l.busy || l.held.is_some() || l.trouble == Some(Trouble::SignIn) {
+            return NEVER;
+        }
+        let quiet = (l.last_edit + IDLE).min(l.first_edit.unwrap_or(l.last_edit) + LONGEST);
+        let ours = l.clean != Some(d.seen) && l.refused != Some(d.seen);
+        let looked = l.pulled.is_some_and(|p| t - p <= FRESH);
+        // Сразу после запуска ещё не знаем, остались ли правки с прошлого раза: сверяемся без сети.
+        if ours && (l.clean.is_none() && l.pulled.is_none() || looked && t >= quiet) {
+            let mut put_back = false;
+            let edits = l.base.edits(&l.tab, &mut d.body, &mut put_back);
+            let seen = d.body.revision();
+            if seen != d.seen {
+                // Документ поправил сам себя, чтобы Google мог принять правки.
+                d.seen = seen;
+                d.dirty = true;
+                self.refreshed |= current;
+                self.due.get_or_insert(t);
+            }
+            if put_back {
+                let line = format!(
+                    "{} can’t show tables, images and other special items, so they can only be removed in {}.",
+                    g.app(),
+                    Cl::<B>::PRODUCT
+                );
+                self.notice = notice("Some things were put back", line);
+            }
+            let Some(edits) = edits else {
+                l.clean = Some(d.seen);
+                l.first_edit = None;
+                return t;
+            };
+            if looked {
+                l.busy = true;
+                l.pulled = None;
+                l.first_edit = None;
+                g.send::<B>(Job::Push {
+                    doc: d.id.clone(),
+                    file: l.file.clone(),
+                    tab: l.tab.clone(),
+                    base: l.base.clone(),
+                    edits,
+                });
+                return NEVER;
+            }
+            // Правки есть, но перед отправкой нужен свежий взгляд. Версию помечаем проверенной.
+            l.clean = Some(d.seen.wrapping_add(1));
+        }
+        let due = match (l.fails > 0, ours, current) {
+            (true, true, _) | (true, _, true) => l.next,
+            (_, true, _) => quiet,
+            (_, _, true) => l.next,
+            _ => return NEVER,
+        };
+        if t < due {
+            return due;
+        }
+        l.busy = true;
+        g.send::<B>(Job::Pull { doc: d.id.clone(), file: l.file.clone(), tab: l.tab.clone(), have: l.base.clone() });
+        NEVER
+    }
+
+    fn on_event(&mut self, g: &mut Google<Cl<B>>, e: Event<Cl<B>>, t: f64, now: i64, browse: Browse) {
+        const CANT_CONNECT: &str = "Can’t connect to Google";
+        match e {
+            Event::Browse(url) => {
+                if let Err(e) = browse(&url) {
+                    g.cancel_sign_in();
+                    self.notice = notice(CANT_CONNECT, format!("The browser didn’t open: {e}"));
+                }
+            }
+            Event::SignInFailed(why) => {
+                g.signed();
+                g.wish = None;
+                self.notice = notice(CANT_CONNECT, why);
+            }
+            Event::SignedIn => {
+                g.signed();
+                g.send::<B>(Job::SignedIn);
+                for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
+                    if l.trouble.is_some() {
+                        l.trouble = None;
+                        l.fails = 0;
+                        l.next = t;
+                    }
+                }
+                if let Some(Wish::Upload(id)) = g.wish.take() {
+                    self.create(g, &id);
+                }
+                let d = self.drive.get_or_insert_with(Drive::default);
+                d.trouble = None;
+                d.next = t;
+                self.keep_drive();
+            }
+            Event::Listed(got) => {
+                // Пока список шёл, из Google могли выйти.
+                let Some(d) = &mut self.drive else { return };
+                d.busy = false;
+                match got {
+                    Ok(l) => {
+                        d.fill(l);
+                        d.trouble = None;
+                        d.next = t + EVERY;
+                        self.keep_drive();
+                    }
+                    Err(e) => {
+                        d.next = if e == ApiError::SignIn { f64::INFINITY } else { t + AGAIN };
+                        d.trouble = Some(e);
+                    }
+                }
+            }
+            Event::Opened { file, found } => {
+                self.opening.retain(|f| *f != file);
+                match found {
+                    Ok(o) => self.arrived.push((file, o)),
+                    Err(e) => {
+                        self.notice = notice("Can’t open the file", explain::<B, Cl<B>>(&e));
+                        if let Some(d) = self.drive.as_mut().filter(|_| e == ApiError::SignIn) {
+                            d.trouble = Some(e);
+                        }
+                    }
+                }
+            }
+            Event::Created { doc, made } => self.created(g, &doc, made, t),
+            Event::Pulled { doc, got } => {
+                let Some(i) = self.position(&doc) else { return };
+                let Some(l) = &mut self.docs[i].link else { return };
+                l.busy = false;
+                match got {
+                    Ok(p) => {
+                        l.fails = 0;
+                        l.next = t + l.pause(t);
+                        l.pulled = Some(t);
+                        if !matches!(l.trouble, Some(Trouble::Refused(_) | Trouble::Denied(_))) {
+                            l.trouble = None;
+                        }
+                        self.retitle(g, i, &p.title, &p.tab, t);
+                        if let Some(state) = p.state {
+                            self.take_in(i, state, None, t, now);
+                        }
+                    }
+                    Err(e) => l.fail(e, t),
+                }
+            }
+            Event::Pushed { doc, after, done } => {
+                let Some(i) = self.position(&doc) else { return };
+                let seen = self.docs[i].seen;
+                let Some(l) = &mut self.docs[i].link else { return };
+                l.busy = false;
+                match done {
+                    Ok(fresh) => {
+                        l.fails = 0;
+                        l.refusals = 0;
+                        l.trouble = None;
+                        l.active = t;
+                        l.next = t + l.pause(t);
+                        l.base = after;
+                        // Сверка без сети: пока отправляли, документ могли править дальше.
+                        l.clean = None;
+                        self.keep_soon(i, t);
+                        if let Some(p) = fresh {
+                            self.retitle(g, i, &p.title, &p.tab, t);
+                            if let Some(state) = p.state {
+                                self.take_in(i, state, None, t, now);
+                            }
+                        }
+                    }
+                    // Файл мог уйти вперёд, пока мы собирались: один раз смотрим заново.
+                    Err(ApiError::Refused(_)) if l.refusals == 0 => {
+                        l.refusals = 1;
+                        l.next = t;
+                    }
+                    Err(e) => {
+                        if matches!(e, ApiError::Refused(_) | ApiError::Denied(_)) {
+                            l.refused = Some(seen);
+                        }
+                        l.fail(e, t);
+                    }
+                }
+            }
+            Event::Renamed { doc, title, done } => {
+                let Some(i) = self.position(&doc) else { return };
+                let d = &mut self.docs[i];
+                let Some(l) = &mut d.link else { return };
+                l.busy = false;
+                match done {
+                    Ok(()) => l.name = title,
+                    Err(ApiError::Offline | ApiError::Busy) => l.next = t + 5.0,
+                    Err(e) => {
+                        d.title.clone_from(&l.name);
+                        self.notice = notice("Can’t rename the file", explain::<B, Cl<B>>(&e));
+                    }
+                }
+                self.keep_soon(i, t);
+            }
+        }
+    }
+
+    fn keep_soon(&mut self, i: usize, t: f64) {
+        self.docs[i].dirty = true;
+        self.due.get_or_insert(t + 0.3);
+    }
+
+    /// Сводит название с Google: чужое переименование принимаем, своё отправляем.
+    fn retitle(&mut self, g: &mut Google<Cl<B>>, i: usize, file: &str, tab: &str, t: f64) {
+        let d = &mut self.docs[i];
+        let Some(l) = &mut d.link else { return };
+        let title = full_name(l.sole, file, tab);
+        if title != l.name {
+            if d.title == l.name {
+                d.title.clone_from(&title);
+            }
+            l.name = title;
+            d.dirty = true;
+            self.due.get_or_insert(t);
+        }
+        if d.title != l.name && l.sole {
+            l.busy = true;
+            g.send::<B>(Job::Rename { doc: d.id.clone(), file: l.file.clone(), title: d.title.clone() });
+        }
+    }
+
+    /// Переносит состояние из Google в документ. Столкновения откладывает до ответа пользователя.
+    fn take_in(&mut self, i: usize, state: Cl<B>, side: Option<Side>, t: f64, now: i64) {
+        let current = i == self.current;
+        let d = &mut self.docs[i];
+        let Some(l) = &mut d.link else { return };
+        if Cl::<B>::is_busy(&d.body) {
+            // `base` прежний, поэтому следующий взгляд вернёт то же самое.
+            l.pulled = None;
+            l.next = t + 1.0;
+            return;
+        }
+        let was_clean = l.clean == Some(d.seen);
+        match l.base.merge(&state, &mut d.body, side) {
+            Ok(()) => {
+                l.base = state;
+                let seen = d.body.revision();
+                if seen != d.seen {
+                    d.seen = seen;
+                    d.modified = now;
+                    l.active = t;
+                }
+                l.clean = was_clean.then_some(seen);
+                self.refreshed |= current;
+                self.keep_soon(i, t);
+            }
+            Err(lines) => {
+                l.held = Some((state, lines));
+                l.asking = true;
+            }
+        }
+    }
+
+    fn created(&mut self, g: &mut Google<Cl<B>>, doc: &str, made: Result<(String, Opened<Cl<B>>), ApiError>, t: f64) {
+        self.creating.retain(|id| id != doc);
+        match made {
+            Ok((file, o)) => {
+                let Some(i) = self.position(doc) else { return };
+                let Some(tab) = o.tabs.into_iter().next() else { return };
+                let mut link = Link::new(file, tab.id, o.title, true, tab.state);
+                link.active = t;
+                self.docs[i].link = Some(link);
+                self.keep_soon(i, t);
+                if let Some(d) = &mut self.drive {
+                    d.next = t;
+                }
+            }
+            Err(ApiError::SignIn) => {
+                g.wish = Some(Wish::Upload(doc.to_owned()));
+                g.sign_in::<B>();
+            }
+            Err(e) => self.notice = notice("Can’t save to Google", explain::<B, Cl<B>>(&e)),
+        }
+    }
+
+    fn create(&mut self, g: &mut Google<Cl<B>>, id: &str) {
+        let Some(d) = self.docs.iter().find(|d| d.id == id && d.link.is_none() && d.file.is_none()) else { return };
+        if !self.creating.iter().any(|c| c == id) {
+            self.creating.push(id.to_owned());
+            g.send::<B>(Job::Create { doc: id.to_owned(), title: d.title.clone() });
+        }
+    }
+
+    /// Кладёт на полку файл, пришедший из Google. Уже открытые вкладки просто показывает.
+    pub(crate) fn admit(&mut self, file: String, found: Opened<Cl<B>>, now: i64) {
+        let sole = found.tabs.len() == 1;
+        if let Some(d) = self.drive.as_mut().filter(|_| !sole) {
+            d.unfold(&file);
+            self.keep_drive();
+        }
+        let mut lines = Vec::new();
+        for tab in found.tabs.into_iter().rev() {
+            let about = if sole { String::new() } else { format!("{}: ", tab.title) };
+            lines.splice(0..0, tab.notes.into_iter().map(|n| format!("{about}{n}")));
+            let known = |l: &Link<Cl<B>>| l.file == file && l.tab == tab.id;
+            if let Some(i) = self.docs.iter().position(|d| d.link.as_ref().is_some_and(known)) {
+                self.current = i;
+                continue;
+            }
+            let name = full_name(sole, &found.title, &tab.title);
+            self.insert(name.clone(), tab.state.body(), now);
+            let d = &mut self.docs[0];
+            let mut link = Link::new(file.clone(), tab.id, name, sole, tab.state);
+            link.clean = Some(d.seen);
+            d.link = Some(link);
+        }
+        if !lines.is_empty() {
+            self.notice = Some(Notice { title: "Some things aren’t shown here".into(), lines });
+        }
+    }
+
+    // --- Действия пользователя ----------------------------------------------------------------------
+
+    pub(crate) fn has_google(&self) -> bool {
+        self.google.is_some()
+    }
+
+    /// Подключённый Диск, чьё дерево видно в боковой панели.
+    pub fn drive(&self) -> Option<&Drive> {
+        self.drive.as_ref()
+    }
+
+    /// Предлагать ли подключить Google. Пока вход открыт в браузере, об этом говорит строка внизу.
+    pub(crate) fn can_connect(&self) -> bool {
+        self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing())
+    }
+
+    fn keep_drive(&mut self) {
+        self.drive_dirty = true;
+        self.due = Some(0.0);
+    }
+
+    pub(crate) fn toggle(&mut self, folder: &str) {
+        if let Some(d) = &mut self.drive {
+            d.toggle(folder);
+            self.keep_drive();
+        }
+    }
+
+    pub(crate) fn refresh_drive(&mut self) {
+        if let Some(d) = &mut self.drive {
+            d.next = 0.0;
+        }
+    }
+
+    /// Скачивает файл из дерева. Покажет его, только если пользователь дождётся на том же документе.
+    pub(crate) fn fetch(&mut self, file: &str) {
+        let Some(g) = &mut self.google else { return };
+        self.wanted = Some((file.to_owned(), self.docs[self.current].id.clone()));
+        if !self.opening.iter().any(|f| f == file) {
+            self.opening.push(file.to_owned());
+            g.send::<B>(Job::Open { file: file.to_owned() });
+        }
+        self.reveal(file);
+    }
+
+    pub(crate) fn reveal(&mut self, file: &str) {
+        if let Some(d) = &mut self.drive {
+            d.reveal(file);
+            self.keep_drive();
+        }
+    }
+
+    pub(crate) fn is_wanted(&self, file: &str) -> bool {
+        self.wanted.as_ref().is_some_and(|(f, doc)| f == file && *doc == self.doc().id)
+    }
+
+    pub(crate) fn drive_trouble(&mut self) {
+        if let Some(e) = self.drive.as_ref().and_then(|d| d.trouble.as_ref()) {
+            self.notice = notice("Can’t list the files in Google", explain::<B, Cl<B>>(e));
+            self.refresh_drive();
+        }
+    }
+
+    /// Начинает то, для чего нужен вход.
+    pub(crate) fn wish(&mut self, wish: Wish) {
+        let Some(mut g) = self.google.take() else { return };
+        if g.has_client() {
+            match &wish {
+                // Возможно, вход уже есть. Если нет, `created` откроет его сам.
+                Wish::Upload(id) => {
+                    let id = id.clone();
+                    self.create(&mut g, &id);
+                }
+                Wish::Connect => g.sign_in::<B>(),
+            }
+        } else {
+            self.notice = notice("Google isn’t available", format!("This copy of {} was built without Google access.", g.app()));
+        }
+        self.google = Some(g);
+    }
+
+    pub(crate) fn sign_out(&mut self) {
+        let Some(g) = &mut self.google else { return };
+        g.cancel_sign_in();
+        g.send::<B>(Job::SignOut);
+        self.drive = None;
+        self.keep_drive();
+        for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
+            l.trouble = Some(Trouble::SignIn);
+        }
+    }
+
+    /// Документ остаётся на этом компьютере, файл в Google или iCloud больше не меняется.
+    pub(crate) fn unlink(&mut self, id: &str) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.link = None;
+            d.file = None;
+            d.dirty = true;
+            self.due = Some(0.0);
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, side: Side, t: f64, now: i64) {
+        self.resolve_file(side, t, now);
+        let i = self.current;
+        let Some(l) = &mut self.docs[i].link else { return };
+        l.asking = false;
+        if let Some((state, _)) = l.held.take() {
+            self.take_in(i, state, Some(side), t, now);
+            if let Some(l) = &mut self.docs[i].link {
+                l.pulled = None;
+                l.next = t;
+            }
+        }
+    }
+
+    pub(crate) fn postpone(&mut self) {
+        let i = self.current;
+        if let Some(l) = &mut self.docs[i].link {
+            l.asking = false;
+        }
+        self.postpone_file();
+    }
+
+    /// Столкновения, о которых сейчас спрашивает окно.
+    pub(crate) fn clash(&self) -> Option<&[String]> {
+        let l = self.doc().link.as_ref().filter(|l| l.asking)?;
+        l.held.as_ref().map(|(_, lines)| lines.as_slice())
+    }
+
+    pub(crate) fn is_ahead(&self, i: usize) -> bool {
+        let d = &self.docs[i];
+        d.link.as_ref().is_some_and(|l| l.clean != Some(d.seen))
+    }
+
+    /// Осталось ли что отправить или дождаться, пока приложение закрывается.
+    pub(crate) fn is_unsent(&self) -> bool {
+        self.is_file_unsent() || (0..self.docs.len()).any(|i| {
+            let l = self.docs[i].link.as_ref();
+            self.is_ahead(i) && l.is_some_and(|l| l.trouble.is_none() && l.fails == 0 && l.held.is_none())
+        })
+    }
+
+    /// Отправка без ожидания паузы: приложение закрывается.
+    pub(crate) fn hurry(&mut self) {
+        self.hurry_files();
+        for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
+            l.last_edit = f64::NEG_INFINITY;
+            l.first_edit = None;
+        }
+    }
+
+    pub(crate) fn status(&self) -> Option<Status> {
+        let calm = |text: String| Some(Status { text, bad: false, more: false });
+        let act = |text: &str, bad: bool| Some(Status { text: text.into(), bad, more: true });
+        if self.google.as_ref().is_some_and(Google::is_signing) {
+            return act("Finish in your browser. Cancel", false);
+        }
+        let d = self.doc();
+        if self.creating.contains(&d.id) {
+            return calm("Saving to Google…".into());
+        }
+        let Some(l) = &d.link else { return self.file_status() };
+        let ahead = self.is_ahead(self.current);
+        match &l.trouble {
+            _ if l.held.is_some() => act("Choose which changes to keep", true),
+            Some(Trouble::SignIn) => act("Sign in to Google again", true),
+            Some(Trouble::Offline) if ahead => act("Offline. Changes are kept here", false),
+            Some(Trouble::Offline) => act("Offline", false),
+            Some(Trouble::Missing) => act("Not found in Google", true),
+            Some(Trouble::Denied(_)) => act("Google denied access", true),
+            Some(Trouble::Refused(_)) => act("Changes weren’t accepted", true),
+            None if ahead => calm("Saving to Google…".into()),
+            None => calm(format!("Saved in {}", Cl::<B>::PRODUCT)),
+        }
+    }
+
+    pub(crate) fn status_press(&mut self) {
+        if let Some(g) = self.google.as_mut().filter(|g| g.is_signing()) {
+            return g.cancel_sign_in();
+        }
+        let i = self.current;
+        let Some(l) = &mut self.docs[i].link else { return self.file_status_press() };
+        if l.held.is_some() {
+            l.asking = true;
+            return;
+        }
+        let said = |e: ApiError| explain::<B, Cl<B>>(&e);
+        let (title, line) = match l.trouble.clone() {
+            Some(Trouble::SignIn) => return self.wish(Wish::Connect),
+            Some(Trouble::Offline) => {
+                ("You’re offline", "Keep working: changes are saved on this Mac and go to Google when the connection is back.".into())
+            }
+            Some(Trouble::Missing) => ("Not found in Google", said(ApiError::Missing)),
+            Some(Trouble::Denied(why)) => ("Google denied access", said(ApiError::Denied(why))),
+            Some(Trouble::Refused(why)) => ("Changes weren’t accepted", said(ApiError::Refused(why))),
+            None => return,
+        };
+        l.next = 0.0;
+        l.refused = None;
+        self.notice = notice(title, line);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    use rune::credentials::Credentials;
+    use rune::rune_json::Value;
+
+    use super::*;
+    use crate::google::drive::tests::listing;
+    use crate::google::{Api, Client, Edits, Hosts, Pulled, Tab};
+    use crate::library::Doc;
+    use crate::library::tests::{Note, Temp};
+
+    /// Google из одной таблицы в памяти: проверяем порядок действий, а не сами запросы.
+    #[derive(Default)]
+    struct Server {
+        files: BTreeMap<String, (String, String)>,
+        fail: BTreeMap<String, ApiError>,
+        pushes: BTreeMap<String, usize>,
+    }
+
+    static SERVER: LazyLock<Mutex<Server>> = LazyLock::new(Mutex::default);
+
+    fn server<T>(f: impl FnOnce(&mut Server) -> T) -> T {
+        f(&mut SERVER.lock().unwrap())
+    }
+
+    #[derive(Clone, PartialEq, Debug)]
+    pub(crate) struct Sky(String);
+
+    impl Cloud<Note> for Sky {
+        const MIME: &'static str = "text/plain";
+        const SCOPE: &'static str = "notes";
+        const PRODUCT: &'static str = "Google Notes";
+
+        fn save(&self) -> Value {
+            self.0.clone().into()
+        }
+        fn load(v: &Value) -> Option<Self> {
+            Some(Self(v.as_str()?.into()))
+        }
+        fn url(file: &str, _: &str) -> String {
+            file.into()
+        }
+        fn create(_: &Api, title: &str) -> Result<String, ApiError> {
+            let file = format!("new-{title}");
+            server(|s| s.files.insert(file.clone(), (title.into(), String::new())));
+            Ok(file)
+        }
+        fn open(_: &Api, file: &str) -> Result<Opened<Self>, ApiError> {
+            let (title, text) = server(|s| s.files.get(file).cloned()).ok_or(ApiError::Missing)?;
+            let tab = Tab { id: "0".into(), title: title.clone(), state: Self(text), notes: vec![] };
+            Ok(Opened { title, tabs: vec![tab] })
+        }
+        fn pull(api: &Api, file: &str, _: &str, have: &Self) -> Result<Pulled<Self>, ApiError> {
+            if let Some(e) = server(|s| s.fail.get(file).cloned()) {
+                return Err(e);
+            }
+            let o = Self::open(api, file)?;
+            Ok(Pulled { title: o.title, tab: String::new(), state: o.tabs.into_iter().next().map(|t| t.state).filter(|s| s != have) })
+        }
+        fn push(&self, _: &Api, file: &str, requests: Vec<Value>) -> Result<(), ApiError> {
+            server(|s| {
+                *s.pushes.entry(file.into()).or_default() += 1;
+                let (_, text) = s.files.get_mut(file).ok_or(ApiError::Missing)?;
+                *text = requests[0].as_str().unwrap().to_owned();
+                Ok(())
+            })
+        }
+        fn body(&self) -> Note {
+            Note(self.0.clone())
+        }
+        fn merge(&self, remote: &Self, body: &mut Note, side: Option<Side>) -> Result<(), Vec<String>> {
+            if body.0 == self.0 || side == Some(Side::Google) {
+                body.0.clone_from(&remote.0);
+            } else if remote.0 != self.0 && remote.0 != body.0 && side.is_none() {
+                return Err(vec![format!("{} / {}", body.0, remote.0)]);
+            }
+            Ok(())
+        }
+        fn edits(&self, _: &str, body: &mut Note, _: &mut bool) -> Option<Edits<Self>> {
+            (body.0 != self.0).then(|| Edits { requests: vec![body.0.clone().into()], after: Self(body.0.clone()) })
+        }
+    }
+
+    /// Полка с одним документом, связанным с файлом `file`.
+    fn linked(dir: &Temp, file: &str, text: &str) -> Library<Note> {
+        server(|s| s.files.insert(file.into(), ("Plan".into(), text.into())));
+        let mut lib = dir.open();
+        lib.docs.clear();
+        lib.docs.push(Doc::new("other", "Other", 0, Note("local".into())));
+        lib.current = 0;
+        connect(&mut lib);
+        let api = Api::new(Hosts::local(1), crate::google::Keys::new(Credentials::memory(), "Test"));
+        lib.admit(file.into(), Sky::open(&api, file).unwrap(), 1);
+        lib
+    }
+
+    fn connect(lib: &mut Library<Note>) {
+        let client = Client { id: "id".into(), secret: "secret".into() };
+        lib.google = Some(Google::with("Test", Some(client), Hosts::local(1), Credentials::memory()));
+    }
+
+    /// Крутит часы полки, пока не наступит `done`: ответы приходят из другого потока.
+    fn run(lib: &mut Library<Note>, t: &mut f64, done: impl Fn(&Library<Note>) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !done(lib) {
+            assert!(Instant::now() < limit, "не дождались, статус: {:?}", lib.status().map(|s| s.text));
+            *t += 0.05;
+            pass(lib, *t);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn pass(lib: &mut Library<Note>, t: f64) {
+        lib.notice(t, 7);
+        lib.advance(t, 7, &mut |_| Ok(()));
+    }
+
+    fn text(file: &str) -> String {
+        server(|s| s.files[file].1.clone())
+    }
+
+    fn says(lib: &Library<Note>, s: &str) -> bool {
+        lib.status().is_some_and(|x| x.text.starts_with(s))
+    }
+
+    #[test]
+    fn edits_go_to_google_after_a_pause_and_come_back_from_it() {
+        let dir = Temp::new("sync-both");
+        let mut lib = linked(&dir, "both", "one");
+        let mut t = 0.0;
+        assert!(says(&lib, "Saved in Google Notes"));
+        lib.doc_mut().0.push_str(" two");
+        pass(&mut lib, t);
+        assert!(says(&lib, "Saving"));
+        assert_eq!(text("both"), "one", "без паузы не отправляем");
+        run(&mut lib, &mut t, |l| says(l, "Saved"));
+        assert!(t >= IDLE, "{t}");
+        assert_eq!(text("both"), "one two");
+        server(|s| s.files.insert("both".into(), ("New plan".into(), "theirs!".into())));
+        run(&mut lib, &mut t, |l| l.doc().0 == "theirs!");
+        assert_eq!(lib.doc().title, "New plan");
+        assert_eq!(server(|s| s.pushes["both"]), 1, "чужую правку назад не отправляем");
+        // Со своим названием ничего не случилось: переименование ушло бы запросом к Drive.
+        assert!(says(&lib, "Saved"));
+    }
+
+    #[test]
+    fn unsent_edits_survive_a_restart() {
+        let dir = Temp::new("sync-restart");
+        let mut lib = linked(&dir, "restart", "one");
+        let mut t = 0.0;
+        server(|s| s.fail.insert("restart".into(), ApiError::Offline));
+        lib.doc_mut().0.push_str(" more");
+        run(&mut lib, &mut t, |l| says(l, "Offline. Changes"));
+        assert!(!lib.is_unsent(), "без сети закрытие не должно ждать");
+        lib.save_now(9);
+        drop(lib);
+        server(|s| s.fail.remove("restart"));
+        let mut lib = dir.open();
+        connect(&mut lib);
+        let mut t = 0.0;
+        let id = lib.docs.iter().position(|d| d.link.is_some()).unwrap();
+        // Документ с правками даже не открыт.
+        lib.current = 1 - id;
+        run(&mut lib, &mut t, |l| !l.is_ahead(id));
+        assert_eq!(text("restart"), "one more");
+    }
+
+    #[test]
+    fn a_clash_waits_for_an_answer() {
+        for (side, want) in [(Side::Mine, "one mine"), (Side::Google, "one google")] {
+            let file = format!("clash-{side:?}");
+            let dir = Temp::new(&file);
+            let mut lib = linked(&dir, &file, "one");
+            let mut t = 0.0;
+            lib.doc_mut().0.push_str(" mine");
+            server(|s| s.files.get_mut(&file).unwrap().1 = "one google".into());
+            run(&mut lib, &mut t, |l| l.clash().is_some());
+            assert_eq!(lib.clash().unwrap(), ["one mine / one google"]);
+            for _ in 0..200 {
+                t += 0.05;
+                pass(&mut lib, t);
+            }
+            assert_eq!(text(&file), "one google", "до ответа ничего не перезаписываем");
+            lib.resolve(side, t, 0);
+            run(&mut lib, &mut t, |l| says(l, "Saved"));
+            assert_eq!((text(&file).as_str(), lib.doc().0.as_str()), (want, want));
+        }
+    }
+
+    #[test]
+    fn a_new_file_gets_everything_from_the_document() {
+        let dir = Temp::new("sync-create");
+        let mut lib = dir.open();
+        connect(&mut lib);
+        lib.wish(Wish::Upload("a".into()));
+        let mut t = 0.0;
+        run(&mut lib, &mut t, |l| l.doc().link.is_some() && says(l, "Saved in"));
+        assert_eq!(text("new-First"), "one");
+        lib.unlink("a");
+        assert!(lib.status().is_none());
+    }
+
+    #[test]
+    fn a_build_without_google_says_so() {
+        let dir = Temp::new("sync-none");
+        let mut lib = dir.open();
+        lib.google = Some(Google::with("Test", None, Hosts::local(1), Credentials::memory()));
+        lib.wish(Wish::Connect);
+        assert_eq!(lib.notice.as_ref().unwrap().title, "Google isn’t available");
+        assert!(!lib.google.as_ref().unwrap().is_signing());
+    }
+
+    #[test]
+    fn files_from_the_tree_open_only_while_they_are_awaited() {
+        let dir = Temp::new("sync-tree");
+        let mut lib = linked(&dir, "tree-a", "one");
+        lib.save_now(1);
+        server(|s| s.files.insert("tree-b".into(), ("Second".into(), "two".into())));
+        let mut g = lib.google.take().unwrap();
+        lib.on_event(&mut g, Event::SignedIn, 0.0, 0, &mut |_| Ok(()));
+        let list = listing(&[("f", "root", true, true), ("tree-a", "f", false, true), ("tree-b", "f", false, true)]);
+        lib.on_event(&mut g, Event::Listed(Ok(list)), 0.0, 0, &mut |_| Ok(()));
+        lib.google = Some(g);
+        assert!(!lib.can_connect());
+        lib.fetch("tree-b");
+        lib.fetch("tree-b");
+        assert_eq!(lib.opening, ["tree-b"], "двойное нажатие не скачивает дважды");
+        assert!(lib.is_wanted("tree-b") && lib.drive().unwrap().is_open("f"));
+        let mut t = 0.0;
+        run(&mut lib, &mut t, |l| !l.arrived.is_empty());
+        assert!(lib.opening.is_empty());
+        lib.current = lib.position("other").unwrap();
+        assert!(!lib.is_wanted("tree-b"), "пока файл шёл, открыли другой документ");
+        lib.save_now(2);
+        assert_eq!(dir.open().drive().unwrap().account, "alex@example.com");
+        lib.sign_out();
+        lib.save_now(3);
+        assert!(lib.can_connect() && dir.open().drive().is_none());
+    }
+
+    #[test]
+    fn a_lost_file_keeps_its_copy_here() {
+        let dir = Temp::new("sync-lost");
+        let mut lib = linked(&dir, "lost", "one");
+        let mut t = 0.0;
+        server(|s| s.files.remove("lost"));
+        run(&mut lib, &mut t, |l| says(l, "Not found"));
+        assert_eq!(lib.doc().0, "one");
+        lib.status_press();
+        assert_eq!(lib.notice.as_ref().unwrap().title, "Not found in Google");
+    }
+}

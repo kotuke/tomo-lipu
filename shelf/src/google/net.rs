@@ -1,0 +1,287 @@
+//! Запросы к Google: адреса, ошибки и обновление ключа доступа.
+
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+use rune::rune_json::{self, Value};
+use ureq::http::{Method, Request};
+
+use super::auth::{Client, Keys};
+
+/// Больше такого ответа таблица или документ не дают, а память бережём.
+const LARGEST: u64 = 64 << 20;
+
+/// Почему запрос не удался.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiError {
+    /// Нет сети или сервер не ответил: правки ждут, запрос повторится.
+    Offline,
+    /// Слишком часто спрашиваем или у Google сбой. Тоже повторится.
+    Busy,
+    /// Вход больше не действует.
+    SignIn,
+    /// Файл удалён, или этот аккаунт его не видит.
+    Missing,
+    /// Смотреть можно, менять нельзя.
+    Denied(String),
+    /// Google не принял сам запрос: повторять его без изменений бесполезно.
+    Refused(String),
+}
+
+/// Адреса Google. Подменяются только для проверок и только на этот же компьютер.
+#[derive(Clone, Debug)]
+pub struct Hosts {
+    pub sheets: String,
+    pub docs: String,
+    pub drive: String,
+    pub consent: String,
+    pub token: String,
+    pub revoke: String,
+}
+
+impl Hosts {
+    pub fn google() -> Self {
+        Self {
+            sheets: "https://sheets.googleapis.com".into(),
+            docs: "https://docs.googleapis.com".into(),
+            drive: "https://www.googleapis.com".into(),
+            consent: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token: "https://oauth2.googleapis.com/token".into(),
+            revoke: "https://oauth2.googleapis.com/revoke".into(),
+        }
+    }
+
+    /// Поддельный Google на порту этого компьютера. Другой адрес увёл бы ключ доступа чужим.
+    pub fn local(port: u16) -> Self {
+        let root = format!("http://127.0.0.1:{port}");
+        Self {
+            sheets: root.clone(),
+            docs: root.clone(),
+            drive: root.clone(),
+            consent: format!("{root}/consent"),
+            token: format!("{root}/token"),
+            revoke: format!("{root}/revoke"),
+        }
+    }
+}
+
+pub(super) fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(60)))
+        .max_redirects(0)
+        .user_agent("shelf")
+        .build()
+        .new_agent()
+}
+
+struct Access {
+    token: String,
+    until: Instant,
+}
+
+/// Доступ к API от имени пользователя. Живёт в фоновом потоке.
+pub struct Api {
+    pub hosts: Hosts,
+    agent: ureq::Agent,
+    keys: Keys,
+    client: Option<Client>,
+    access: RefCell<Option<Access>>,
+}
+
+impl Api {
+    pub(crate) fn new(hosts: Hosts, keys: Keys) -> Self {
+        Self { hosts, agent: agent(), keys, client: None, access: RefCell::new(None) }
+    }
+
+    /// Доступ к поддельному Google на этом компьютере, для тестов.
+    #[doc(hidden)]
+    pub fn local(port: u16) -> Self {
+        let keys = Keys::new(rune::credentials::Credentials::memory(), "Test");
+        keys.write("refresh").expect("хранилище в памяти доступно");
+        let mut api = Self::new(Hosts::local(port), keys);
+        api.client(Client { id: "id".into(), secret: "secret".into() });
+        api
+    }
+
+    pub(super) fn client(&mut self, client: Client) {
+        self.client = Some(client);
+    }
+
+    /// После входа прежний ключ доступа мог принадлежать другому аккаунту.
+    pub(super) fn forget_access(&self) {
+        self.access.replace(None);
+    }
+
+    pub(super) fn sign_out(&self) {
+        self.forget_access();
+        if let Some(refresh) = self.keys.read() {
+            // Без сети отозвать доступ не выйдет, но на этом компьютере ключа всё равно не останется.
+            let _ = self.agent.post(&self.hosts.revoke).send_form([("token", refresh.as_str())]);
+        }
+        self.keys.delete();
+    }
+
+    fn access(&self) -> Result<String, ApiError> {
+        if let Some(a) = self.access.borrow().as_ref().filter(|a| a.until > Instant::now()) {
+            return Ok(a.token.clone());
+        }
+        let client = self.client.as_ref().ok_or(ApiError::SignIn)?;
+        let refresh = self.keys.read().ok_or(ApiError::SignIn)?;
+        let form = [
+            ("client_id", client.id.as_str()),
+            ("client_secret", client.secret.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ];
+        let (status, answer) = finish(self.agent.post(&self.hosts.token).send_form(form))?;
+        let token = match (status, answer.get("access_token").and_then(Value::as_str)) {
+            (200, Some(t)) => t.to_owned(),
+            // `invalid_grant`: доступ отозван или истёк. `invalid_client`: файл клиента заменили.
+            (400 | 401, _) => return Err(ApiError::SignIn),
+            _ => return Err(ApiError::Busy),
+        };
+        let lasts = answer.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
+        let until = Instant::now() + Duration::from_secs(lasts.saturating_sub(120));
+        self.access.replace(Some(Access { token: token.clone(), until }));
+        Ok(token)
+    }
+
+    pub fn get(&self, url: &str) -> Result<Value, ApiError> {
+        self.call(Method::GET, url, None)
+    }
+
+    pub fn post(&self, url: &str, body: &Value) -> Result<Value, ApiError> {
+        self.call(Method::POST, url, Some(body))
+    }
+
+    pub fn patch(&self, url: &str, body: &Value) -> Result<Value, ApiError> {
+        self.call(Method::PATCH, url, Some(body))
+    }
+
+    fn call(&self, method: Method, url: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+        let mut again = true;
+        loop {
+            let token = self.access()?;
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Content-Type", "application/json")
+                .body(body.map(Value::to_string).unwrap_or_default())
+                .map_err(|e| ApiError::Refused(e.to_string()))?;
+            let answer = if body.is_some() {
+                self.agent.run(request)
+            } else {
+                self.agent.run(request.map(|_| ()))
+            };
+            let (status, answer) = finish(answer)?;
+            // Ключ мог закончиться раньше срока: один раз берём новый.
+            if status == 401 && std::mem::take(&mut again) {
+                self.forget_access();
+                continue;
+            }
+            return check(status, answer);
+        }
+    }
+}
+
+type Answer = Result<ureq::http::Response<ureq::Body>, ureq::Error>;
+
+pub(super) fn finish(answer: Answer) -> Result<(u16, Value), ApiError> {
+    let mut answer = answer.map_err(|_| ApiError::Offline)?;
+    let status = answer.status().as_u16();
+    let text = answer.body_mut().with_config().limit(LARGEST).read_to_string().map_err(|_| ApiError::Offline)?;
+    Ok((status, rune_json::parse_owned(&text).unwrap_or(Value::Null)))
+}
+
+fn check(status: u16, answer: Value) -> Result<Value, ApiError> {
+    if (200..300).contains(&status) {
+        return Ok(answer);
+    }
+    let error = answer.get("error");
+    let text = |key: &str| error.and_then(|e| e.get(key)?.as_str()).unwrap_or_default().to_owned();
+    let said = text("message");
+    Err(match status {
+        401 => ApiError::SignIn,
+        404 => ApiError::Missing,
+        429 | 500..=599 => ApiError::Busy,
+        // Квоту Drive сообщает через 403, а не 429.
+        403 if said.to_lowercase().contains("rate limit") || said.to_lowercase().contains("quota") => ApiError::Busy,
+        403 => ApiError::Denied(said),
+        _ if said.is_empty() => ApiError::Refused(format!("Error {status}")),
+        _ => ApiError::Refused(said),
+    })
+}
+
+/// Кусок адреса или параметр запроса.
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+pub(super) fn unescape(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        let hex = |b: Option<u8>| char::from(b?).to_digit(16);
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => match (hex(bytes.next()), hex(bytes.next())) {
+                (Some(a), Some(b)) => out.push((a * 16 + b) as u8),
+                _ => out.push(b'%'),
+            },
+            b => out.push(b),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_key_is_renewed_once() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let api = Api::local(google.port);
+        let url = format!("{}/v4/spreadsheets/budget", api.hosts.sheets);
+        assert!(api.get(&url).is_ok());
+        google.lock(fake_google::Google::expire_access);
+        assert!(api.get(&url).is_ok());
+        google.lock(|g| g.fail = Some((503, "later".into())));
+        assert_eq!(api.get(&url), Err(ApiError::Busy));
+        api.sign_out();
+        assert_eq!(api.get(&url), Err(ApiError::SignIn));
+        assert_eq!(google.lock(|g| g.calls["revoke"]), 1);
+        assert_eq!(Api::local(1).get("http://127.0.0.1:1/x"), Err(ApiError::Offline));
+    }
+    use rune::rune_json::json;
+
+    #[test]
+    fn errors_say_what_to_do_next() {
+        let said = |m: &str| json!({ "error": { "message": m } });
+        assert_eq!(check(200, json!({ "a": 1 })).unwrap().get("a").and_then(Value::as_i64), Some(1));
+        assert_eq!(check(404, Value::Null), Err(ApiError::Missing));
+        assert_eq!(check(503, Value::Null), Err(ApiError::Busy));
+        assert_eq!(check(403, said("User Rate Limit Exceeded")), Err(ApiError::Busy));
+        assert_eq!(check(403, said("No permission")), Err(ApiError::Denied("No permission".into())));
+        assert_eq!(check(400, said("Bad range")), Err(ApiError::Refused("Bad range".into())));
+    }
+
+    #[test]
+    fn addresses_survive_escaping() {
+        let s = "http://127.0.0.1:80/?q=один+два&x=%";
+        assert_eq!(unescape(&escape(s)), s);
+        assert_eq!(unescape("a+b%2Cc%zz"), "a b,c%");
+    }
+}

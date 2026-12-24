@@ -1,0 +1,425 @@
+//! Сценарии ввода на настоящем рантайме Rune без окна: мышь и клавиши идут тем же путём.
+
+use rune::{AccessibilityLink, ClipboardContent, Env, Key, KeyEvent, Mods, Runtime};
+
+use shelf::ui::{SEARCH_FIELD, SIDEBAR, TITLE_FIELD, TITLEBAR};
+
+use crate::formula::Pos;
+use crate::state::*;
+
+const LEFT: f32 = SIDEBAR + GUTTER;
+const TOP: f32 = TITLEBAR + 33.0 + HEADER;
+
+struct Ui(Runtime<App>, AccessibilityLink);
+
+impl Ui {
+    fn new() -> Self {
+        let link = AccessibilityLink::new();
+        link.activate();
+        let mut ui = Self(crate::window().headless_runtime((1180.0, 696.0), Env::default()), link);
+        ui.settle();
+        let (from, to) = (ui.at("C2"), ui.at("C10"));
+        ui.drag(from, to);
+        ui
+    }
+
+    /// Кадр вместе с деревом доступности: в окне оно строится, как только его спросит VoiceOver
+    /// или автоматизация, и Rune уже падал именно там (см. профиль в `Cargo.toml`).
+    fn frame(&mut self) {
+        self.0.frame(1.0 / 60.0);
+        let _ = self.1.service(&mut self.0, "Sheet");
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..40 {
+            self.frame();
+        }
+    }
+
+    fn at(&self, cell: &str) -> (f32, f32) {
+        let p = Pos::parse(cell).unwrap();
+        let d = self.0.state.doc();
+        (LEFT + d.col_x(p.col) + d.widths[p.col] / 2.0, TOP + (p.row as f32 + 0.5) * ROW)
+    }
+
+    fn press(&mut self, (x, y): (f32, f32)) {
+        self.0.pointer_move(x, y);
+        self.0.pointer_down(x, y);
+        self.frame();
+        self.0.pointer_up(x, y);
+        self.frame();
+    }
+
+    fn click(&mut self, cell: &str) {
+        self.press(self.at(cell));
+        self.settle();
+    }
+
+    fn click_key(&mut self, key: &str) {
+        let at = self.0.find(key).unwrap_or_else(|| panic!("нет элемента {key}"));
+        self.press(at);
+        self.settle();
+    }
+
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        self.0.pointer_move(from.0, from.1);
+        self.0.pointer_down(from.0, from.1);
+        for i in 1..=8 {
+            let t = i as f32 / 8.0;
+            self.0.pointer_move(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            self.frame();
+        }
+        self.0.pointer_up(to.0, to.1);
+        self.settle();
+    }
+
+    fn key_mods(&mut self, key: Key, mods: Mods) {
+        self.0.key(KeyEvent { key, mods });
+        self.frame();
+        self.frame();
+    }
+
+    fn key(&mut self, key: Key) {
+        self.key_mods(key, Mods::default());
+    }
+
+    fn cmd(&mut self, c: char) {
+        self.key_mods(Key::Command(c), Mods { cmd: true, ..Mods::default() });
+    }
+
+    fn type_text(&mut self, s: &str) {
+        for c in s.chars() {
+            self.key(Key::Text(c.to_string()));
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        self.cmd('v');
+        for r in self.0.take_clipboard_read_requests() {
+            self.0.complete_clipboard_read(r.id, ClipboardContent::new(text));
+        }
+        self.settle();
+    }
+
+    fn shown(&self, cell: &str) -> String {
+        self.0.state.sheet().display(Pos::parse(cell).unwrap())
+    }
+
+    fn input(&self, cell: &str) -> String {
+        self.0.state.sheet().input(Pos::parse(cell).unwrap()).to_owned()
+    }
+
+    fn selection(&self) -> String {
+        self.0.state.selection().to_string()
+    }
+}
+
+#[test]
+fn typing_over_a_cell_recalculates_everything_that_depends_on_it() {
+    let mut ui = Ui::new();
+    ui.click("C2");
+    ui.type_text("2500");
+    assert_eq!(ui.shown("C2"), "$2,400.00", "до Enter значение не меняется");
+    ui.key(Key::Enter);
+    assert_eq!(ui.shown("C2"), "$2,500.00");
+    assert_eq!(ui.shown("D2"), "-$100.00");
+    assert_eq!(ui.shown("C11"), "$4,160.04");
+    assert_eq!(ui.shown("H4"), "$2,639.96");
+    assert_eq!(ui.shown("H6"), "3");
+    assert_eq!(ui.selection(), "C3");
+    // Клавиши снова у окна: следующий ввод попадает в новую ячейку.
+    ui.type_text("1");
+    ui.key(Key::Tab);
+    assert_eq!((ui.shown("C3").as_str(), ui.selection().as_str()), ("$1.00", "D3"));
+    ui.cmd('z');
+    ui.cmd('z');
+    assert_eq!(ui.shown("C11"), "$4,060.04");
+}
+
+#[test]
+fn double_click_edits_in_place_and_escape_cancels() {
+    let mut ui = Ui::new();
+    let at = ui.at("C3");
+    ui.press(at);
+    ui.press(at);
+    ui.settle();
+    assert_eq!(ui.0.state.editing.map(|e| e.place), Some(Place::Cell));
+    ui.type_text("9");
+    assert_eq!(ui.0.state.field.text, "$583.429", "курсор стоит в конце прежнего текста");
+    ui.key(Key::Escape);
+    assert_eq!((ui.shown("C3").as_str(), ui.0.state.editing), ("$583.42", None));
+}
+
+#[test]
+fn the_formula_bar_edits_the_active_cell() {
+    let mut ui = Ui::new();
+    ui.click("G8");
+    ui.click_key(BAR_FIELD);
+    ui.type_text("=max(C2:C10)*2");
+    ui.key(Key::Enter);
+    assert_eq!(ui.shown("G8"), "4800");
+    ui.click("G8");
+    assert_eq!(ui.0.state.field.text, "=max(C2:C10)*2");
+}
+
+#[test]
+fn clicking_another_cell_commits_the_edit() {
+    let mut ui = Ui::new();
+    ui.click("G9");
+    ui.type_text("hello");
+    ui.click("B2");
+    assert_eq!((ui.input("G9").as_str(), ui.selection().as_str()), ("hello", "B2"));
+    assert!(ui.0.state.editing.is_none());
+}
+
+#[test]
+fn dragging_selects_and_the_handle_fills() {
+    let mut ui = Ui::new();
+    let (from, to) = (ui.at("D2"), ui.at("E4"));
+    ui.drag(from, to);
+    assert_eq!(ui.selection(), "D2:E4");
+    ui.click("D11");
+    let handle = ui.0.find("fill-handle").expect("маркер виден у выделения");
+    let to = ui.at("D13");
+    ui.drag(handle, (handle.0, to.1));
+    assert_eq!((ui.input("D12"), ui.input("D13")), ("=B12-C12".into(), "=B13-C13".into()));
+    assert_eq!(ui.selection(), "D11:D13");
+}
+
+#[test]
+fn copy_and_paste_shift_formulas_and_accept_foreign_tables() {
+    let mut ui = Ui::new();
+    ui.click("D2");
+    ui.cmd('c');
+    ui.click("D14");
+    ui.paste("$0.00");
+    assert_eq!(ui.input("D14"), "=B14-C14");
+    ui.click("C11");
+    ui.cmd('x');
+    ui.click("G15");
+    ui.paste("$4,060.04");
+    assert_eq!((ui.input("C11"), ui.input("G15")), (String::new(), "=SUM(C2:C10)".into()));
+    ui.click("A20");
+    ui.paste("x\t$5\ny\t$7\n");
+    assert_eq!((ui.shown("B21").as_str(), ui.selection().as_str()), ("$7.00", "A20:B21"));
+}
+
+#[test]
+fn toolbar_formats_the_selection_and_sums_a_column() {
+    let mut ui = Ui::new();
+    ui.click_key("bold");
+    ui.click_key("menu-format");
+    ui.click_key("item-Number");
+    assert_eq!(ui.shown("C2"), "2,400.00");
+    assert!(ui.0.state.sheet().style(Pos::new(9, 2)).bold);
+    assert_eq!(ui.0.state.menu, None);
+    ui.click("H8");
+    ui.type_text("4");
+    ui.key(Key::Enter);
+    ui.type_text("5");
+    ui.key(Key::Enter);
+    ui.click_key("sum");
+    assert_eq!(ui.0.state.field.text, "=SUM(H8:H9)");
+    ui.key(Key::Enter);
+    assert_eq!(ui.shown("H10"), "9");
+}
+
+#[test]
+fn keyboard_moves_scroll_the_grid_and_clear_cells() {
+    let mut ui = Ui::new();
+    ui.click("A1");
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    ui.key_mods(Key::Down, cmd);
+    assert_eq!(ui.selection(), "A11", "⌘↓ останавливается на краю данных");
+    ui.key_mods(Key::Down, cmd);
+    ui.settle();
+    assert_eq!(ui.selection(), "A1000");
+    let (_, y) = ui.0.scroll_offset_f64(GRID).unwrap();
+    assert!(y > 25_000.0, "сетка прокрутилась к выделению: {y}");
+    ui.key_mods(Key::Up, cmd);
+    ui.key(Key::Delete);
+    assert_eq!(ui.shown("A11"), "");
+}
+
+#[test]
+fn sheets_switch_search_and_appear() {
+    let mut ui = Ui::new();
+    ui.click_key("doc-mortgage-calculator");
+    assert_eq!(ui.shown("B6"), "$2,561.38");
+    ui.click_key("new-doc");
+    ui.type_text("=1/3");
+    ui.key(Key::Enter);
+    assert_eq!((ui.0.state.doc().title.as_str(), ui.shown("A1").as_str()), ("Untitled", "0.3333333333"));
+    ui.click_key(SEARCH_FIELD);
+    ui.type_text("sintra");
+    ui.settle();
+    assert!(ui.0.find("doc-lisbon-in-april").is_some());
+    assert!(ui.0.find("doc-monthly-budget").is_none());
+    assert_eq!(ui.input("A2"), "", "текст поиска не попадает в ячейки");
+}
+
+#[test]
+fn a_column_edge_drag_resizes_it() {
+    let mut ui = Ui::new();
+    let x = LEFT + 132.0 - 3.0;
+    let y = TOP - HEADER / 2.0;
+    ui.drag((x, y), (x + 40.0, y));
+    assert_eq!(ui.0.state.doc().widths[0], 172.0);
+    assert_eq!(ui.selection(), "C2:C10", "изменение ширины не трогает выделение");
+}
+
+#[test]
+fn moving_focus_to_search_keeps_both_the_edit_and_the_focus() {
+    let mut ui = Ui::new();
+    ui.click("G9");
+    ui.type_text("note");
+    ui.click_key(SEARCH_FIELD);
+    ui.type_text("lis");
+    assert_eq!(ui.input("G9"), "note");
+    assert_eq!(ui.0.state.library.search.text, "lis");
+}
+
+#[test]
+fn a_long_session_keeps_the_accessibility_tree_consistent() {
+    let mut ui = Ui::new();
+    for (dx, dy) in [(-300.0, -900.0), (0.0, -4000.0), (300.0, 9000.0)] {
+        ui.0.wheel_xy(800.0, 400.0, dx, dy);
+        ui.settle();
+    }
+    let at = ui.at("C3");
+    ui.press(at);
+    ui.press(at);
+    ui.type_text("1");
+    ui.key(Key::Enter);
+    ui.cmd('z');
+    ui.click("H9");
+    ui.type_text("=SUM(C2:C4)");
+    ui.key(Key::Enter);
+    let (from, to) = (ui.at("B2"), ui.at("D4"));
+    ui.drag(from, to);
+    for menu in ["menu-format", "menu-color", "menu-more", "menu-fill"] {
+        ui.click_key(menu);
+        ui.key(Key::Escape);
+        assert_eq!(ui.0.state.menu, None);
+    }
+    ui.click_key("menu-fill");
+    ui.click_key("item-Yellow");
+    assert_eq!(ui.0.state.sheet().style(Pos::new(3, 3)).fill, Some(0xFDF3D0));
+    ui.click_key("hide-sidebar");
+    ui.click_key("show-sidebar");
+    ui.click_key("doc-reading-list");
+    ui.click("A30");
+    ui.key(Key::PageDown);
+    ui.settle();
+    assert_eq!(ui.0.state.sheet().style(Pos::new(0, 0)).fill, Some(0xF1F1F3));
+}
+
+#[test]
+fn a_sheet_goes_out_to_a_file_and_comes_back_by_drop() {
+    let dir = std::env::temp_dir().join(format!("leko-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Out.xlsx");
+    let mut ui = Ui::new();
+    ui.click_key("menu-more");
+    ui.click_key("item-Export…");
+    let (_, options) = ui.0.file_dialog().expect("открылся диалог сохранения");
+    assert_eq!(options.file_name.as_deref(), Some("Monthly Budget.xlsx"));
+    // Пока диалог открыт, правка идёт дальше, а сохраняется документ, для которого его открыли.
+    ui.click_key("new-doc");
+    ui.0.resolve_file_dialog(Some(file.clone())).unwrap();
+    ui.settle();
+    assert!(file.exists() && ui.0.state.library.notice.is_none());
+
+    let docs = ui.0.state.library.docs.len();
+    ui.0.drag_files(vec![file.clone()], Some((700.0, 400.0)));
+    ui.settle();
+    assert!(ui.0.state.library.dropping);
+    ui.0.drop_files(vec![file], Some((700.0, 400.0)));
+    ui.settle();
+    let lib = &ui.0.state.library;
+    assert_eq!((lib.docs.len(), lib.current, lib.dropping), (docs + 1, 0, false));
+    assert_eq!(lib.doc().title, "Out");
+    assert_eq!((ui.shown("A1"), ui.input("D2")), ("Category".into(), "=B2-C2".into()));
+
+    ui.0.drop_files(vec![dir.join("photo.png")], Some((700.0, 400.0)));
+    ui.settle();
+    assert_eq!(ui.0.state.library.notice.as_ref().unwrap().lines, ["Leko opens .xlsx files."]);
+    ui.click_key("close-notice");
+    assert!(ui.0.state.library.notice.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn renaming_and_deleting_a_sheet() {
+    let mut ui = Ui::new();
+    ui.click_key("title");
+    ui.type_text("Home");
+    ui.key(Key::Escape);
+    ui.settle();
+    assert_eq!(ui.0.state.doc().title, "Monthly Budget");
+    ui.click_key("title");
+    ui.type_text("Home");
+    assert!(ui.0.find(TITLE_FIELD).is_some());
+    ui.click("B2");
+    assert_eq!((ui.0.state.doc().title.as_str(), ui.selection().as_str()), ("Home", "B2"));
+    ui.click_key("menu-more");
+    ui.click_key("item-Move to Trash…");
+    ui.click_key("cancel-delete");
+    assert_eq!(ui.0.state.library.docs.len(), 4);
+    ui.click_key("menu-more");
+    ui.click_key("item-Move to Trash…");
+    ui.click_key("confirm-delete");
+    assert_eq!((ui.0.state.library.docs.len(), ui.0.state.doc().title.as_str()), (3, "Lisbon in April"));
+    assert_eq!(ui.selection(), "A1");
+}
+
+#[test]
+fn a_right_click_in_the_list_acts_on_that_sheet() {
+    let mut ui = Ui::new();
+    let menu = |ui: &mut Ui, doc: &str| {
+        let (x, y) = ui.0.find(doc).unwrap();
+        ui.0.pointer_move(x, y);
+        ui.0.secondary_down(x, y);
+        ui.frame();
+        ui.0.secondary_up(x, y);
+        ui.settle();
+    };
+    let title = |ui: &Ui| ui.0.state.doc().title.clone();
+
+    menu(&mut ui, "doc-reading-list");
+    for id in ["rename", "export", "delete"] {
+        assert!(ui.0.popup_menu().unwrap().find(id).is_some(), "{id}");
+    }
+    assert_eq!(ui.0.state.library.menu_for.as_deref(), Some("reading-list"));
+    ui.0.resolve_popup(None).unwrap();
+    ui.settle();
+    assert_eq!((ui.0.state.library.menu_for.as_deref(), title(&ui).as_str()), (None, "Monthly Budget"));
+
+    // Удаление не открывает документ и не трогает тот, что открыт.
+    menu(&mut ui, "doc-reading-list");
+    ui.0.resolve_popup(Some("delete")).unwrap();
+    ui.settle();
+    ui.click_key("confirm-delete");
+    assert!(ui.0.find("doc-reading-list").is_none());
+    assert_eq!((ui.0.state.library.docs.len(), title(&ui).as_str()), (3, "Monthly Budget"));
+
+    // Начатое название остаётся у своего документа, а не у того, что открылся следом.
+    ui.click_key("title");
+    ui.type_text("Home");
+    menu(&mut ui, "doc-lisbon-in-april");
+    ui.0.resolve_popup(Some("rename")).unwrap();
+    ui.settle();
+    ui.type_text("Trip");
+    ui.key(Key::Enter);
+    let titles: Vec<_> = ui.0.state.library.docs.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(titles, ["Home", "Trip", "Mortgage Calculator"]);
+    assert_eq!(title(&ui), "Trip");
+
+    ui.click_key("title");
+    ui.type_text("Lisbon");
+    // Так срабатывает ⌘N: сочетания из строки меню macOS обрабатывает мимо окна.
+    ui.0.update(shelf::Shell::new_doc);
+    ui.settle();
+    let titles: Vec<_> = ui.0.state.library.docs.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(titles, ["Untitled", "Home", "Lisbon", "Mortgage Calculator"]);
+}

@@ -1,0 +1,10 @@
+[package]
+name = "fake-google"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-base64.workspace = true
+rune-sha.workspace = true

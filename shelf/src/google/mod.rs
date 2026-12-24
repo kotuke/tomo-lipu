@@ -1,0 +1,534 @@
+//! Документы, которые живут в Google: вход, фоновый поток с запросами и состояние каждой связи.
+//!
+//! Рядом с документом лежит `base`: каким его в последний раз видели в Google. Неотправленные
+//! правки это всегда разница между документом и `base`, поэтому отдельной очереди нет,
+//! и правки, сделанные без сети, переживают перезапуск.
+
+mod auth;
+pub(crate) mod drive;
+mod net;
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
+
+use rune::credentials::Credentials;
+use rune::rune_json::{Value, json};
+
+pub use auth::Client;
+use auth::Ask;
+pub(crate) use auth::Keys;
+pub(crate) use drive::{Drive, Listing};
+pub use net::{Api, ApiError, Hosts, escape};
+
+/// Пауза в работе, после которой правки уходят в Google.
+pub(crate) const IDLE: f64 = 1.5;
+/// Дольше этого непрерывная работа без отправки не идёт.
+pub(crate) const LONGEST: f64 = 10.0;
+/// Как часто проверяем чужие правки, пока что-то меняется, и когда давно тихо.
+const POLL: f64 = 5.0;
+const POLL_QUIET: f64 = 20.0;
+const QUIET_AFTER: f64 = 180.0;
+
+const CLIENT_FILE: &str = "google-client.json";
+
+/// Лист или вкладка файла Google.
+pub struct Tab<C> {
+    pub id: String,
+    pub title: String,
+    pub state: C,
+    /// Чего приложение не покажет.
+    pub notes: Vec<String>,
+}
+
+pub struct Opened<C> {
+    pub title: String,
+    pub tabs: Vec<Tab<C>>,
+}
+
+pub struct Pulled<C> {
+    /// Название файла и его вкладки.
+    pub title: String,
+    pub tab: String,
+    /// `None`, если с прошлого раза ничего не изменилось.
+    pub state: Option<C>,
+}
+
+/// Название документа: у файла с одной вкладкой её имя ничего не говорит.
+pub(crate) fn full_name(sole: bool, file: &str, tab: &str) -> String {
+    if sole { file.to_owned() } else { format!("{file} – {tab}") }
+}
+
+/// Чья версия побеждает там, где правки столкнулись.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Mine,
+    Google,
+}
+
+pub struct Edits<C> {
+    pub requests: Vec<Value>,
+    /// Каким файл станет, когда Google примет правки.
+    pub after: C,
+}
+
+/// Состояние файла в Google и всё, что приложение умеет с ним делать. `B` это документ.
+pub trait Cloud<B>: Clone + PartialEq + Send + Sized + 'static {
+    const MIME: &'static str;
+    /// Доступ, с которым можно читать и менять такие документы.
+    const SCOPE: &'static str;
+    /// «Google Sheets», «Google Docs».
+    const PRODUCT: &'static str;
+
+    fn save(&self) -> Value;
+    fn load(v: &Value) -> Option<Self>;
+    fn url(file: &str, tab: &str) -> String;
+
+    // В фоновом потоке.
+    fn create(api: &Api, title: &str) -> Result<String, ApiError>;
+    fn open(api: &Api, file: &str) -> Result<Opened<Self>, ApiError>;
+    fn pull(api: &Api, file: &str, tab: &str, have: &Self) -> Result<Pulled<Self>, ApiError>;
+    fn push(&self, api: &Api, file: &str, requests: Vec<Value>) -> Result<(), ApiError>;
+
+    // В потоке окна.
+    fn body(&self) -> B;
+    /// Дополняет документ, прочитанный с диска, тем, что хранится только здесь.
+    fn attach(&self, _: &mut B) {}
+    /// Сейчас документ менять нельзя: идёт ввод.
+    fn is_busy(_: &B) -> bool {
+        false
+    }
+    /// Переносит чужие правки в документ. `self` это прежнее состояние, общее для обеих сторон.
+    /// `Err` перечисляет столкновения; документ тогда не меняется.
+    fn merge(&self, remote: &Self, body: &mut B, side: Option<Side>) -> Result<(), Vec<String>>;
+    /// Что отправить. Правки, которых Google не принял бы, из документа убирает и ставит `put_back`,
+    /// если вернул на место то, что удалить нельзя.
+    fn edits(&self, tab: &str, body: &mut B, put_back: &mut bool) -> Option<Edits<Self>>;
+}
+
+/// Для документов, которых в Google не бывает.
+#[derive(Clone, PartialEq)]
+pub enum Local {}
+
+impl<B> Cloud<B> for Local {
+    const MIME: &'static str = "";
+    const SCOPE: &'static str = "";
+    const PRODUCT: &'static str = "";
+
+    fn save(&self) -> Value {
+        match *self {}
+    }
+
+    fn load(_: &Value) -> Option<Self> {
+        None
+    }
+
+    fn url(_: &str, _: &str) -> String {
+        String::new()
+    }
+
+    fn create(_: &Api, _: &str) -> Result<String, ApiError> {
+        Err(ApiError::Missing)
+    }
+
+    fn open(_: &Api, _: &str) -> Result<Opened<Self>, ApiError> {
+        Err(ApiError::Missing)
+    }
+
+    fn pull(_: &Api, _: &str, _: &str, have: &Self) -> Result<Pulled<Self>, ApiError> {
+        match *have {}
+    }
+
+    fn push(&self, _: &Api, _: &str, _: Vec<Value>) -> Result<(), ApiError> {
+        match *self {}
+    }
+
+    fn body(&self) -> B {
+        match *self {}
+    }
+
+    fn merge(&self, _: &Self, _: &mut B, _: Option<Side>) -> Result<(), Vec<String>> {
+        match *self {}
+    }
+
+    fn edits(&self, _: &str, _: &mut B, _: &mut bool) -> Option<Edits<Self>> {
+        match *self {}
+    }
+}
+
+/// Почему связь сейчас не работает.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    SignIn,
+    Offline,
+    Missing,
+    Denied(String),
+    Refused(String),
+}
+
+pub struct Link<C> {
+    pub file: String,
+    pub tab: String,
+    /// Название документа в Google, каким его видели в последний раз.
+    pub(crate) name: String,
+    /// В файле одна вкладка: тогда название документа и файла это одно и то же.
+    pub(crate) sole: bool,
+    pub(crate) base: C,
+    pub(crate) busy: bool,
+    pub(crate) trouble: Option<Trouble>,
+    /// Когда в последний раз видели, что в Google.
+    pub(crate) pulled: Option<f64>,
+    /// Сколько раз подряд Google не принял правки.
+    pub(crate) refusals: u32,
+    /// Версия документа, в которой правок для Google нет.
+    pub(crate) clean: Option<u64>,
+    /// Google отказался принять правки этой версии: ждём следующей.
+    pub(crate) refused: Option<u64>,
+    /// Новое состояние, которое ждёт выбора пользователя, и список столкновений.
+    pub(crate) held: Option<(C, Vec<String>)>,
+    /// Вопрос о столкновении сейчас на экране.
+    pub(crate) asking: bool,
+    pub(crate) next: f64,
+    pub(crate) fails: i32,
+    pub(crate) first_edit: Option<f64>,
+    pub(crate) last_edit: f64,
+    /// Когда документ в последний раз менялся с любой стороны.
+    pub(crate) active: f64,
+}
+
+impl<C> Link<C> {
+    pub(crate) fn new(file: String, tab: String, name: String, sole: bool, base: C) -> Self {
+        Self {
+            file,
+            tab,
+            name,
+            sole,
+            base,
+            busy: false,
+            trouble: None,
+            pulled: None,
+            refusals: 0,
+            clean: None,
+            refused: None,
+            held: None,
+            asking: false,
+            next: 0.0,
+            fails: 0,
+            first_edit: None,
+            last_edit: 0.0,
+            active: 0.0,
+        }
+    }
+
+    pub(crate) fn save<B>(&self) -> Value
+    where
+        C: Cloud<B>,
+    {
+        json!({
+            "file": self.file.clone(),
+            "tab": self.tab.clone(),
+            "name": self.name.clone(),
+            "sole": self.sole,
+            "base": self.base.save(),
+        })
+    }
+
+    pub(crate) fn load<B>(v: &Value) -> Option<Self>
+    where
+        C: Cloud<B>,
+    {
+        let text = |key: &str| Some(v.get(key)?.as_str()?.to_owned());
+        let base = C::load(v.get("base")?)?;
+        Some(Self::new(text("file")?, text("tab")?, text("name")?, v.get("sole")?.as_bool()?, base))
+    }
+
+    pub(crate) fn pause(&self, t: f64) -> f64 {
+        if t - self.active > QUIET_AFTER { POLL_QUIET } else { POLL }
+    }
+
+    /// Запоминает неудачу и назначает повтор: через 2, 4, 8… секунд, но не реже раза в минуту.
+    pub(crate) fn fail(&mut self, e: ApiError, t: f64) {
+        self.fails = (self.fails + 1).min(6);
+        let soon = f64::from(2_i32.pow(self.fails as u32)).min(60.0);
+        let (trouble, wait) = match e {
+            ApiError::Offline => (Some(Trouble::Offline), soon),
+            ApiError::Busy => (self.trouble.take(), soon),
+            ApiError::SignIn => (Some(Trouble::SignIn), f64::INFINITY),
+            ApiError::Missing => (Some(Trouble::Missing), 60.0),
+            ApiError::Denied(why) => (Some(Trouble::Denied(why)), 60.0),
+            ApiError::Refused(why) => (Some(Trouble::Refused(why)), 30.0),
+        };
+        self.trouble = trouble;
+        self.next = t + wait;
+    }
+}
+
+/// Строка внизу боковой панели.
+pub struct Status {
+    pub text: String,
+    pub bad: bool,
+    /// Есть что рассказать или сделать по нажатию.
+    pub more: bool,
+}
+
+pub(crate) enum Job<C> {
+    SignedIn,
+    SignOut,
+    List,
+    Open { file: String },
+    Create { doc: String, title: String },
+    Pull { doc: String, file: String, tab: String, have: C },
+    Push { doc: String, file: String, tab: String, base: C, edits: Edits<C> },
+    Rename { doc: String, file: String, title: String },
+}
+
+pub(crate) enum Event<C> {
+    Browse(String),
+    SignedIn,
+    SignInFailed(String),
+    Listed(Result<Listing, ApiError>),
+    Opened { file: String, found: Result<Opened<C>, ApiError> },
+    Created { doc: String, made: Result<(String, Opened<C>), ApiError> },
+    Pulled { doc: String, got: Result<Pulled<C>, ApiError> },
+    /// `fresh` это файл уже после правок. Его может не быть, если связь пропала сразу после отправки.
+    Pushed { doc: String, after: C, done: Result<Option<Pulled<C>>, ApiError> },
+    Renamed { doc: String, title: String, done: Result<(), ApiError> },
+}
+
+/// Что сделать, когда пользователь войдёт.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Wish {
+    /// Создать в Google файл для этого документа.
+    Upload(String),
+    Connect,
+}
+
+/// Вход и фоновый поток. Поток запускается, когда впервые понадобится.
+pub(crate) struct Google<C> {
+    app: &'static str,
+    hosts: Hosts,
+    keys: Keys,
+    client: Option<Client>,
+    jobs: Option<Sender<Job<C>>>,
+    sender: Sender<Event<C>>,
+    events: Receiver<Event<C>>,
+    /// Сколько ответов ещё придёт.
+    pending: usize,
+    /// Флаг, который прерывает начатый вход.
+    signing: Option<Arc<AtomicBool>>,
+    pub wish: Option<Wish>,
+}
+
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Как фоновому потоку разбудить окно, когда пришёл ответ.
+pub(crate) fn wake_with(f: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(f));
+}
+
+pub(crate) fn wake() {
+    if let Some(wake) = WAKE.get() {
+        wake();
+    }
+}
+
+fn tell<C>(to: &Sender<Event<C>>, e: Event<C>) -> bool {
+    let sent = to.send(e).is_ok();
+    wake();
+    sent
+}
+
+/// Приложение для Google одно на всех пользователей, его кладёт в бандл `bundle.sh`. Скрытым его
+/// `client_secret` не считается: у программ на чужом компьютере Google на это и не рассчитывает.
+fn built_in(exe: &Path) -> Option<Client> {
+    let file = exe.parent()?.parent()?.join("Resources").join(CLIENT_FILE);
+    Client::parse(&fs::read_to_string(file).ok()?).ok()
+}
+
+impl<C> Google<C> {
+    /// `SHELF_GOOGLE_PORT` подменяет Google поддельным на этом же компьютере.
+    pub fn new(app: &'static str) -> Self {
+        let port = std::env::var("SHELF_GOOGLE_PORT").ok().and_then(|p| p.parse().ok());
+        match port {
+            // Ключу от поддельного Google нечего делать в «Связке ключей» пользователя.
+            Some(port) => {
+                Self::local(app, port)
+            }
+            None => Self::with(app, std::env::current_exe().ok().and_then(|exe| built_in(&exe)), Hosts::google(), Credentials::system()),
+        }
+    }
+
+    /// Поддельный Google, в который уже вошли: проверки не должны открывать браузер.
+    pub fn local(app: &'static str, port: u16) -> Self {
+        let client = Client { id: "id".into(), secret: "secret".into() };
+        let g = Self::with(app, Some(client), Hosts::local(port), Credentials::memory());
+        g.keys.write("refresh").expect("хранилище в памяти доступно");
+        g
+    }
+
+    pub fn with(app: &'static str, client: Option<Client>, hosts: Hosts, store: Credentials) -> Self {
+        let (sender, events) = channel();
+        Self {
+            app,
+            hosts,
+            keys: Keys::new(store, app),
+            client,
+            jobs: None,
+            sender,
+            events,
+            pending: 0,
+            signing: None,
+            wish: None,
+        }
+    }
+
+    pub fn app(&self) -> &'static str {
+        self.app
+    }
+
+    /// Без этого файла приложение собрали не для работы с Google.
+    pub fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
+    pub fn next_event(&mut self) -> Option<Event<C>> {
+        let e = self.events.try_recv().ok()?;
+        if !matches!(e, Event::Browse(_) | Event::SignedIn | Event::SignInFailed(_)) {
+            self.pending = self.pending.saturating_sub(1);
+        }
+        Some(e)
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.pending > 0 || self.is_signing()
+    }
+
+    pub fn is_signing(&self) -> bool {
+        self.signing.is_some()
+    }
+
+    pub fn signed(&mut self) {
+        self.signing = None;
+    }
+}
+
+impl<C: Send + 'static> Google<C> {
+    /// Показывает страницу входа в браузере. Прежняя незаконченная попытка отменяется.
+    pub fn sign_in<B>(&mut self)
+    where
+        C: Cloud<B>,
+    {
+        let Some(client) = self.client.clone() else { return };
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(old) = self.signing.replace(stop.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+        let ask = Ask {
+            hosts: self.hosts.clone(),
+            client,
+            keys: self.keys.clone(),
+            app: self.app,
+            scope: C::SCOPE,
+        };
+        let to = self.sender.clone();
+        std::thread::spawn(move || {
+            let browse = to.clone();
+            let done = auth::sign_in(&ask, &stop, move |url| {
+                tell(&browse, Event::Browse(url));
+            });
+            match done {
+                Some(Ok(())) => tell(&to, Event::SignedIn),
+                Some(Err(why)) => tell(&to, Event::SignInFailed(why)),
+                None => false,
+            };
+        });
+    }
+
+    pub fn cancel_sign_in(&mut self) {
+        if let Some(stop) = self.signing.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.wish = None;
+    }
+
+    pub fn send<B: 'static>(&mut self, job: Job<C>)
+    where
+        C: Cloud<B>,
+    {
+        let jobs = self.jobs.get_or_insert_with(|| {
+            let (jobs, work) = channel();
+            let mut api = Api::new(self.hosts.clone(), self.keys.clone());
+            if let Some(c) = &self.client {
+                api.client(c.clone());
+            }
+            let to = self.sender.clone();
+            std::thread::spawn(move || {
+                // Поток заканчивается вместе с полкой: у канала не остаётся отправителя.
+                while let Ok(job) = work.recv() {
+                    if let Some(e) = run::<B, C>(&mut api, job)
+                        && !tell(&to, e)
+                    {
+                        break;
+                    }
+                }
+            });
+            jobs
+        });
+        let answers = !matches!(job, Job::SignedIn | Job::SignOut);
+        if jobs.send(job).is_ok() && answers {
+            self.pending += 1;
+        }
+    }
+}
+
+fn run<B, C: Cloud<B>>(api: &mut Api, job: Job<C>) -> Option<Event<C>> {
+    Some(match job {
+        Job::SignedIn => {
+            api.forget_access();
+            return None;
+        }
+        Job::SignOut => {
+            api.sign_out();
+            return None;
+        }
+        Job::List => Event::Listed(drive::list(api, C::MIME)),
+        Job::Open { file } => {
+            let found = C::open(api, &file);
+            Event::Opened { file, found }
+        }
+        Job::Create { doc, title } => {
+            let made = C::create(api, &title).and_then(|file| Ok((file.clone(), C::open(api, &file)?)));
+            Event::Created { doc, made }
+        }
+        Job::Pull { doc, file, tab, have } => Event::Pulled { got: C::pull(api, &file, &tab, &have), doc },
+        Job::Push { doc, file, tab, base, edits } => {
+            let Edits { requests, after } = edits;
+            let done = base.push(api, &file, requests).map(|()| C::pull(api, &file, &tab, &after).ok());
+            Event::Pushed { doc, after, done }
+        }
+        Job::Rename { doc, file, title } => {
+            let url = format!("{}/drive/v3/files/{}?fields=id", api.hosts.drive, escape(&file));
+            let done = api.patch(&url, &json!({ "name": title.clone() })).map(|_| ());
+            Event::Renamed { doc, title, done }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::tests::Temp;
+
+    #[test]
+    fn the_client_comes_from_the_bundle() {
+        let app = Temp::new("bundle");
+        let exe = app.0.join("Contents/MacOS/Leko");
+        assert!(built_in(&exe).is_none());
+        fs::create_dir_all(app.0.join("Contents/Resources")).unwrap();
+        let text = r#"{"installed":{"client_id":"i","client_secret":"s"}}"#;
+        fs::write(app.0.join("Contents/Resources").join(CLIENT_FILE), text).unwrap();
+        assert_eq!(built_in(&exe).unwrap().id, "i");
+    }
+}

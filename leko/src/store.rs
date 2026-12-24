@@ -1,0 +1,221 @@
+//! Как лист записывается в файл.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use rune::rune_json::{Value, json};
+use shelf::{Body, Foreign, Imported};
+
+use crate::format::Format;
+use crate::formula::{COLS, Pos, ROWS};
+use crate::sheets::Grid;
+use crate::sheet::{Alert, HAlign, Sheet, Style};
+use crate::state::{Book, MIN_COL};
+use crate::xlsx;
+
+impl Body for Book {
+    type Cloud = Grid;
+
+    fn revision(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.sheet.revision().hash(&mut h);
+        self.widths.map(f32::to_bits).hash(&mut h);
+        h.finish()
+    }
+
+    fn save(&self) -> Value {
+        let widths: Vec<Value> = self.widths.iter().map(|w| f64::from(*w).into()).collect();
+        let cells: Vec<Value> =
+            self.sheet.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
+        json!({ "widths": widths, "cells": cells })
+    }
+
+    fn load(v: &Value) -> Option<Self> {
+        let mut cells = Vec::new();
+        for c in v.get("cells")?.as_array()? {
+            let [at, input, style] = c.as_array()? else { return None };
+            let p = Pos::parse(at.as_str()?).filter(|p| p.row < ROWS && p.col < COLS)?;
+            cells.push((p, input.as_str()?.to_owned(), load_style(style)?));
+        }
+        let mut book = Self::new(Sheet::from_cells(cells));
+        for (w, v) in book.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
+            *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
+        }
+        Some(book)
+    }
+
+    fn preview(&self) -> String {
+        self.sheet.preview()
+    }
+
+    fn contains(&self, lower: &str) -> bool {
+        self.sheet.contains_text(lower)
+    }
+
+    const EXT: &'static str = "xlsx";
+    const FORMAT: &'static str = "Excel Workbook";
+
+    fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        xlsx::read(bytes)
+    }
+
+    fn export(&self, title: &str) -> Result<Vec<u8>, String> {
+        xlsx::write(self, title)
+    }
+
+    const FOREIGN: Option<Foreign> = Some(Foreign {
+        ext: "numbers",
+        app: "Numbers",
+        bundle: "com.apple.Numbers",
+        format: "Microsoft Excel",
+    });
+
+    fn update(&self, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String> {
+        xlsx::patch(self, original, place)
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        xlsx::is_same(self, other)
+    }
+}
+
+/// Только отличия от оформления по умолчанию.
+pub fn save_style(st: Style) -> Value {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut put = |key: &str, v: Value| out.push((key.to_owned(), v));
+    match st.format {
+        Format::General => {}
+        Format::Number => put("format", "number".into()),
+        Format::Currency => put("format", "currency".into()),
+        Format::Percent(d) => put("format", format!("percent{d}").into()),
+        Format::Date => put("format", "date".into()),
+    }
+    if st.bold {
+        put("bold", true.into());
+    }
+    if st.italic {
+        put("italic", true.into());
+    }
+    if let Some(c) = st.color {
+        put("color", format!("{c:06x}").into());
+    }
+    if let Some(c) = st.fill {
+        put("fill", format!("{c:06x}").into());
+    }
+    if let Some(a) = st.align {
+        let name = match a {
+            HAlign::Left => "left",
+            HAlign::Center => "center",
+            HAlign::Right => "right",
+        };
+        put("align", name.into());
+    }
+    if let Some(a) = st.alert {
+        let name = match a {
+            Alert::Negative => "negative",
+            Alert::OverOne => "over-one",
+        };
+        put("alert", name.into());
+    }
+    Value::Object(out)
+}
+
+/// `None` на незнакомом значении: лучше не открыть файл, чем молча потерять оформление.
+pub fn load_style(v: &Value) -> Option<Style> {
+    let mut st = Style::default();
+    let color = |v: &Value| u32::from_str_radix(v.as_str()?, 16).ok();
+    for (key, v) in v.as_object()?.iter() {
+        match key.as_str() {
+            "format" => {
+                st.format = match v.as_str()? {
+                    "number" => Format::Number,
+                    "currency" => Format::Currency,
+                    "date" => Format::Date,
+                    s => Format::Percent(s.strip_prefix("percent")?.parse().ok()?),
+                }
+            }
+            "bold" => st.bold = v.as_bool()?,
+            "italic" => st.italic = v.as_bool()?,
+            "color" => st.color = Some(color(v)?),
+            "fill" => st.fill = Some(color(v)?),
+            "align" => {
+                st.align = Some(match v.as_str()? {
+                    "left" => HAlign::Left,
+                    "center" => HAlign::Center,
+                    "right" => HAlign::Right,
+                    _ => return None,
+                })
+            }
+            "alert" => {
+                st.alert = Some(match v.as_str()? {
+                    "negative" => Alert::Negative,
+                    "over-one" => Alert::OverOne,
+                    _ => return None,
+                })
+            }
+            _ => return None,
+        }
+    }
+    Some(st)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formula::Range;
+    use rune::rune_json::parse_owned;
+
+    fn reload(b: &Book) -> Book {
+        Book::load(&parse_owned(&b.save().to_string()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn every_sample_reads_back_the_same() {
+        for d in crate::samples::all(0) {
+            let back = reload(&d);
+            assert_eq!(back.widths, d.widths);
+            let cells = |b: &Book| -> Vec<_> {
+                b.sheet.cells().map(|(p, i, st)| (p, i.to_owned(), st, b.sheet.display(p))).collect()
+            };
+            assert_eq!(cells(&back), cells(&d), "{}", d.title);
+        }
+    }
+
+    #[test]
+    fn a_removed_format_does_not_come_back() {
+        let mut b = Book::default();
+        let p = Pos::new(0, 0);
+        b.sheet.set(p, "$5");
+        b.sheet.restyle(Range::new(p, p), |st| st.format = Format::General);
+        assert_eq!(reload(&b).sheet.display(p), "5");
+    }
+
+    #[test]
+    fn unknown_or_broken_data_is_refused() {
+        for bad in [
+            r#"{"widths":[]}"#,
+            r#"{"widths":[],"cells":[["A1","x"]]}"#,
+            r#"{"widths":[],"cells":[["A9999","x",{}]]}"#,
+            r#"{"widths":[],"cells":[["A1","x",{"format":"roman"}]]}"#,
+            r#"{"widths":[],"cells":[["A1","x",{"blink":true}]]}"#,
+        ] {
+            assert!(Book::load(&parse_owned(bad).unwrap()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn revision_follows_edits_undo_and_widths() {
+        let mut b = Book::default();
+        let mut seen = vec![b.revision()];
+        let mut next = |b: &Book| {
+            let r = b.revision();
+            assert!(!seen.contains(&r));
+            seen.push(r);
+        };
+        b.sheet.set(Pos::new(0, 0), "1");
+        next(&b);
+        b.sheet.undo();
+        next(&b);
+        b.widths[3] = 50.0;
+        next(&b);
+    }
+}

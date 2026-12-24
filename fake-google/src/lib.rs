@@ -1,0 +1,378 @@
+//! Поддельный Google: вход, Drive, Sheets и Docs в памяти на порту этого компьютера.
+//!
+//! Правила взяты из документации API: проверяет диапазоны и маски так же строго, а там, где
+//! документация ничего не обещает (стиль слитых абзацев), нарочно отвечает по-разному.
+
+pub mod docs;
+pub mod sheets;
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+
+use rune::rune_json::{Value, json, parse_owned};
+
+/// Код ответа и пояснение Google.
+pub type Refusal = (u16, String);
+
+pub(crate) fn bad<T>(why: impl Into<String>) -> Result<T, Refusal> {
+    Err((400, why.into()))
+}
+
+pub(crate) fn at<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(v, |v, key| v.get(key))
+}
+
+pub(crate) fn int(v: &Value, path: &str) -> usize {
+    at(v, path).and_then(Value::as_f64).unwrap_or(0.0) as usize
+}
+
+pub(crate) fn text(v: &Value, path: &str) -> String {
+    at(v, path).and_then(Value::as_str).unwrap_or_default().to_owned()
+}
+
+/// Собирает вложенный объект из полей вида `textFormat.bold`.
+pub(crate) fn nest(fields: &BTreeMap<String, Value>) -> Value {
+    fn put(to: &mut Vec<(String, Value)>, path: &str, v: &Value) {
+        match path.split_once('.') {
+            None => to.push((path.to_owned(), v.clone())),
+            Some((head, rest)) => {
+                if !to.iter().any(|(k, _)| k == head) {
+                    to.push((head.to_owned(), Value::Object(Vec::new())));
+                }
+                if let Some((_, Value::Object(inner))) = to.iter_mut().find(|(k, _)| k == head) {
+                    put(inner, rest, v);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    fields.iter().for_each(|(k, v)| put(&mut out, k, v));
+    Value::Object(out)
+}
+
+/// Записывает поля из маски. Поле, которого нет в данных, сбрасывается.
+pub(crate) fn apply(to: &mut BTreeMap<String, Value>, from: &Value, mask: &[&str], known: &[&str]) -> Result<(), Refusal> {
+    for field in mask {
+        if !known.contains(field) {
+            return bad(format!("Invalid field: {field}"));
+        }
+        match at(from, field) {
+            Some(v) => to.insert((*field).to_owned(), v.clone()),
+            None => to.remove(*field),
+        };
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Google {
+    pub sheets: BTreeMap<String, sheets::Book>,
+    pub docs: BTreeMap<String, docs::File>,
+    /// Ответ на все запросы вместо настоящего: сбой, запрет, перегрузка.
+    pub fail: Option<Refusal>,
+    /// Сколько запросов каждого вида пришло.
+    pub calls: BTreeMap<String, usize>,
+    /// Папки Диска: название и папка, в которой лежит эта.
+    pub folders: BTreeMap<String, (String, String)>,
+    /// В какой папке лежит файл. Без записи он на верхнем уровне.
+    pub parents: BTreeMap<String, String>,
+    /// Чужие файлы, которыми поделились.
+    pub shared: Vec<String>,
+    /// Доступ, с которого на странице входа сняли галочку.
+    pub withheld: Option<&'static str>,
+    token: u32,
+    scope: String,
+    /// Войти могут два приложения сразу.
+    challenges: Vec<String>,
+}
+
+impl Google {
+    pub fn fill_with_samples(&mut self) {
+        self.sheets.insert("budget".into(), sheets::Book::sample());
+        self.docs.insert("brief".into(), docs::File::sample());
+    }
+
+    /// Диск с папками для дерева в боковой панели.
+    pub fn fill_drive(&mut self) {
+        self.fill_with_samples();
+        for (id, name, parent) in [
+            ("library", "Library", "root"),
+            ("events", "Events", "library"),
+            ("money", "Budget", "library"),
+            ("travel", "Travel", "root"),
+            ("photos", "Photos", "root"),
+        ] {
+            self.folders.insert(id.into(), (name.into(), parent.into()));
+        }
+        for (id, name, parent) in [
+            ("night", "Library Night", "events"),
+            ("schedule", "Volunteer Schedule", "events"),
+            ("hours", "Opening Hours", "library"),
+            ("lisbon", "Lisbon in April", "travel"),
+            ("club", "Reading Club", "elsewhere"),
+        ] {
+            self.docs.insert(id.into(), docs::File::new(name));
+            self.parents.insert(id.into(), parent.into());
+        }
+        for (id, name, parent) in [("fund", "Event Fund", "events"), ("costs", "Yearly Costs", "money")] {
+            self.sheets.insert(id.into(), sheets::Book::new(name));
+            self.parents.insert(id.into(), parent.into());
+        }
+        self.shared.push("club".into());
+    }
+
+    /// Страницы нарочно короткие: приложение должно дочитать список до конца.
+    fn list(&mut self, query: &str) -> Result<Value, Refusal> {
+        const PAGE: usize = 3;
+        const DOC: &str = "application/vnd.google-apps.document";
+        const SHEET: &str = "application/vnd.google-apps.spreadsheet";
+        const FOLDER: &str = "application/vnd.google-apps.folder";
+        self.count("list");
+        let q = parse_query(query);
+        let get = |key: &str| q.get(key).map_or("", String::as_str);
+        if get("fields") != "nextPageToken,files(id,name,mimeType,parents,ownedByMe)" {
+            return bad("Invalid field selection");
+        }
+        let asked = |kind: &str| get("q") == format!("trashed = false and (mimeType = '{kind}' or mimeType = '{FOLDER}')");
+        if !asked(DOC) && !asked(SHEET) {
+            return bad("Invalid Value");
+        }
+        let docs = self.docs.iter().filter(|_| asked(DOC)).map(|(id, d)| (id, &d.title, DOC));
+        let sheets = self.sheets.iter().filter(|_| asked(SHEET)).map(|(id, b)| (id, &b.title, SHEET));
+        let folders = self.folders.iter().map(|(id, (name, _))| (id, name, FOLDER));
+        let all: Vec<_> = docs.chain(sheets).chain(folders).collect();
+        let from: usize = get("pageToken").parse().unwrap_or(0);
+        let item = |(id, name, kind): &(&String, &String, &str)| {
+            let parent = self.folders.get(*id).map(|(_, p)| p).or(self.parents.get(*id));
+            let parent = parent.map_or("root", String::as_str);
+            json!({
+                "id": (*id).clone(),
+                "name": (*name).clone(),
+                "mimeType": *kind,
+                "parents": [parent],
+                "ownedByMe": !self.shared.contains(id),
+            })
+        };
+        let files = Value::Array(all.iter().skip(from).take(PAGE).map(item).collect());
+        Ok(if from + PAGE < all.len() {
+            json!({ "files": files, "nextPageToken": format!("{}", from + PAGE) })
+        } else {
+            json!({ "files": files })
+        })
+    }
+
+    /// Прежний ключ доступа больше не подходит.
+    pub fn expire_access(&mut self) {
+        self.token += 1;
+    }
+
+    fn count(&mut self, what: &str) {
+        *self.calls.entry(what.to_owned()).or_default() += 1;
+    }
+
+    fn sign_in(&mut self, query: &str) -> Result<String, Refusal> {
+        let q = parse_query(query);
+        let get = |key: &str| q.get(key).cloned().unwrap_or_default();
+        if get("code_challenge_method") != "S256" || get("prompt") != "consent" {
+            return bad("invalid_request");
+        }
+        const AUTH: &str = "https://www.googleapis.com/auth/";
+        let known = ["documents", "spreadsheets"].map(|kind| format!("{AUTH}drive.metadata {AUTH}{kind}"));
+        if !known.contains(&get("scope")) {
+            return bad("invalid_scope");
+        }
+        let off = self.withheld.map(|s| format!("{AUTH}{s}"));
+        self.scope = get("scope").split(' ').filter(|s| off.as_deref() != Some(*s)).collect::<Vec<_>>().join(" ");
+        self.challenges.push(get("code_challenge"));
+        Ok(format!("{}/?state={}&code=the%2Fcode", get("redirect_uri"), get("state")))
+    }
+
+    fn give_token(&mut self, body: &str) -> Result<Value, Refusal> {
+        let q = parse_query(body);
+        let get = |key: &str| q.get(key).map_or("", String::as_str);
+        if get("client_id") != "id" || get("client_secret") != "secret" {
+            return Err((401, "invalid_client".into()));
+        }
+        let access = format!("access-{}", self.token);
+        match get("grant_type") {
+            "authorization_code" => {
+                let proof = rune_base64::URL_SAFE_NO_PAD.encode(rune_sha::sha256(get("code_verifier").as_bytes()));
+                if !self.challenges.contains(&proof) || get("code") != "the/code" {
+                    return bad("invalid_grant");
+                }
+                Ok(json!({
+                    "access_token": access,
+                    "refresh_token": "refresh",
+                    "expires_in": 3599,
+                    "scope": self.scope.clone(),
+                }))
+            }
+            "refresh_token" if get("refresh_token") == "refresh" => {
+                Ok(json!({ "access_token": access, "expires_in": 3599 }))
+            }
+            _ => bad("invalid_grant"),
+        }
+    }
+
+    fn api(&mut self, method: &str, path: &str, query: &str, body: &Value) -> Result<Value, Refusal> {
+        if let Some(e) = &self.fail {
+            return Err(e.clone());
+        }
+        let missing = || (404, "Requested entity was not found.".to_owned());
+        let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        match (method, &parts[..]) {
+            ("GET", ["drive", "v3", "about"]) if query == "fields=user" => {
+                Ok(json!({ "user": { "emailAddress": "alex@example.com" } }))
+            }
+            ("GET", ["drive", "v3", "files"]) => self.list(query),
+            ("PATCH", ["drive", "v3", "files", id]) => {
+                self.count("rename");
+                let name = text(body, "name");
+                match (self.sheets.get_mut(*id), self.docs.get_mut(*id)) {
+                    (Some(b), _) => b.title = name,
+                    (_, Some(d)) => d.title = name,
+                    _ => return Err(missing()),
+                }
+                Ok(json!({ "id": *id }))
+            }
+            ("POST", ["v4", "spreadsheets"]) => {
+                let id = format!("sheet-{}", self.sheets.len());
+                self.sheets.insert(id.clone(), sheets::Book::new(&text(body, "properties.title")));
+                Ok(json!({ "spreadsheetId": id }))
+            }
+            ("GET", ["v4", "spreadsheets", id]) => Ok(self.sheets.get(*id).ok_or_else(missing)?.outline()),
+            ("POST", ["v4", "spreadsheets", call]) => {
+                let (id, verb) = call.split_once(':').ok_or_else(missing)?;
+                self.count(verb);
+                let book = self.sheets.get_mut(id).ok_or_else(missing)?;
+                match verb {
+                    "getByDataFilter" => book.read(body),
+                    "batchUpdate" => book.update(body),
+                    _ => Err(missing()),
+                }
+            }
+            ("POST", ["v1", "documents"]) => {
+                let id = format!("doc-{}", self.docs.len());
+                self.docs.insert(id.clone(), docs::File::new(&text(body, "title")));
+                Ok(json!({ "documentId": id }))
+            }
+            ("GET", ["v1", "documents", id]) => {
+                self.count("get");
+                let q = parse_query(query);
+                if q.get("includeTabsContent").map(String::as_str) != Some("true")
+                    || q.get("suggestionsViewMode").map(String::as_str) != Some("SUGGESTIONS_INLINE")
+                {
+                    return bad("индексы были бы неверны");
+                }
+                Ok(self.docs.get(*id).ok_or_else(missing)?.read())
+            }
+            ("POST", ["v1", "documents", call]) => {
+                let id = call.strip_suffix(":batchUpdate").ok_or_else(missing)?;
+                self.count("batchUpdate");
+                self.docs.get_mut(id).ok_or_else(missing)?.update(body)
+            }
+            _ => Err(missing()),
+        }
+    }
+
+    fn answer(&mut self, head: &str, auth: &str, body: &str) -> (u16, String, String) {
+        let mut line = head.split(' ');
+        let (method, url) = (line.next().unwrap_or_default(), line.next().unwrap_or_default());
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let done = match path {
+            "/consent" => match self.sign_in(query) {
+                Ok(back) => return (302, back, String::new()),
+                Err(e) => Err(e),
+            },
+            "/token" => self.give_token(body),
+            "/revoke" => {
+                self.count("revoke");
+                Ok(json!({}))
+            }
+            _ if auth != format!("Bearer access-{}", self.token) => Err((401, "Invalid Credentials".into())),
+            _ => self.api(method, path, query, &parse_owned(body).unwrap_or(Value::Null)),
+        };
+        match done {
+            Ok(v) => (200, String::new(), v.to_string()),
+            Err((code, why)) => (code, String::new(), json!({ "error": { "code": code, "message": why } }).to_string()),
+        }
+    }
+}
+
+fn parse_query(q: &str) -> BTreeMap<String, String> {
+    q.split('&').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.to_owned(), decode(v))).collect()
+}
+
+fn decode(s: &str) -> String {
+    let mut out = Vec::new();
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        let mut hex = || char::from(bytes.next().unwrap_or(b'0')).to_digit(16).unwrap_or(0) as u8;
+        out.push(match b {
+            b'%' => hex() * 16 + hex(),
+            b'+' => b' ',
+            b => b,
+        });
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Запущенный сервер. Живёт, пока жив процесс.
+#[derive(Clone)]
+pub struct Server {
+    pub port: u16,
+    state: Arc<Mutex<Google>>,
+}
+
+impl Server {
+    pub fn lock<T>(&self, f: impl FnOnce(&mut Google) -> T) -> T {
+        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Порт 0 выбирает любой свободный.
+pub fn start(port: u16) -> Server {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("порт свободен");
+    let port = listener.local_addr().expect("адрес известен").port();
+    let server = Server { port, state: Arc::default() };
+    let shared = server.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut input = BufReader::new(&stream);
+                while serve(&mut input, &stream, &shared).is_some() {}
+            });
+        }
+    });
+    server
+}
+
+/// Отвечает на один запрос. `None`, когда соединение закрыли.
+fn serve(input: &mut BufReader<&TcpStream>, stream: &TcpStream, server: &Server) -> Option<()> {
+    let mut head = String::new();
+    input.read_line(&mut head).ok().filter(|n| *n > 0)?;
+    let (mut size, mut auth) = (0, String::new());
+    loop {
+        let mut line = String::new();
+        input.read_line(&mut line).ok()?;
+        let Some((name, value)) = line.trim().split_once(": ") else { break };
+        match name.to_ascii_lowercase().as_str() {
+            "content-length" => size = value.parse().ok()?,
+            "authorization" => auth = value.to_owned(),
+            _ => {}
+        }
+    }
+    let mut body = vec![0; size];
+    input.read_exact(&mut body).ok()?;
+    let (code, place, body) = server.lock(|g| g.answer(&head, &auth, &String::from_utf8_lossy(&body)));
+    let place = if place.is_empty() { place } else { format!("Location: {place}\r\n") };
+    // Одним куском: иначе ответ ждал бы подтверждения предыдущего пакета.
+    let answer = format!(
+        "HTTP/1.1 {code} X\r\n{place}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    (&mut &*stream).write_all(answer.as_bytes()).ok()
+}

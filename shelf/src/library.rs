@@ -1,0 +1,845 @@
+//! Полка документов: список, поиск, переименование и автосохранение в файлы.
+//!
+//! Один документ это один JSON-файл. Запись идёт во временный файл с последующим переименованием,
+//! поэтому сбой посреди сохранения оставляет на диске прежнюю целую версию.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rune::rune_json::{self, Value, json};
+use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
+
+use crate::google::{Cloud, Drive, Google, Link, Opened};
+use crate::icloud::{FileLink, Icloud};
+use crate::updates::Updates;
+
+const VERSION: i64 = 1;
+/// Пауза в работе, после которой правки уходят на диск.
+const IDLE: f64 = 0.8;
+/// Дольше этого непрерывная работа без записи не идёт.
+const LONGEST: f64 = 10.0;
+const RETRY: f64 = 5.0;
+const SAVE: WakeKey = WakeKey::new(0x5341_5645);
+/// Размер и место окна. Не `.json`, чтобы полка не приняла файл за документ.
+const WINDOW_FILE: &str = "window.state";
+/// Какие предложения подключить облако пользователь убрал, по одному в строке.
+const OFFERS_FILE: &str = "hidden-offers.state";
+/// Список файлов Google Диска. Пока файл лежит на месте, Google считается подключённым.
+const DRIVE_FILE: &str = "drive.state";
+
+/// Содержимое документа: таблица, текст или заметка.
+pub trait Body: Default + 'static {
+    /// Тот же документ, каким он лежит в Google.
+    type Cloud: Cloud<Self>;
+
+    /// Меняется вместе с тем, что попадёт в файл.
+    fn revision(&self) -> u64;
+    fn save(&self) -> Value;
+    /// `None`, если данные повреждены: такой файл остаётся на диске нетронутым.
+    fn load(v: &Value) -> Option<Self>;
+    fn preview(&self) -> String;
+    /// `lower` уже в нижнем регистре.
+    fn contains(&self, lower: &str) -> bool;
+
+    /// Расширение и название формата, в котором документ уходит в другие программы и приходит из них.
+    const EXT: &'static str;
+    /// Другие расширения того же формата: такие файлы открываем, но сами не создаём.
+    const ALSO: &'static [&'static str] = &[];
+    const FORMAT: &'static str;
+    /// Документы из файла: у книги с несколькими листами их несколько. Ошибка это текст для пользователя.
+    fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String>;
+    fn export(&self, title: &str) -> Result<Vec<u8>, String>;
+
+    /// Чужой формат, который нужная программа умеет переводить в наш.
+    const FOREIGN: Option<Foreign> = None;
+    /// Файл `original` с правками этого документа. Всё, чего приложение не показывает, остаётся в нём
+    /// как было. Правка, которую так внести нельзя, возвращает ошибку для пользователя.
+    fn update(&self, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String>;
+    /// Одинаковое ли содержимое: так проверяется файл перед записью.
+    fn is_same(&self, other: &Self) -> bool;
+
+    fn extensions() -> Vec<&'static str> {
+        [&[Self::EXT], Self::ALSO].concat()
+    }
+}
+
+/// Формат iWork. Описания у него нет, поэтому переводит его сама программа Apple.
+#[derive(Clone, Copy)]
+pub struct Foreign {
+    pub ext: &'static str,
+    pub app: &'static str,
+    pub bundle: &'static str,
+    /// Название формата в словаре AppleScript этой программы.
+    pub format: &'static str,
+}
+
+pub struct Imported<B> {
+    /// Уточнение к имени файла, когда документов в нём несколько.
+    pub name: Option<String>,
+    /// Место внутри файла: у книги это лист.
+    pub place: String,
+    pub body: B,
+    /// Что не перенеслось.
+    pub notes: Vec<String>,
+}
+
+/// Сообщение поверх окна: чем закончилось открытие или сохранение файла.
+pub struct Notice {
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+pub struct Doc<B: Body> {
+    /// Имя файла без расширения.
+    pub id: String,
+    pub title: String,
+    /// Миллисекунды от начала эпохи Unix.
+    pub modified: i64,
+    /// Файл Google, с которым документ связан.
+    pub link: Option<Link<B::Cloud>>,
+    /// Файл в iCloud Drive, который документ правит на месте.
+    pub file: Option<FileLink>,
+    pub(crate) body: B,
+    /// Версия содержимого, которую полка уже заметила.
+    pub(crate) seen: u64,
+    pub(crate) dirty: bool,
+    /// Файл уже отправлен в корзину: запись вернула бы его обратно.
+    leaving: bool,
+}
+
+impl<B: Body> Doc<B> {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, modified: i64, body: B) -> Self {
+        let seen = body.revision();
+        Self { id: id.into(), title: title.into(), modified, link: None, file: None, body, seen, dirty: true, leaving: false }
+    }
+
+    fn to_text(&self) -> String {
+        let mut v = json!({
+            "version": VERSION,
+            "title": self.title.clone(),
+            "modified": self.modified,
+            "body": self.body.save(),
+        });
+        if let (Some(link), Some(fields)) = (&self.link, v.as_object_mut()) {
+            fields.push(("google".into(), link.save::<B>()));
+        }
+        if let (Some(file), Some(fields)) = (&self.file, v.as_object_mut()) {
+            fields.push(("file".into(), file.save(self.seen)));
+        }
+        v.to_string()
+    }
+
+    fn from_text(id: &str, text: &str) -> Option<Self> {
+        let v = rune_json::parse_owned(text).ok()?;
+        // Файл из будущей версии приложения не трогаем: перезапись потеряла бы новые поля.
+        if v.get("version")?.as_i64()? != VERSION {
+            return None;
+        }
+        let mut body = B::load(v.get("body")?)?;
+        // Непонятную связь не отбрасываем вместе с ней: пусть файл останется как есть.
+        let link = v.get("google").map(|g| Link::<B::Cloud>::load::<B>(g).ok_or(())).transpose().ok()?;
+        if let Some(l) = &link {
+            l.base.attach(&mut body);
+        }
+        let mut doc = Self::new(id, v.get("title")?.as_str()?, v.get("modified")?.as_i64()?, body);
+        doc.dirty = false;
+        doc.link = link;
+        let seen = doc.seen;
+        doc.file = v.get("file").map(|f| FileLink::load(f, seen).ok_or(())).transpose().ok()?;
+        Some(doc)
+    }
+}
+
+impl<B: Body> Deref for Doc<B> {
+    type Target = B;
+
+    fn deref(&self) -> &B {
+        &self.body
+    }
+}
+
+impl<B: Body> DerefMut for Doc<B> {
+    fn deref_mut(&mut self) -> &mut B {
+        &mut self.body
+    }
+}
+
+pub struct Library<B: Body> {
+    /// Никогда не пуст.
+    pub docs: Vec<Doc<B>>,
+    pub current: usize,
+    pub search: TextEdit,
+    pub sidebar: bool,
+    hidden_offers: Vec<Offer>,
+    pub(crate) updates: Option<Updates>,
+    /// Поле с новым названием, пока документ переименовывают.
+    pub title: TextEdit,
+    pub renaming: bool,
+    /// Документ, об удалении которого спрашивает окошко.
+    pub confirm_delete: Option<String>,
+    /// Документ, над которым открыто контекстное меню.
+    pub menu_for: Option<String>,
+    /// Что пошло не так с файлами: видно внизу боковой панели.
+    pub problem: Option<String>,
+    pub notice: Option<Notice>,
+    /// Над окном держат файл, который можно открыть.
+    pub dropping: bool,
+    /// `None` в тестах и снимках: тогда на диск ничего не пишется.
+    pub(crate) folder: Option<PathBuf>,
+    /// `None` там же, где нет папки: без неё негде хранить и связь с Google.
+    pub(crate) google: Option<Google<B::Cloud>>,
+    pub(crate) icloud: Option<Icloud>,
+    /// `None`, пока Google не подключили.
+    pub(crate) drive: Option<Drive>,
+    pub(crate) drive_dirty: bool,
+    /// Файлы, которые сейчас скачиваются из Google.
+    pub(crate) opening: Vec<String>,
+    /// Файл, который нажали последним, и документ, открытый в ту минуту.
+    pub(crate) wanted: Option<(String, String)>,
+    /// Файлы из Google, которые ещё не положили на полку: сначала окно закончит начатую правку.
+    pub(crate) arrived: Vec<(String, Opened<B::Cloud>)>,
+    /// Приложение закрывают, но правки ещё уходят в Google: столько ждём.
+    pub(crate) closing: Option<f64>,
+    /// Документы, для которых в Google сейчас создаётся файл.
+    pub(crate) creating: Vec<String>,
+    /// Открытый документ изменился не из окна: ему нужно обновить свои поля.
+    pub(crate) refreshed: bool,
+    /// Последнее обычное положение окна, если его ещё не записали.
+    placed: Option<WindowPlacement>,
+    /// Окно сдвинули после прошлой проверки.
+    moved: bool,
+    first_change: Option<f64>,
+    pub(crate) due: Option<f64>,
+}
+
+/// Предложение в боковой панели подключить облако.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Offer {
+    Google,
+    Icloud,
+}
+
+impl Offer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Icloud => "icloud",
+        }
+    }
+}
+
+/// Папка с документами. Переменная `<APP>_LIBRARY` подменяет её для проверок.
+pub fn library_folder(app: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(format!("{}_LIBRARY", app.to_uppercase())) {
+        return Some(p.into());
+    }
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support").join(app))
+}
+
+/// Где окно стояло в прошлый раз. `None` при первом запуске и если файл повреждён.
+pub(crate) fn last_placement(folder: &Path) -> Option<WindowPlacement> {
+    let v = rune_json::parse_owned(&fs::read_to_string(folder.join(WINDOW_FILE)).ok()?).ok()?;
+    let int = |key: &str| v.get(key)?.as_i64();
+    let size = |key: &str| u32::try_from(int(key)?).ok().filter(|n| *n > 0);
+    Some(WindowPlacement {
+        position: (int("x")?.try_into().ok()?, int("y")?.try_into().ok()?),
+        content_size: (size("width")?, size("height")?),
+        scale: v.get("scale")?.as_f64().filter(|s| *s > 0.0)?,
+        ..Default::default()
+    })
+}
+
+impl<B: Body> Library<B> {
+    /// Полка в памяти, без файлов.
+    pub fn new(docs: Vec<Doc<B>>) -> Self {
+        let mut lib = Self {
+            docs,
+            current: 0,
+            search: TextEdit::default(),
+            sidebar: true,
+            hidden_offers: Vec::new(),
+            updates: None,
+            title: TextEdit::default(),
+            renaming: false,
+            confirm_delete: None,
+            menu_for: None,
+            problem: None,
+            notice: None,
+            dropping: false,
+            folder: None,
+            google: None,
+            icloud: None,
+            drive: None,
+            drive_dirty: false,
+            opening: Vec::new(),
+            wanted: None,
+            arrived: Vec::new(),
+            closing: None,
+            creating: Vec::new(),
+            refreshed: false,
+            placed: None,
+            moved: false,
+            first_change: None,
+            due: None,
+        };
+        lib.never_empty(0);
+        lib
+    }
+
+    /// Включает обновление самого приложения.
+    pub fn with_updates(mut self, app: &'static str) -> Self {
+        self.updates = self.folder.clone().map(|f| Updates::new(app, f));
+        self
+    }
+
+    /// Подключает Google. Без папки на диске связь с ним не пережила бы перезапуск.
+    pub fn with_google(mut self, app: &'static str) -> Self {
+        self.google = self.folder.as_ref().map(|_| Google::new(app));
+        self
+    }
+
+    /// Подключает поддельный Google на этом компьютере, для тестов.
+    #[doc(hidden)]
+    pub fn with_local_google(mut self, app: &'static str, port: u16) -> Self {
+        self.google = Some(Google::local(app, port));
+        self.drive.get_or_insert_with(Drive::default);
+        self
+    }
+
+    /// Открывает папку. При первом запуске, когда её ещё нет, полка начинается с `samples`.
+    pub fn open(folder: PathBuf, samples: impl FnOnce() -> Vec<Doc<B>>) -> Self {
+        let mut docs = Vec::new();
+        let mut unreadable = 0;
+        let mut problem = None;
+        match fs::read_dir(&folder) {
+            Ok(entries) => {
+                for path in entries.flatten().map(|e| e.path()) {
+                    if path.extension() != Some(OsStr::new("json")) {
+                        continue;
+                    }
+                    let id = path.file_stem().and_then(OsStr::to_str);
+                    let doc = id.and_then(|id| Doc::from_text(id, &fs::read_to_string(&path).ok()?));
+                    match doc {
+                        Some(d) => docs.push(d),
+                        None => unreadable += 1,
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => docs = samples(),
+            Err(e) => problem = Some(format!("Can’t open library: {e}")),
+        }
+        if unreadable > 0 {
+            let files = if unreadable == 1 { "file" } else { "files" };
+            problem = Some(format!("Can’t read {unreadable} {files}"));
+        }
+        docs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
+        let mut lib = Self::new(docs);
+        lib.drive = fs::read_to_string(folder.join(DRIVE_FILE)).ok().and_then(|t| Drive::from_text(&t));
+        let hidden = fs::read_to_string(folder.join(OFFERS_FILE)).unwrap_or_default();
+        lib.hidden_offers = [Offer::Google, Offer::Icloud].into_iter().filter(|o| hidden.lines().any(|l| l == o.name())).collect();
+        lib.folder = Some(folder);
+        lib.problem = problem;
+        lib.due = lib.docs.iter().any(|d| d.dirty).then_some(0.0);
+        lib
+    }
+
+    pub(crate) fn is_offer_hidden(&self, offer: Offer) -> bool {
+        self.hidden_offers.contains(&offer)
+    }
+
+    /// Убирает предложение навсегда: облако по-прежнему подключается из меню File.
+    pub(crate) fn hide_offer(&mut self, offer: Offer) {
+        if self.is_offer_hidden(offer) {
+            return;
+        }
+        self.hidden_offers.push(offer);
+        let Some(folder) = &self.folder else { return };
+        let names: String = self.hidden_offers.iter().map(|o| format!("{}\n", o.name())).collect();
+        if let Err(e) = write_state(folder, &names) {
+            self.problem = Some(format!("Can’t save: {e}"));
+        }
+    }
+
+    pub fn doc(&self) -> &Doc<B> {
+        &self.docs[self.current]
+    }
+
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.docs.iter().position(|d| d.id == id)
+    }
+
+    pub fn doc_mut(&mut self) -> &mut Doc<B> {
+        &mut self.docs[self.current]
+    }
+
+    fn file(&self, id: &str) -> Option<PathBuf> {
+        Some(self.folder.as_ref()?.join(format!("{id}.json")))
+    }
+
+    /// Свободное имя файла. Проверяем и диск: там может лежать файл, который не прочитался.
+    fn free_id(&self, now: i64) -> String {
+        (0..)
+            .map(|n| format!("{}", now + n))
+            .find(|id| self.docs.iter().all(|d| d.id != *id) && !self.file(id).is_some_and(|p| p.exists()))
+            .unwrap_or_default()
+    }
+
+    fn never_empty(&mut self, now: i64) {
+        if self.docs.is_empty() {
+            let mut doc = Doc::new(self.free_id(now), "Untitled", now, B::default());
+            // Пустая замена не стоит файла, пока в ней ничего не написали.
+            doc.dirty = false;
+            self.docs.push(doc);
+        }
+    }
+
+    /// Новый пустой документ в начале списка. Становится текущим.
+    pub fn add(&mut self, now: i64) {
+        let title = (1..)
+            .map(|n| if n == 1 { "Untitled".to_owned() } else { format!("Untitled {n}") })
+            .find(|t| self.docs.iter().all(|d| d.title != *t))
+            .unwrap_or_default();
+        self.insert(title, B::default(), now);
+    }
+
+    /// Кладёт документ в начало списка и делает текущим.
+    pub(crate) fn insert(&mut self, title: String, body: B, now: i64) {
+        let doc = Doc::new(self.free_id(now), title, now, body);
+        self.docs.insert(0, doc);
+        self.current = 0;
+        self.search.clear();
+        self.due = Some(0.0);
+    }
+
+    /// Открывает файлы из других программ как новые документы. `true`, если открылся хоть один.
+    pub fn import(&mut self, paths: &[PathBuf], now: i64) -> bool {
+        let mut opened = false;
+        let mut failed = Vec::new();
+        let mut notes = Vec::new();
+        for path in paths {
+            let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
+            let docs = match fs::read(path).map_err(|e| e.to_string()).and_then(B::import) {
+                Ok(docs) => docs,
+                Err(e) => {
+                    failed.push(format!("{file}: {e}"));
+                    continue;
+                }
+            };
+            opened = true;
+            // С конца: тогда первый лист книги окажется первым в списке и открытым.
+            for d in docs.into_iter().rev() {
+                let title = d.name.as_ref().map_or_else(|| stem.to_string(), |n| format!("{stem} – {n}"));
+                let about = if paths.len() > 1 { Some(&title) } else { d.name.as_ref() };
+                let about = about.map(|a| format!("{a}: ")).unwrap_or_default();
+                notes.splice(0..0, d.notes.into_iter().map(|n| format!("{about}{n}")));
+                self.insert(title, d.body, now);
+            }
+        }
+        let title = match (failed.len(), opened) {
+            (0, _) => "Some things didn’t carry over",
+            (1, _) => "Can’t open the file",
+            _ => "Can’t open some files",
+        };
+        failed.append(&mut notes);
+        if !failed.is_empty() {
+            self.notice = Some(Notice { title: title.into(), lines: failed });
+        }
+        opened
+    }
+
+    /// Убирает документ из списка. `true`, если он был открыт и окну нужен другой.
+    pub fn remove(&mut self, id: &str, now: i64) -> bool {
+        let Some(i) = self.position(id) else { return false };
+        self.docs.remove(i);
+        self.never_empty(now);
+        let was_open = i == self.current;
+        if i < self.current || self.current == self.docs.len() {
+            self.current -= 1;
+        }
+        was_open
+    }
+
+    /// Записывает название из поля. Без начатого переименования ничего не делает.
+    pub fn rename(&mut self, now: i64) {
+        if !std::mem::take(&mut self.renaming) {
+            return;
+        }
+        let title = self.title.text.trim().to_owned();
+        let doc = self.doc_mut();
+        if !title.is_empty() && title != doc.title {
+            doc.title = title;
+            if let Some(l) = &mut doc.link {
+                l.next = 0.0;
+            }
+            doc.modified = now;
+            doc.dirty = true;
+            self.due = Some(0.0);
+        }
+    }
+
+    /// Номера документов, подходящих под строку поиска.
+    pub fn found(&self) -> Vec<usize> {
+        let q = self.search.text.trim().to_lowercase();
+        let hit = |d: &Doc<B>| d.title.to_lowercase().contains(&q) || d.contains(&q);
+        (0..self.docs.len()).filter(|i| q.is_empty() || hit(&self.docs[*i])).collect()
+    }
+
+    /// Помечает путь на удаление и отдаёт его, если файл уже есть на диске.
+    pub(crate) fn leaving(&mut self, id: &str, on: bool) -> Option<PathBuf> {
+        let path = self.file(id).filter(|p| p.exists());
+        if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.leaving = on && path.is_some();
+        }
+        path
+    }
+
+    /// Запоминает, где стоит окно. Полный экран и свёрнутое окно не считаются:
+    /// иначе следующий запуск открыл бы окно во весь экран, но без самого режима.
+    pub(crate) fn place(&mut self, p: WindowPlacement) {
+        if !p.full_screen && !p.minimized && p.content_size.0 > 0 && p.content_size.1 > 0 {
+            self.placed = Some(p);
+            self.moved = true;
+        }
+    }
+
+    /// Замечает правки и сохраняет их, когда работа приостановилась. `t` это время окна в секундах.
+    pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let now = tx.unix_ms();
+        let changed = self.notice(t, now);
+        let synced = self.sync(t, tx) | self.watch(t, tx);
+        let saved = self.due.is_some_and(|due| t >= due) && self.flush(t);
+        if let Some(due) = self.due {
+            tx.wake_after_key(SAVE, Duration::from_secs_f64((due - t).max(0.0) + 0.001));
+        }
+        changed || synced || saved
+    }
+
+    pub(crate) fn notice(&mut self, t: f64, now: i64) -> bool {
+        let mut changed = false;
+        for d in &mut self.docs {
+            let revision = d.body.revision();
+            if revision != d.seen {
+                d.seen = revision;
+                d.modified = now;
+                d.dirty = true;
+                changed = true;
+                if let Some(l) = &mut d.link {
+                    l.first_edit.get_or_insert(t);
+                    l.last_edit = t;
+                    l.active = t;
+                }
+                if let Some(l) = &mut d.file {
+                    l.edited(t);
+                }
+            }
+        }
+        if std::mem::take(&mut self.moved) || changed {
+            let first = *self.first_change.get_or_insert(t);
+            self.due = Some((t + IDLE).min(first + LONGEST));
+        }
+        changed
+    }
+
+    /// Пишет все изменённые документы. `true`, если сообщение о проблеме поменялось.
+    fn flush(&mut self, t: f64) -> bool {
+        self.first_change = None;
+        self.due = None;
+        let Some(folder) = &self.folder else { return false };
+        let mut failed = None;
+        for d in self.docs.iter_mut().filter(|d| d.dirty && !d.leaving) {
+            match write(folder, &d.id, &d.to_text()) {
+                Ok(()) => d.dirty = false,
+                Err(e) => failed = Some(e),
+            }
+        }
+        // Папку здесь не создаём: по её отсутствию полка узнаёт первый запуск.
+        if let Some(p) = self.placed.take()
+            && fs::write(folder.join(WINDOW_FILE), placement_text(&p)).is_err()
+        {
+            self.placed = Some(p);
+        }
+        if std::mem::take(&mut self.drive_dirty) {
+            let path = folder.join(DRIVE_FILE);
+            // Неудача не страшна: список придёт снова, а вход хранится в «Связке ключей».
+            let _ = match &self.drive {
+                Some(d) => fs::write(path, d.to_text()),
+                None => fs::remove_file(path),
+            };
+        }
+        if let Some(c) = &mut self.icloud {
+            c.keep();
+        }
+        const FAILED: &str = "Can’t save";
+        let ours = self.problem.as_ref().is_some_and(|p| p.starts_with(FAILED));
+        let next = match failed {
+            Some(e) => {
+                self.due = Some(t + RETRY);
+                Some(format!("{FAILED}: {e}"))
+            }
+            None if ours => None,
+            None => return false,
+        };
+        let changed = next != self.problem;
+        self.problem = next;
+        changed
+    }
+
+    /// Последнее сохранение перед выходом, без ожидания паузы.
+    pub fn save_now(&mut self, now: i64) {
+        self.notice(0.0, now);
+        self.flush(0.0);
+    }
+}
+
+fn placement_text(p: &WindowPlacement) -> String {
+    json!({
+        "x": p.position.0,
+        "y": p.position.1,
+        "width": p.content_size.0,
+        "height": p.content_size.1,
+        "scale": p.scale,
+    })
+    .to_string()
+}
+
+fn write_state(folder: &Path, names: &str) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    fs::write(folder.join(OFFERS_FILE), names)
+}
+
+fn write(folder: &Path, id: &str, text: &str) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    let temp = folder.join(format!(".{id}.tmp"));
+    let mut f = fs::File::create(&temp)?;
+    f.write_all(text.as_bytes())?;
+    // Без этого переименование может попасть на диск раньше содержимого.
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&temp, folder.join(format!("{id}.json")))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    pub(crate) struct Note(pub String);
+
+    impl Body for Note {
+        type Cloud = crate::sync::tests::Sky;
+
+        fn revision(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn save(&self) -> Value {
+            self.0.clone().into()
+        }
+        fn load(v: &Value) -> Option<Self> {
+            Some(Self(v.as_str()?.to_owned()))
+        }
+        fn preview(&self) -> String {
+            self.0.clone()
+        }
+        fn contains(&self, lower: &str) -> bool {
+            self.0.contains(lower)
+        }
+        const EXT: &'static str = "txt";
+        const FORMAT: &'static str = "Text";
+        fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+            let text = String::from_utf8(bytes).map_err(|_| "not text")?;
+            let many = text.contains('|');
+            let doc = |s: &str| Imported {
+                name: many.then(|| s.to_uppercase()),
+                place: s.chars().take(1).collect(),
+                body: Self(s.into()),
+                notes: s.contains('!').then(|| "lost !".to_owned()).into_iter().collect(),
+            };
+            Ok(text.split('|').map(doc).collect())
+        }
+        fn export(&self, _: &str) -> Result<Vec<u8>, String> {
+            Ok(self.0.clone().into_bytes())
+        }
+        /// Часть после `#` приложение будто бы не понимает, а `?` вставить не может.
+        fn update(&self, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String> {
+            if self.0.contains('?') {
+                return Err("No questions.".into());
+            }
+            let text = String::from_utf8(original).unwrap();
+            let part = |p: &str| if p.starts_with(place) { self.0.clone() } else { p.to_owned() };
+            Ok(text.split('|').map(part).collect::<Vec<_>>().join("|").into_bytes())
+        }
+        fn is_same(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    pub(crate) struct Temp(pub PathBuf);
+
+    impl Temp {
+        pub(crate) fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("shelf-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            Self(p)
+        }
+
+        pub(crate) fn open(&self) -> Library<Note> {
+            Library::open(self.0.clone(), || vec![Doc::new("a", "First", 5, Note("one".into()))])
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<_> =
+                fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn imported_files_become_documents_and_failures_are_explained() {
+        let dir = Temp::new("import");
+        let mut lib = dir.open();
+        lib.save_now(5);
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.0.join(name);
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+        let (book, one, bad) = (file("Book.txt", b"a|b!"), file("One.txt", b"c"), file("Bad.txt", &[0xFF]));
+        assert!(lib.import(std::slice::from_ref(&one), 7) && lib.notice.is_none());
+        assert!(lib.import(&[book, bad.clone()], 9));
+        let titles: Vec<_> = lib.docs.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, ["Book – A", "Book – B!", "One", "First"]);
+        assert_eq!((lib.current, lib.doc().0.as_str()), (0, "a"));
+        let n = lib.notice.take().unwrap();
+        assert_eq!(n.title, "Can’t open the file");
+        assert_eq!(n.lines, ["Bad.txt: not text", "Book – B!: lost !"]);
+        assert!(!lib.import(&[bad, dir.0.join("none.txt")], 9));
+        lib.save_now(10);
+        assert_eq!(dir.open().docs.len(), 4, "открытое из файла сохраняется на полке");
+    }
+
+    #[test]
+    fn edits_survive_a_restart_and_samples_do_not_come_back() {
+        let dir = Temp::new("restart");
+        let mut lib = dir.open();
+        assert_eq!(lib.due, Some(0.0), "примеры записываются сразу: иначе часть их пропала бы");
+        lib.add(10);
+        lib.doc_mut().0.push_str("two “quoted”\n");
+        lib.title.replace_text("  Renamed ");
+        lib.renaming = true;
+        lib.rename(20);
+        lib.save_now(30);
+        assert_eq!(dir.files(), ["10.json", "a.json"]);
+        let lib = dir.open();
+        let shown: Vec<_> = lib.docs.iter().map(|d| (d.title.as_str(), d.0.as_str(), d.modified)).collect();
+        assert_eq!(shown, [("Renamed", "two “quoted”\n", 30), ("First", "one", 5)]);
+        assert!(lib.due.is_none(), "прочитанное без правок не переписывается");
+        fs::remove_file(dir.0.join("a.json")).unwrap();
+        fs::remove_file(dir.0.join("10.json")).unwrap();
+        let mut lib = dir.open();
+        assert_eq!((lib.docs.len(), lib.doc().title.as_str()), (1, "Untitled"));
+        lib.save_now(40);
+        assert!(dir.files().is_empty(), "пустая замена не создаёт файл");
+    }
+
+    #[test]
+    fn damaged_and_newer_files_are_reported_and_left_alone() {
+        let dir = Temp::new("damaged");
+        fs::create_dir_all(&dir.0).unwrap();
+        fs::write(dir.0.join("7.json"), "{\"version\":1,").unwrap();
+        let newer = "{\"version\":2,\"title\":\"x\",\"modified\":1,\"body\":\"y\"}";
+        fs::write(dir.0.join("8.json"), newer).unwrap();
+        let mut lib = dir.open();
+        assert_eq!(lib.problem.as_deref(), Some("Can’t read 2 files"));
+        lib.add(7);
+        assert_eq!(lib.doc().id, "9", "имя нечитаемого файла занято");
+        lib.save_now(9);
+        assert_eq!(fs::read_to_string(dir.0.join("8.json")).unwrap(), newer);
+        assert!(lib.problem.is_some(), "удачная запись не прячет чужую проблему");
+    }
+
+    #[test]
+    fn the_window_comes_back_where_it_was_left() {
+        let dir = Temp::new("window");
+        let mut lib = dir.open();
+        assert_eq!(last_placement(&dir.0), None);
+        let left = WindowPlacement { position: (-300, 40), content_size: (1600, 1200), scale: 2.0, ..Default::default() };
+        lib.place(left);
+        lib.place(WindowPlacement { position: (0, 0), content_size: (3024, 1964), full_screen: true, ..left });
+        lib.place(WindowPlacement { minimized: true, ..left });
+        lib.save_now(5);
+        assert_eq!(last_placement(&dir.0), Some(left));
+        let lib = dir.open();
+        assert_eq!((lib.docs.len(), lib.problem), (1, None), "файл окна это не документ");
+        for bad in ["", "{}", r#"{"x":1,"y":1,"width":0,"height":5,"scale":2}"#, r#"{"x":1,"y":1,"width":5,"height":5,"scale":0}"#] {
+            fs::write(dir.0.join(WINDOW_FILE), bad).unwrap();
+            assert_eq!(last_placement(&dir.0), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn moving_the_window_is_saved_after_a_pause() {
+        let dir = Temp::new("moving");
+        let mut lib = dir.open();
+        lib.save_now(5);
+        lib.place(WindowPlacement { content_size: (900, 600), scale: 1.0, ..Default::default() });
+        assert!(!lib.notice(2.0, 9), "перерисовывать нечего");
+        assert_eq!(lib.due, Some(2.0 + IDLE));
+        lib.flush(3.0);
+        assert_eq!(last_placement(&dir.0).map(|p| p.content_size), Some((900, 600)));
+        assert_eq!(lib.doc().modified, 5);
+    }
+
+    #[test]
+    fn a_failed_save_is_shown_and_retried() {
+        let dir = Temp::new("failed");
+        // На месте папки лежит файл, поэтому создать её нельзя.
+        fs::write(&dir.0, "").unwrap();
+        let mut lib = Library::new(vec![Doc::new("a", "First", 5, Note("one".into()))]);
+        lib.folder = Some(dir.0.clone());
+        assert!(lib.flush(1.0));
+        assert!(lib.problem.as_ref().unwrap().starts_with("Can’t save"));
+        assert_eq!(lib.due, Some(1.0 + RETRY));
+        fs::remove_file(&dir.0).unwrap();
+        assert!(lib.flush(6.0));
+        assert_eq!((lib.problem.as_deref(), dir.files()), (None, vec!["a.json".to_owned()]));
+    }
+
+    #[test]
+    fn saving_waits_for_a_pause_but_not_forever() {
+        let mut lib = Library::new(vec![Doc::new("a", "First", 5, Note::default())]);
+        for i in 0..40 {
+            lib.doc_mut().0.push('x');
+            lib.notice(f64::from(i) * 0.5, 9);
+        }
+        assert_eq!(lib.due, Some(LONGEST));
+        lib.flush(LONGEST);
+        lib.doc_mut().0.push('x');
+        lib.notice(30.0, 9);
+        assert_eq!(lib.due, Some(30.0 + IDLE));
+    }
+
+    #[test]
+    fn removing_keeps_the_open_document_open() {
+        let doc = |id: &str| Doc::new(id, id, 0, Note::default());
+        let mut lib = Library::new(vec![doc("a"), doc("b"), doc("c")]);
+        lib.current = 2;
+        assert!(!lib.remove("a", 0));
+        assert_eq!(lib.doc().id, "c");
+        assert!(lib.remove("c", 0));
+        assert_eq!(lib.doc().id, "b");
+        assert!(lib.remove("b", 0));
+        assert_eq!(lib.doc().title, "Untitled");
+    }
+}
