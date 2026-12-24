@@ -42,7 +42,7 @@ files aren't supported.
 ## Highlights
 
 - **English and Russian.** The apps follow the system language, and you can switch in
-  the app menu. In Russian, numbers, dates and formulas are written the Russian way:
+  Settings. In Russian, numbers, dates and formulas are written the Russian way:
   `12 500,50 ₽`, `10.04.2027`, `=IF(A1>0,5;1;2)`. Files stay the same in both languages.
 - **Saves as you type.** Your documents are in the sidebar, with search across
   all of them.
@@ -120,8 +120,8 @@ You need a Mac with Apple silicon and macOS 13 or later. The apps are tested on 
 
 Releases are signed with Developer ID and notarized by Apple. Each app finds and
 downloads new versions itself and installs them when you quit or click
-**Restart to update**. To check by hand or turn updates off, choose
-**Check for Updates…** in the app menu.
+**Restart to update**. To check by hand or turn updates off, open **Settings** with
+the gear in the sidebar or Cmd+,.
 
 ## Google
 

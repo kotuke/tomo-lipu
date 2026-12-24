@@ -47,6 +47,22 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Later", "Позже"),
     ("Apply", "Применить"),
 
+    // Настройки
+    ("Settings", "Настройки"),
+    ("Settings…", "Настройки…"),
+    ("Done", "Готово"),
+    ("Files on this Mac", "Файлы на этом Mac"),
+    ("Connect", "Подключить"),
+    ("Connected", "Подключён"),
+    ("Disconnect", "Отключить"),
+    ("Sign In", "Войти"),
+    ("Sign Out", "Выйти"),
+    ("App", "Приложение"),
+    ("Language", "Язык"),
+    ("Updates", "Обновления"),
+    ("Version {}", "Версия {}"),
+    ("Check for Updates", "Проверить обновления"),
+
     // Боковая панель
     ("Show Sidebar", "Показать боковую панель"),
     ("Hide Sidebar", "Скрыть боковую панель"),
@@ -70,7 +86,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Connect iCloud", "Подключить iCloud"),
     ("Connect Google", "Подключить Google"),
     ("Hide {}", "Скрыть: {}"),
-    ("Hide. You can still connect from the File menu.", "Скрыть. Подключить можно и в меню «Файл»."),
+    ("Hide. You can still connect in Settings.", "Скрыть. Подключить можно и в настройках."),
     ("Google account {}", "Аккаунт Google {}"),
 
     // Файлы

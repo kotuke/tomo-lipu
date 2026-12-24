@@ -393,7 +393,7 @@ pub trait Shell: Sized + 'static {
         } else {
             ("Save to Google", Self::save_to_google)
         };
-        vec![("Open from Google Drive…", Self::pick_google), this]
+        vec![this]
     }
 
     fn answer(&mut self, side: Side, tx: &mut Tx) {
@@ -486,6 +486,16 @@ pub trait Shell: Sized + 'static {
     /// Пункты строки меню, которые есть только у этого приложения.
     fn own_menu() -> Vec<MenuItem<Self>> {
         Vec::new()
+    }
+
+    fn show_settings(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        tx.blur();
+        let lib = self.library_mut();
+        lib.settings = true;
+        if let Some(u) = &mut lib.updates {
+            u.learn();
+        }
     }
 
     fn switch_language(&mut self, tx: &mut Tx) {
@@ -615,9 +625,8 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
     items.push(file("Connect iCloud…", "connect-icloud", S::connect_icloud));
     let about = "orderFrontStandardAboutPanel:";
     items.push(MenuItem::new(tr!("Check for Updates…"), S::check_updates).id("updates").after(about));
-    // Название языка понятно и тому, кто не читает на нынешнем.
-    let other = if is_russian() { "Switch to English" } else { "Переключить на русский" };
-    items.push(MenuItem::new(other, S::switch_language).id("language").after(about));
+    let settings = MenuItem::new(tr!("Settings…"), S::show_settings).id("settings").after(about);
+    items.push(settings.key_equivalent(key("cmd+,")));
     items.push(file("Rename…", "rename", S::start_rename));
     items.push(file("Move to Trash…", "delete", S::ask_delete));
     items.extend(S::own_menu());

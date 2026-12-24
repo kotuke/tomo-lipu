@@ -122,13 +122,18 @@ impl Updates {
         Ok(())
     }
 
+    /// Узнаёт свою версию, если проверки ещё не было.
+    pub(crate) fn learn(&mut self) {
+        self.current = self.current.or_else(|| version_of(&self.source.as_ref()?.app).ok());
+    }
+
     /// Проверяет сейчас. Если проверка уже идёт или обновление готово, новой не начинает.
     pub(crate) fn check(&mut self) {
         if matches!(self.state, State::Checking | State::Loading(_) | State::Ready(..) | State::Installed) {
             return;
         }
+        self.learn();
         let Some(source) = self.source.clone() else { return };
-        self.current = self.current.or_else(|| version_of(&source.app).ok());
         self.state = State::Checking;
         let to = self.events.0.clone();
         thread::spawn(move || {
