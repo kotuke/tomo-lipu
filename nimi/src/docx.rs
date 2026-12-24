@@ -622,7 +622,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Text>>, String> {
     edit.set_marks(im.marks);
     edit.set_soft_breaks(im.soft);
     edit.clear_history();
-    Ok(vec![Imported { name: None, place: String::new(), body: Text { edit }, notes: im.lost.into_notes() }])
+    Ok(vec![Imported { name: None, place: String::new(), body: Text { edit }, notes: im.lost }])
 }
 
 fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {

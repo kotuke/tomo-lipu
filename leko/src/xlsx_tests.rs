@@ -48,13 +48,13 @@ impl File {
         let mut docs = self.open();
         assert_eq!(docs.len(), 1);
         let d = docs.remove(0);
-        (d.body.sheet, d.notes)
+        (d.body.sheet, d.notes.into_notes())
     }
 }
 
 fn round_trip(book: &Book) -> Book {
     let mut docs = read(write(book, "T").unwrap()).unwrap();
-    assert_eq!(docs[0].notes, Vec::<String>::new());
+    assert!(docs[0].notes.clone().into_notes().is_empty());
     docs.remove(0).body
 }
 

@@ -15,6 +15,7 @@ use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
 
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
 use crate::icloud::{FileLink, Icloud, extension};
+use crate::ooxml::Losses;
 use crate::updates::Updates;
 
 const VERSION: i64 = 1;
@@ -107,7 +108,7 @@ pub struct Imported<B> {
     pub place: String,
     pub body: B,
     /// Что не перенеслось.
-    pub notes: Vec<String>,
+    pub notes: Losses,
 }
 
 /// Сообщение поверх окна: чем закончилось открытие или сохранение файла.
@@ -449,7 +450,7 @@ impl<B: Body> Library<B> {
     pub fn import(&mut self, paths: &[PathBuf], now: i64) -> bool {
         let mut opened = false;
         let mut failed = Vec::new();
-        let mut notes = Vec::new();
+        let mut notes = Losses::default();
         for path in paths {
             let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
@@ -464,9 +465,7 @@ impl<B: Body> Library<B> {
             // С конца: тогда первый лист книги окажется первым в списке и открытым.
             for d in docs.into_iter().rev() {
                 let title = d.name.as_ref().map_or_else(|| stem.to_string(), |n| format!("{stem} – {n}"));
-                let about = if paths.len() > 1 { Some(&title) } else { d.name.as_ref() };
-                let about = about.map(|a| format!("{a}: ")).unwrap_or_default();
-                notes.splice(0..0, d.notes.into_iter().map(|n| format!("{about}{n}")));
+                notes.join(d.notes);
                 self.insert(title, d.body, now);
             }
         }
@@ -475,7 +474,7 @@ impl<B: Body> Library<B> {
             (1, _) => "Can’t open the file",
             _ => "Can’t open some files",
         };
-        failed.append(&mut notes);
+        failed.append(&mut notes.into_notes());
         if !failed.is_empty() {
             self.notice = Some(Notice { title: title.into(), lines: failed });
         }
@@ -691,7 +690,11 @@ pub(crate) mod tests {
                 name: many.then(|| s.to_uppercase()),
                 place: s.chars().take(1).collect(),
                 body: Self(s.into()),
-                notes: s.contains('!').then(|| "lost !".to_owned()).into_iter().collect(),
+                notes: {
+                    let mut lost = Losses::default();
+                    lost.add("sign was lost.", "signs were lost.", s.matches('!').count());
+                    lost
+                },
             };
             Ok(text.split('|').map(doc).collect())
         }
@@ -760,7 +763,7 @@ pub(crate) mod tests {
         assert_eq!((lib.current, lib.doc().0.as_str()), (0, "a"));
         let n = lib.notice.take().unwrap();
         assert_eq!(n.title, "Can’t open the file");
-        assert_eq!(n.lines, ["Bad.txt: not text", "Book – B!: lost !"]);
+        assert_eq!(n.lines, ["Bad.txt: not text", "1 sign was lost."]);
         assert!(!lib.import(&[bad, dir.0.join("none.txt")], 9));
         lib.save_now(10);
         assert_eq!(dir.open().docs.len(), 4, "открытое из файла сохраняется на полке");

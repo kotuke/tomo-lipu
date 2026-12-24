@@ -73,7 +73,7 @@ impl Body for Note {
     fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
         let text = String::from_utf8(bytes).map_err(|_| "The file isn’t UTF-8 text.")?;
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text).replace("\r\n", "\n").replace('\r', "\n");
-        Ok(vec![Imported { name: None, place: String::new(), body: Self::new(&text), notes: Vec::new() }])
+        Ok(vec![Imported { name: None, place: String::new(), body: Self::new(&text), notes: Default::default() }])
     }
 
     fn export(&self, _title: &str) -> Result<Vec<u8>, String> {
