@@ -264,4 +264,11 @@ fn rows_an_older_version_never_saw_stay_in_the_file() {
     assert_eq!((back.sheet.display(at("A1500")), back.sheet.display(at("A3"))), ("1".into(), String::new()));
     assert_eq!(back.sheet.display(at("B1")), "1502", "сумма считает и строки, которых книга не видела");
     assert!(sheet(&out).contains("<f>SUM(A:A)</f>") && is_same(&old, &back));
+
+    // Прежняя версия могла запомнить вместо такой формулы её значение.
+    let mut old = <Book as shelf::Body>::load(&json).unwrap();
+    old.sheet.set(at("B1"), "1499");
+    old.sheet.set(at("A2"), "5");
+    let out = patch(&old, file_with(&xml(1500)), "One").unwrap();
+    assert!(sheet(&out).contains("<f>SUM(A:A)</f><v>1503</v>"));
 }

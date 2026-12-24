@@ -59,9 +59,11 @@ fn grown(now: &Book, file: &Book) -> Option<Book> {
         cells.insert(p, (input.to_owned(), style));
     }
     for (p, input, style) in now.sheet.cells() {
-        let whole = taller(input, now.rows);
-        let input = if whole == file.sheet.input(p) { whole } else { input.to_owned() };
-        cells.insert(p, (input, style));
+        let formula = file.sheet.input(p);
+        // Сумма всего столбца на коротком листе не сходилась с файлом, и чтение оставляло вместо неё число.
+        let swapped = !input.starts_with('=') && near(&now.sheet.value(p), &file.sheet.value(p));
+        let same = formula.starts_with('=') && (swapped || taller(input, now.rows) == formula);
+        cells.insert(p, (if same { formula } else { input }.to_owned(), style));
     }
     let mut book = Book::new(Sheet::from_cells(cells.into_iter().map(|(p, (input, style))| (p, input, style))));
     book.widths = now.widths;
