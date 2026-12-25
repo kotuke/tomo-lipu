@@ -5,14 +5,13 @@ use rune::{Color, Cx, El, Icon, LineFill, Span, Tx, col, el, text_input};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shelf::ui::{self, dropdown, font, gap, ink, muted, white};
 use shelf::words::{counts, grouped};
-use shelf::{Shell, icons as ic};
-use shelf::tr;
+use shelf::{icons as ic, tr};
 
 use crate::edit::{self, Kind};
 use crate::scan::{Look, Scan, Style};
 use crate::state::*;
 
-type Action = fn(&mut App, &mut Tx);
+type Action<H> = fn(&mut H, &mut Tx);
 
 const PAGE_W: f32 = 720.0;
 /// Пропорции листа Letter.
@@ -32,47 +31,49 @@ shelf::palette! {
     rule = Color::srgb(0xE3DDF2);
 }
 
-pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let main = col().child(toolbar(s)).child(page(s));
+pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
+    // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
+    let main = col().key("note-editor").child(toolbar(s)).child(page::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
 /// Кнопка панели не забирает фокус: выделение в тексте остаётся на месте.
-fn tool(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action) -> El {
-    ui::icon_button(App::theme(), key, label, i, on, f).preserve_focus_on_press(true)
+fn tool<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action<H>) -> El {
+    ui::icon_button(H::theme(), key, label, i, on, f).preserve_focus_on_press(true)
 }
 
-fn toolbar(s: &App) -> El {
+fn toolbar<H: Host>(s: &H) -> El {
     let mut bar = ui::toolbar(s);
+    let s = s.sight();
     if !s.reading {
         let kind = s.kind();
         bar = bar
             .child(
-                dropdown("menu-style", "Paragraph Style", s.kind_name(), |s: &mut App, _| s.menu = Some(Menu::Style))
+                dropdown("menu-style", "Paragraph Style", s.kind_name(), |s: &mut H, _| s.desk().menu = Some(Menu::Style))
                     .preserve_focus_on_press(true),
             )
             .child(gap())
-            .child(tool("bold", "Bold", &ic::BOLD, s.has(Style::Bold), |s, tx| s.style(Style::Bold, tx)))
-            .child(tool("italic", "Italic", &ic::ITALIC, s.has(Style::Italic), |s, tx| s.style(Style::Italic, tx)))
-            .child(tool("strike", "Strikethrough", &ic::STRIKETHROUGH, s.has(Style::Strike), |s, tx| {
-                s.style(Style::Strike, tx);
+            .child(tool("bold", "Bold", &ic::BOLD, s.has(Style::Bold), |s: &mut H, tx| s.desk().style(Style::Bold, tx)))
+            .child(tool("italic", "Italic", &ic::ITALIC, s.has(Style::Italic), |s: &mut H, tx| s.desk().style(Style::Italic, tx)))
+            .child(tool("strike", "Strikethrough", &ic::STRIKETHROUGH, s.has(Style::Strike), |s: &mut H, tx| {
+                s.desk().style(Style::Strike, tx);
             }))
-            .child(tool("code", "Code", &ic::CODE, s.has(Style::Code), |s, tx| s.style(Style::Code, tx)))
+            .child(tool("code", "Code", &ic::CODE, s.has(Style::Code), |s: &mut H, tx| s.desk().style(Style::Code, tx)))
             .child(gap())
-            .child(tool("bullets", "Bulleted List", &ic::LIST, kind == Kind::Bullet, |s, tx| {
-                s.set_kind(Kind::Bullet, tx);
+            .child(tool("bullets", "Bulleted List", &ic::LIST, kind == Kind::Bullet, |s: &mut H, tx| {
+                s.desk().set_kind(Kind::Bullet, tx);
             }))
-            .child(tool("numbers", "Numbered List", &ic::LIST_NUMBERS, kind == Kind::Number, |s, tx| {
-                s.set_kind(Kind::Number, tx);
+            .child(tool("numbers", "Numbered List", &ic::LIST_NUMBERS, kind == Kind::Number, |s: &mut H, tx| {
+                s.desk().set_kind(Kind::Number, tx);
             }))
-            .child(tool("tasks", "Task List", &ic::LIST_CHECK, kind == Kind::Task, |s, tx| s.set_kind(Kind::Task, tx)))
-            .child(tool("quote", "Quote", &ic::BLOCKQUOTE, !s.in_code() && edit::is_quote(s.edit()), App::quote))
+            .child(tool("tasks", "Task List", &ic::LIST_CHECK, kind == Kind::Task, |s: &mut H, tx| s.desk().set_kind(Kind::Task, tx)))
+            .child(tool("quote", "Quote", &ic::BLOCKQUOTE, !s.in_code() && edit::is_quote(s.edit()), |s: &mut H, tx| s.desk().quote(tx)))
             .child(gap())
-            .child(tool("menu-link", "Link", &ic::LINK, s.has(Style::Link), App::open_link));
+            .child(tool("menu-link", "Link", &ic::LINK, s.has(Style::Link), |s: &mut H, tx| s.desk().open_link(tx)));
     }
-    bar.child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s, _| s.menu = Some(Menu::More)))
+    bar.child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
         .child(gap())
-        .child(tool("reading", "Reading View", &ic::EYE, s.reading, App::toggle_reading))
+        .child(tool("reading", "Reading View", &ic::EYE, s.reading, |s: &mut H, tx| s.desk().toggle_reading(tx)))
 }
 
 fn look(r: std::ops::Range<usize>, look: Look) -> Span {
@@ -95,7 +96,7 @@ fn look(r: std::ops::Range<usize>, look: Look) -> Span {
     }
 }
 
-fn editor(s: &App) -> El {
+fn editor<H: Host>(s: Sight) -> El {
     let scan = s.scan();
     let (a, b) = s.edit().range();
     // Знаки возвращаются, как только курсор или выделение касаются их куска.
@@ -117,8 +118,8 @@ fn editor(s: &App) -> El {
         .spellcheck_skip(scan.looks.iter().filter(|(_, l)| literal(*l)).map(|(r, _)| r.clone()))
         .spellcheck_skip(scan.inlines.iter().map(|i| i.close.clone()))
         .return_inserts_newline(true)
-        .on_input_key(App::editor_key)
-        .on_edit(|s: &mut App| s.edit_mut())
+        .on_input_key(|s: &mut H, ev, tx| s.desk().editor_key(ev, tx))
+        .on_edit(|s: &mut H| &mut s.desk().note.edit)
 }
 
 /// Код и разметку проверка правописания не касается.
@@ -131,7 +132,7 @@ fn strikes(scan: &Scan) -> Vec<(usize, usize, Option<Color>)> {
     struck.map(|i| (i.open.end, i.close.start, Some(muted()))).collect()
 }
 
-fn reader(s: &App) -> El {
+fn reader<H: Host>(s: Sight) -> El {
     let head = |size: f32, lh: f32| TextStyle { line_height: lh, ..font(size, 650.0) };
     let style = MarkdownStyle::neutral(false)
         .text(ink())
@@ -157,14 +158,14 @@ fn reader(s: &App) -> El {
         .scroll_wide(true)
         .wrap_anywhere(true)
         .windowed(true)
-        .on_link_tx(App::follow)
-        .on_task(|s: &mut App, _, at, done| s.check(at, done))
+        .on_link_tx(follow::<H>)
+        .on_task(|s: &mut H, _, at, done| s.desk().check(at, done))
         .build(&Kit::neutral(false))
         .w_full()
         .min_h(PAGE_H - 2.0 * PAD)
 }
 
-fn page(s: &App) -> El {
+fn page<H: Host>(s: Sight) -> El {
     let sheet = col()
         .w_full()
         .max_w(PAGE_W)
@@ -174,7 +175,7 @@ fn page(s: &App) -> El {
         .border(1.0, Color::srgb(0xE4DFF0))
         .radius(3.0)
         .shadow(2.0, 14.0, Color::srgba(0x4A358514))
-        .child(if s.reading { reader(s) } else { editor(s) });
+        .child(if s.reading { reader::<H>(s) } else { editor::<H>(s) });
     let desk = col()
         .key(PAGE)
         .w_full()
@@ -186,7 +187,7 @@ fn page(s: &App) -> El {
 }
 
 /// Считает слова без знаков разметки.
-fn stats(s: &App) -> El {
+fn stats(s: Sight) -> El {
     let picked = if s.reading { "" } else { s.edit().selected() };
     let (words, chars, minutes) =
         if picked.is_empty() { counts(&s.scan().plain) } else { counts(&Scan::new(picked).plain) };
@@ -194,48 +195,49 @@ fn stats(s: &App) -> El {
     ui::pill([("Words", grouped(words)), ("Characters", grouped(chars)), ("Reading", read)])
 }
 
-fn menu(s: &App) -> Option<El> {
-    let theme = App::theme();
+fn menu<H: Host>(s: &H) -> Option<El> {
+    let sight = s.sight();
+    let theme = H::theme();
     let mut list = col();
-    let anchor = match s.menu? {
+    let anchor = match sight.menu? {
         Menu::Style => {
-            let now = s.kind();
+            let now = sight.kind();
             for (name, kind) in KINDS {
-                let on = kind == now && !s.in_code();
+                let on = kind == now && !sight.in_code();
                 // Повторный выбор того же вида ничего не меняет, иначе заголовок пропал бы.
-                list = list.child(ui::menu_item(theme, name, on, None, move |s: &mut App, tx| {
-                    if s.kind() == kind { s.menu = None } else { s.set_kind(kind, tx) }
+                list = list.child(ui::menu_item(theme, name, on, None, move |s: &mut H, tx| {
+                    if s.sight().kind() == kind { s.desk().menu = None } else { s.desk().set_kind(kind, tx) }
                 }));
             }
-            list = list.child(ui::menu_item(theme, "Code", s.in_code(), None, App::code_block));
+            list = list.child(ui::menu_item(theme, "Code", sight.in_code(), None, |s: &mut H, tx| s.desk().code_block(tx)));
             "menu-style"
         }
         Menu::Link => {
             return Some(ui::link_popover(
                 theme,
-                &s.link,
-                s.bad_link,
-                |s: &mut App| &mut s.link,
-                App::link_key,
-                App::apply_link,
-                |s| s.menu = None,
+                &sight.editor.link,
+                sight.bad_link,
+                |s: &mut H| &mut s.desk().editor.link,
+                |s, ev, tx| s.desk().link_key(ev, tx),
+                |s, tx| s.desk().apply_link(tx),
+                |s| s.desk().menu = None,
             ));
         }
         Menu::More => {
-            let edits: [(&str, Action); 5] = [
-                ("Undo", |s, tx| s.change(tx, |e, _| e.undo())),
-                ("Redo", |s, tx| s.change(tx, |e, _| e.redo())),
-                ("Insert Table", App::table),
-                ("Insert Code Block", App::code_block),
-                ("Insert Divider", App::divider),
+            let edits: [(&str, Action<H>); 5] = [
+                ("Undo", |s, tx| s.desk().change(tx, |e, _| e.undo())),
+                ("Redo", |s, tx| s.desk().change(tx, |e, _| e.redo())),
+                ("Insert Table", |s, tx| s.desk().table(tx)),
+                ("Insert Code Block", |s, tx| s.desk().code_block(tx)),
+                ("Insert Divider", |s, tx| s.desk().divider(tx)),
             ];
-            let files: [(&str, Action); 3] = [
-                ("Export…", App::export),
-                ("Rename…", App::start_rename),
-                ("Move to Trash…", App::ask_delete),
+            let files: [(&str, Action<H>); 3] = [
+                ("Export…", H::export),
+                ("Rename…", H::start_rename),
+                ("Move to Trash…", H::ask_delete),
             ];
-            for (name, f) in edits.into_iter().filter(|_| !s.reading).chain(files) {
-                if name == "Export…" && !s.reading {
+            for (name, f) in edits.into_iter().filter(|_| !sight.reading).chain(files) {
+                if name == "Export…" && !sight.reading {
                     list = list.child(ui::menu_line());
                 }
                 list = list.child(ui::menu_item(theme, name, false, None, f));
@@ -243,5 +245,5 @@ fn menu(s: &App) -> Option<El> {
             "menu-more"
         }
     };
-    Some(ui::menu(list, anchor, |s: &mut App| s.menu = None))
+    Some(ui::menu(list, anchor, |s: &mut H| s.desk().menu = None))
 }

@@ -272,6 +272,9 @@ pub fn library_folder(app: &str) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os(format!("{}_LIBRARY", app.to_uppercase())) {
         return Some(p.into());
     }
+    if cfg!(windows) {
+        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join(app));
+    }
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support").join(app))
 }
 

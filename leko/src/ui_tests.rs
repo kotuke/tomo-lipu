@@ -4,8 +4,11 @@ use rune::{AccessibilityLink, ClipboardContent, Env, Key, KeyEvent, Mods, Runtim
 
 use shelf::ui::{SEARCH_FIELD, SIDEBAR, TITLE_FIELD, TITLEBAR};
 
-use crate::formula::Pos;
-use crate::state::*;
+use leko::formula::Pos;
+use leko::state::*;
+use leko::{Host, samples};
+
+use crate::App;
 
 const LEFT: f32 = SIDEBAR + GUTTER;
 const TOP: f32 = TITLEBAR + 33.0 + HEADER;
@@ -38,7 +41,7 @@ impl Ui {
 
     fn at(&self, cell: &str) -> (f32, f32) {
         let p = Pos::parse(cell).unwrap();
-        let d = self.0.state.doc();
+        let d = self.0.state.library.doc();
         (LEFT + d.col_x(p.col) + d.widths[p.col] / 2.0, TOP + (p.row as f32 + 0.5) * ROW)
     }
 
@@ -102,15 +105,15 @@ impl Ui {
     }
 
     fn shown(&self, cell: &str) -> String {
-        self.0.state.sheet().display(Pos::parse(cell).unwrap())
+        self.0.state.sight().sheet().display(Pos::parse(cell).unwrap())
     }
 
     fn input(&self, cell: &str) -> String {
-        self.0.state.sheet().input(Pos::parse(cell).unwrap()).to_owned()
+        self.0.state.sight().sheet().input(Pos::parse(cell).unwrap()).to_owned()
     }
 
     fn selection(&self) -> String {
-        self.0.state.selection().to_string()
+        self.0.state.sight().selection().to_string()
     }
 }
 
@@ -143,11 +146,11 @@ fn double_click_edits_in_place_and_escape_cancels() {
     ui.press(at);
     ui.press(at);
     ui.settle();
-    assert_eq!(ui.0.state.editing.map(|e| e.place), Some(Place::Cell));
+    assert_eq!(ui.0.state.sight().editing.map(|e| e.place), Some(Place::Cell));
     ui.type_text("9");
-    assert_eq!(ui.0.state.field.text, "$583.429", "курсор стоит в конце прежнего текста");
+    assert_eq!(ui.0.state.sight().field.text, "$583.429", "курсор стоит в конце прежнего текста");
     ui.key(Key::Escape);
-    assert_eq!((ui.shown("C3").as_str(), ui.0.state.editing), ("$583.42", None));
+    assert_eq!((ui.shown("C3").as_str(), ui.0.state.sight().editing), ("$583.42", None));
 }
 
 #[test]
@@ -159,7 +162,7 @@ fn the_formula_bar_edits_the_active_cell() {
     ui.key(Key::Enter);
     assert_eq!(ui.shown("G8"), "4800");
     ui.click("G8");
-    assert_eq!(ui.0.state.field.text, "=max(C2:C10)*2");
+    assert_eq!(ui.0.state.sight().field.text, "=max(C2:C10)*2");
 }
 
 #[test]
@@ -169,7 +172,7 @@ fn clicking_another_cell_commits_the_edit() {
     ui.type_text("hello");
     ui.click("B2");
     assert_eq!((ui.input("G9").as_str(), ui.selection().as_str()), ("hello", "B2"));
-    assert!(ui.0.state.editing.is_none());
+    assert!(ui.0.state.sight().editing.is_none());
 }
 
 #[test]
@@ -211,15 +214,15 @@ fn toolbar_formats_the_selection_and_sums_a_column() {
     ui.click_key("menu-format");
     ui.click_key("item-Number");
     assert_eq!(ui.shown("C2"), "2,400.00");
-    assert!(ui.0.state.sheet().style(Pos::new(9, 2)).bold);
-    assert_eq!(ui.0.state.menu, None);
+    assert!(ui.0.state.sight().sheet().style(Pos::new(9, 2)).bold);
+    assert_eq!(ui.0.state.sight().menu, None);
     ui.click("H8");
     ui.type_text("4");
     ui.key(Key::Enter);
     ui.type_text("5");
     ui.key(Key::Enter);
     ui.click_key("sum");
-    assert_eq!(ui.0.state.field.text, "=SUM(H8:H9)");
+    assert_eq!(ui.0.state.sight().field.text, "=SUM(H8:H9)");
     ui.key(Key::Enter);
     assert_eq!(ui.shown("H10"), "9");
 }
@@ -260,7 +263,7 @@ fn sheets_switch_search_and_appear() {
     ui.click_key("new-doc");
     ui.type_text("=1/3");
     ui.key(Key::Enter);
-    assert_eq!((ui.0.state.doc().title.as_str(), ui.shown("A1").as_str()), ("Untitled", "0.3333333333"));
+    assert_eq!((ui.0.state.library.doc().title.as_str(), ui.shown("A1").as_str()), ("Untitled", "0.3333333333"));
     ui.click_key(SEARCH_FIELD);
     ui.type_text("sintra");
     ui.settle();
@@ -275,7 +278,7 @@ fn a_column_edge_drag_resizes_it() {
     let x = LEFT + 132.0 - 3.0;
     let y = TOP - HEADER / 2.0;
     ui.drag((x, y), (x + 40.0, y));
-    assert_eq!(ui.0.state.doc().widths[0], 172.0);
+    assert_eq!(ui.0.state.library.doc().widths[0], 172.0);
     assert_eq!(ui.selection(), "C2:C10", "изменение ширины не трогает выделение");
 }
 
@@ -311,18 +314,18 @@ fn a_long_session_keeps_the_accessibility_tree_consistent() {
     for menu in ["menu-format", "menu-color", "menu-more", "menu-fill"] {
         ui.click_key(menu);
         ui.key(Key::Escape);
-        assert_eq!(ui.0.state.menu, None);
+        assert_eq!(ui.0.state.sight().menu, None);
     }
     ui.click_key("menu-fill");
     ui.click_key("item-Yellow");
-    assert_eq!(ui.0.state.sheet().style(Pos::new(3, 3)).fill, Some(0xFDF3D0));
+    assert_eq!(ui.0.state.sight().sheet().style(Pos::new(3, 3)).fill, Some(0xFDF3D0));
     ui.click_key("hide-sidebar");
     ui.click_key("show-sidebar");
     ui.click_key("doc-reading-list");
     ui.click("A30");
     ui.key(Key::PageDown);
     ui.settle();
-    assert_eq!(ui.0.state.sheet().style(Pos::new(0, 0)).fill, Some(0xF1F1F3));
+    assert_eq!(ui.0.state.sight().sheet().style(Pos::new(0, 0)).fill, Some(0xF1F1F3));
 }
 
 #[test]
@@ -361,7 +364,7 @@ fn a_sheet_goes_out_to_a_file_and_comes_back_by_drop() {
     assert!(std::fs::read_to_string(dir.join("Budget.CSV")).unwrap().starts_with("Category,Budget,Actual,Left,Used,,Summary,\r\nRent,2400,"));
     ui.0.drop_files(vec![dir.join("Budget.CSV")], Some((700.0, 400.0)));
     ui.settle();
-    assert_eq!((ui.0.state.doc().title.as_str(), ui.shown("D2"), ui.input("B11")), ("Budget", "0".into(), "4289".into()));
+    assert_eq!((ui.0.state.library.doc().title.as_str(), ui.shown("D2"), ui.input("B11")), ("Budget", "0".into(), "4289".into()));
     ui.0.drop_files(vec![dir.join("photo.png")], Some((700.0, 400.0)));
     ui.settle();
     assert_eq!(ui.0.state.library.notice.as_ref().unwrap().lines, ["Leko opens .xlsx and .csv files."]);
@@ -377,12 +380,12 @@ fn renaming_and_deleting_a_sheet() {
     ui.type_text("Home");
     ui.key(Key::Escape);
     ui.settle();
-    assert_eq!(ui.0.state.doc().title, "Monthly Budget");
+    assert_eq!(ui.0.state.library.doc().title, "Monthly Budget");
     ui.click_key("title");
     ui.type_text("Home");
     assert!(ui.0.find(TITLE_FIELD).is_some());
     ui.click("B2");
-    assert_eq!((ui.0.state.doc().title.as_str(), ui.selection().as_str()), ("Home", "B2"));
+    assert_eq!((ui.0.state.library.doc().title.as_str(), ui.selection().as_str()), ("Home", "B2"));
     ui.click_key("menu-more");
     ui.click_key("item-Move to Trash…");
     ui.click_key("cancel-delete");
@@ -390,7 +393,7 @@ fn renaming_and_deleting_a_sheet() {
     ui.click_key("menu-more");
     ui.click_key("item-Move to Trash…");
     ui.click_key("confirm-delete");
-    assert_eq!((ui.0.state.library.docs.len(), ui.0.state.doc().title.as_str()), (3, "Lisbon in April"));
+    assert_eq!((ui.0.state.library.docs.len(), ui.0.state.library.doc().title.as_str()), (3, "Lisbon in April"));
     assert_eq!(ui.selection(), "A1");
 }
 
@@ -405,7 +408,7 @@ fn a_right_click_in_the_list_acts_on_that_sheet() {
         ui.0.secondary_up(x, y);
         ui.settle();
     };
-    let title = |ui: &Ui| ui.0.state.doc().title.clone();
+    let title = |ui: &Ui| ui.0.state.library.doc().title.clone();
 
     menu(&mut ui, "doc-reading-list");
     for id in ["rename", "export", "delete"] {
@@ -462,7 +465,7 @@ fn everything_works_in_russian() {
         assert_eq!((ui.input("A20"), ui.input("A21")), ("1234.5₽".into(), "=IF(A20>0.5,A20*1.5,0)".into()));
         assert_eq!((ui.shown("A20"), ui.shown("A21")), ("1\u{A0}234,50\u{A0}₽".into(), "1851,75".into()));
         ui.click("A21");
-        assert_eq!(ui.0.state.field.text, "=IF(A20>0,5;A20*1,5;0)");
+        assert_eq!(ui.0.state.sight().field.text, "=IF(A20>0,5;A20*1,5;0)");
         // Открыть и закрыть правку, ничего не меняя: в книге всё остаётся как было.
         ui.key(Key::Enter);
         ui.key(Key::Enter);
@@ -485,7 +488,7 @@ fn everything_works_in_russian() {
 fn return_in_the_password_field_connects_to_the_server() {
     let dir = std::env::temp_dir().join(format!("leko-server-{}", std::process::id()));
     let mut ui = Ui::new();
-    ui.0.state.library = shelf::Library::open(dir.clone(), || crate::samples::all(0)).with_server("Test");
+    ui.0.state.library = shelf::Library::open(dir.clone(), || samples::all(0)).with_server("Test");
     ui.settle();
     ui.click_key("settings");
     ui.click_key("settings-server");

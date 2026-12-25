@@ -4,7 +4,9 @@ use rune::{AccessibilityLink, Block, ClipboardContent, Env, Key, KeyEvent, Mark,
 use shelf::Shell;
 use shelf::ui::SEARCH_FIELD;
 
-use crate::state::*;
+use nimi::state::*;
+
+use crate::App;
 
 struct Ui(Runtime<App>, AccessibilityLink);
 
@@ -76,11 +78,11 @@ impl Ui {
     }
 
     fn text(&self) -> &str {
-        &self.0.state.edit().text
+        &self.0.state.sight().edit().text
     }
 
     fn html(&self) -> String {
-        self.0.state.edit().to_html()
+        self.0.state.sight().edit().to_html()
     }
 }
 
@@ -105,19 +107,19 @@ fn toolbar_buttons_keep_the_selection_and_typing_goes_on() {
         [("bold", Mark::Bold), ("italic", Mark::Italic), ("underline", Mark::Underline), ("strike", Mark::Strike)]
     {
         ui.click_key(button);
-        assert_eq!(ui.0.state.edit().selected(), "word", "{button}");
-        assert!(ui.0.state.edit().has_mark(&mark), "{button}");
+        assert_eq!(ui.0.state.sight().edit().selected(), "word", "{button}");
+        assert!(ui.0.state.sight().edit().has_mark(&mark), "{button}");
     }
     ui.click_key("menu-color");
     ui.click_key("item-Red");
-    assert_eq!(ui.0.state.edit().active_color(), Some("#c9342b"));
+    assert_eq!(ui.0.state.sight().edit().active_color(), Some("#c9342b"));
     ui.key(Key::Right);
     ui.type_text("s");
     assert_eq!(ui.text(), "plain words", "после меню клавиши снова идут в текст");
     ui.cmd('a');
     ui.click_key("menu-more");
     ui.click_key("item-Clear Formatting");
-    assert!(ui.0.state.edit().marks().is_empty());
+    assert!(ui.0.state.sight().edit().marks().is_empty());
 }
 
 #[test]
@@ -126,15 +128,15 @@ fn paragraph_styles_and_lists() {
     ui.click_key("menu-style");
     ui.click_key("item-Title");
     ui.type_text("Plan");
-    assert_eq!(ui.0.state.style_name(), "Title");
+    assert_eq!(ui.0.state.sight().style_name(), "Title");
     ui.key(Key::Enter);
     ui.type_text("a");
-    assert_eq!(ui.0.state.style_name(), "Body", "после заголовка идёт обычный абзац");
+    assert_eq!(ui.0.state.sight().style_name(), "Body", "после заголовка идёт обычный абзац");
     ui.click_key("bullets");
     ui.key(Key::Enter);
     ui.key(Key::Tab);
     ui.type_text("b");
-    let blocks: Vec<_> = ui.0.state.edit().paragraphs().iter().map(|p| p.block).collect();
+    let blocks: Vec<_> = ui.0.state.sight().edit().paragraphs().iter().map(|p| p.block).collect();
     assert_eq!(blocks, [Block::Heading(1), Block::Bullet(0), Block::Bullet(1)]);
     ui.click_key("menu-more");
     ui.click_key("item-Insert Divider");
@@ -151,16 +153,16 @@ fn links_apply_to_the_selection_and_refuse_nonsense() {
     ui.click_key("menu-link");
     ui.type_text("nonsense");
     ui.key(Key::Enter);
-    assert!(ui.0.state.bad_link && ui.0.state.menu == Some(Menu::Link));
+    assert!(ui.0.state.sight().bad_link && ui.0.state.sight().menu == Some(Menu::Link));
     ui.cmd('a');
     ui.type_text("example.com");
     ui.key(Key::Enter);
     ui.settle();
-    assert_eq!(ui.0.state.edit().active_link(), Some("https://example.com"));
+    assert_eq!(ui.0.state.sight().edit().active_link(), Some("https://example.com"));
     ui.click_key("menu-link");
     ui.key(Key::Backspace);
     ui.click_key("apply-link");
-    assert_eq!((ui.0.state.edit().active_link(), ui.text()), (None, "see docs"));
+    assert_eq!((ui.0.state.sight().edit().active_link(), ui.text()), (None, "see docs"));
     ui.key(Key::Right);
     ui.type_text(" ");
     ui.click_key("menu-link");
@@ -177,7 +179,7 @@ fn formatted_text_pastes_with_its_formatting() {
     ui.0.paste_content(ClipboardContent::new("Hi there").with_html("<h2>Hi</h2><p><b>there</b></p>"));
     ui.settle();
     assert_eq!(ui.text(), "Hi\nthere");
-    assert_eq!(ui.0.state.edit().paragraphs()[0].block, Block::Heading(2));
+    assert_eq!(ui.0.state.sight().edit().paragraphs()[0].block, Block::Heading(2));
 }
 
 #[test]
@@ -447,7 +449,7 @@ fn icloud_folders_unfold_and_edits_reach_the_file() {
     std::fs::create_dir_all(&work).unwrap();
     std::fs::create_dir_all(dir.join("home")).unwrap();
     let file = work.join("Plan.docx");
-    let bytes = shelf::Body::export(&crate::text::Text::new(rune::TextEdit::new("First line")), "").unwrap();
+    let bytes = shelf::Body::export(&nimi::Text::new(rune::TextEdit::new("First line")), "").unwrap();
     std::fs::write(&file, &bytes).unwrap();
     let mut ui = Ui::new();
     let docs = std::mem::take(&mut ui.0.state.library.docs);
@@ -459,8 +461,8 @@ fn icloud_folders_unfold_and_edits_reach_the_file() {
     ui.click_key("file-com~apple~CloudDocs/Work/Plan.docx");
     ui.wait("cloud-status");
     assert_eq!(ui.0.state.library.doc().title, "Plan");
-    ui.0.state.edit_mut().set_caret(0);
-    ui.0.state.edit_mut().insert("New ");
+    ui.0.state.desk().edit_mut().set_caret(0);
+    ui.0.state.desk().edit_mut().insert("New ");
     for _ in 0..1000 {
         ui.0.update(|_: &mut App, tx| tx.request_poll());
         ui.frame();
@@ -469,7 +471,7 @@ fn icloud_folders_unfold_and_edits_reach_the_file() {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let now = <crate::text::Text as shelf::Body>::import(std::fs::read(&file).unwrap()).unwrap();
+    let now = <nimi::Text as shelf::Body>::import(std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(now[0].body.edit.text, "New First line");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["shelf", "leko", "nimi", "pona", "fake-google"]
+members = ["shelf", "leko", "nimi", "pona", "together", "fake-google"]
 resolver = "3"
 
 [workspace.package]

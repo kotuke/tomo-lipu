@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::format::{self, Format};
-use crate::formula::{CalcError, Expr, Lookup, Pos, Range, Value, shift};
+use crate::formula::{COLS, CalcError, Expr, Lookup, Pos, ROWS, Range, Value, shift};
 
 const UNDO_LIMIT: usize = 100;
 
@@ -155,6 +155,8 @@ pub struct Sheet {
     given: HashMap<Pos, Given>,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// Глубина отмены. В отличие от `undo.len()` не упирается в предел, когда старые шаги выпадают.
+    depth: usize,
     /// Растёт с каждой правкой: по нему автосохранение узнаёт, что лист изменился.
     revision: u64,
 }
@@ -371,12 +373,24 @@ impl Sheet {
         self.cells.keys().fold(Pos::default(), |a, b| Range::new(a, *b).hi)
     }
 
+    /// Выделение целых столбцов не должно заводить по тысяче пустых ячеек на столбец: оформляем
+    /// до последней заполненной строки, но не меньше одной.
+    pub fn used(&self, r: Range) -> Range {
+        if r.hi.row - r.lo.row + 1 < ROWS && r.hi.col - r.lo.col + 1 < COLS {
+            return r;
+        }
+        let last = self.last_used();
+        let hi = Pos::new(r.hi.row.min(last.row).max(r.lo.row), r.hi.col.min(last.col).max(r.lo.col));
+        Range::new(r.lo, hi)
+    }
+
     pub fn contains_text(&self, lower: &str) -> bool {
         self.cells.values().any(|c| c.input.to_lowercase().contains(lower))
     }
 
     pub fn undo(&mut self) -> bool {
         let Some(step) = self.undo.pop() else { return false };
+        self.depth -= 1;
         let back = self.travel(step);
         self.redo.push(back);
         true
@@ -386,6 +400,7 @@ impl Sheet {
         let Some(step) = self.redo.pop() else { return false };
         let back = self.travel(step);
         self.undo.push(back);
+        self.depth += 1;
         true
     }
 
@@ -410,6 +425,7 @@ impl Sheet {
     pub fn forget_history(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.depth = 0;
     }
 
     pub fn revision(&self) -> u64 {
@@ -442,6 +458,28 @@ impl Sheet {
             self.undo.remove(0);
         }
         self.undo.push(Step::new());
+        self.depth += 1;
+    }
+
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Склеивает в один шаги отмены, сделанные глубже `depth`.
+    pub fn join(&mut self, depth: usize) {
+        let steps = self.depth.saturating_sub(depth).min(self.undo.len());
+        if steps < 2 {
+            return;
+        }
+        let mut whole = Step::new();
+        for step in self.undo.drain(self.undo.len() - steps..) {
+            for (p, old) in step {
+                // Прежнее содержимое знает самый ранний шаг.
+                whole.entry(p).or_insert(old);
+            }
+        }
+        self.undo.push(whole);
+        self.depth = depth + 1;
     }
 
     /// Ячейка для правки. Прежнее содержимое попадает в текущий шаг отмены.
