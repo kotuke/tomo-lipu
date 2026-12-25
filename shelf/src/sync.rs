@@ -523,7 +523,7 @@ impl<B: Body> Library<B> {
         }
     }
 
-    /// Документ остаётся на этом компьютере, файл в Google или iCloud больше не меняется.
+    /// Документ остаётся на этом компьютере, файл в Google, iCloud или на сервере больше не меняется.
     pub(crate) fn unlink(&mut self, id: &str) {
         if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
             d.link = None;

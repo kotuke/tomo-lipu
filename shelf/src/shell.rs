@@ -10,12 +10,15 @@ use rune::{
 };
 
 use crate::google::{Cloud, Side, Wish, wake_with};
-use crate::icloud::Arrival;
+use crate::icloud::{Arrival, Spot};
 use crate::library::{Body, Doc, Library, Notice, last_placement, library_folder};
 use crate::lang::{self, is_russian, t};
 use crate::ooxml;
 use crate::tr;
 use crate::ui::{TITLE_FIELD, TITLEBAR, Theme};
+
+/// Первое поле окошка «Connect to a Server».
+pub(crate) const SERVER_FIELD: &str = "server-address";
 
 /// Пункт меню: название и действие.
 pub type Command<S> = (&'static str, fn(&mut S, &mut Tx));
@@ -74,8 +77,8 @@ pub trait Shell: Sized + 'static {
         tx.request_poll();
     }
 
-    /// Открывает файл из дерева iCloud. У книги с несколькими листами показывает последний, где работали.
-    fn open_icloud_file(&mut self, path: &str, tx: &mut Tx) {
+    /// Открывает файл из дерева iCloud или сервера. У книги с несколькими листами показывает последний, где работали.
+    fn open_placed_file(&mut self, path: &str, tx: &mut Tx) {
         let lib = self.library();
         let here = |d: &Doc<Self::Body>| d.file.as_ref().is_some_and(|l| l.path == path);
         if here(lib.doc()) {
@@ -131,8 +134,10 @@ pub trait Shell: Sized + 'static {
             .item(PopupItem::new("rename", tr!("Rename…")))
             .item(PopupItem::new("export", tr!("Export…")));
         let lib = self.library();
-        let in_icloud = lib.position(id).is_some_and(|i| lib.docs[i].file.is_some());
-        if in_icloud {
+        let spot = lib.position(id).and_then(|i| lib.docs[i].file.as_ref()).map(|l| l.spot());
+        if spot == Some(Spot::Server) {
+            menu = menu.separator().item(PopupItem::new("unlink", tr!("Disconnect from the Server")));
+        } else if spot.is_some() {
             menu = menu
                 .separator()
                 .item(PopupItem::new("reveal", tr!("Show in Finder")))
@@ -306,7 +311,39 @@ pub trait Shell: Sized + 'static {
             .item(PopupItem::new("disconnect", tr!("Disconnect iCloud")));
         tx.popup_menu(menu, "icloud", |s: &mut Self, picked, tx| match picked {
             Some("refresh") => s.connect_icloud(tx),
-            Some("disconnect") => s.library_mut().disconnect_icloud(),
+            Some("disconnect") => s.library_mut().disconnect(Spot::Icloud),
+            _ => {}
+        });
+    }
+
+    /// Спрашивает адрес и пароль сервера WebDAV.
+    fn connect_server(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        let lib = self.library_mut();
+        lib.settings = false;
+        lib.ask_server();
+        tx.focus(SERVER_FIELD, true);
+    }
+
+    fn join_server(&mut self, tx: &mut Tx) {
+        self.library_mut().join_server();
+        tx.request_poll();
+    }
+
+    /// Меню у заголовка с адресом сервера.
+    fn server_menu(&mut self, tx: &mut Tx) {
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("refresh", tr!("Refresh")))
+            .item(PopupItem::new("change", tr!("Change Address or Password…")))
+            .separator()
+            .item(PopupItem::new("disconnect", tr!("Disconnect the Server")));
+        tx.popup_menu(menu, "server", |s: &mut Self, picked, tx| match picked {
+            Some("refresh") => {
+                s.library_mut().refresh_server();
+                tx.request_poll();
+            }
+            Some("change") => s.connect_server(tx),
+            Some("disconnect") => s.library_mut().disconnect(Spot::Server),
             _ => {}
         });
     }
@@ -344,9 +381,18 @@ pub trait Shell: Sized + 'static {
     fn upload_doc(&mut self, id: String, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
-        if lib.position(&id).is_some_and(|i| lib.docs[i].file.is_some()) {
-            let line = tr!("Changes are saved there on their own. To put a copy in Google, choose Disconnect from iCloud first.");
-            lib.notice = Some(failure(tr!("Already in iCloud"), line));
+        if let Some(l) = lib.position(&id).and_then(|i| lib.docs[i].file.as_ref()) {
+            let (title, line) = match l.spot() {
+                Spot::Icloud => (
+                    tr!("Already in iCloud"),
+                    tr!("Changes are saved there on their own. To put a copy in Google, choose Disconnect from iCloud first."),
+                ),
+                Spot::Server => (
+                    tr!("Already on the server"),
+                    tr!("Changes are saved there on their own. To put a copy in Google, choose Disconnect from the Server first."),
+                ),
+            };
+            lib.notice = Some(failure(title, line));
             return;
         }
         if lib.position(&id).is_some_and(|i| lib.docs[i].link.is_some()) {
@@ -421,7 +467,7 @@ pub trait Shell: Sized + 'static {
             self.library_mut().admit(file, found, tx.unix_ms());
             self.enter(tx);
         }
-        let files = self.library_mut().icloud.as_mut().map(|c| std::mem::take(&mut c.arrived)).unwrap_or_default();
+        let files = self.library_mut().take_arrived();
         for a in files {
             changed = true;
             if !self.library().is_wanted_file(&a) {
@@ -623,6 +669,7 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
         ]);
     }
     items.push(file("Connect iCloud…", "connect-icloud", S::connect_icloud));
+    items.push(file("Connect to a Server…", "connect-server", S::connect_server));
     let about = "orderFrontStandardAboutPanel:";
     items.push(MenuItem::new(tr!("Check for Updates…"), S::check_updates).id("updates").after(about));
     let settings = MenuItem::new(tr!("Settings…"), S::show_settings).id("settings").after(about);

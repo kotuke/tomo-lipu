@@ -124,7 +124,7 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
         match library_folder(Self::NAME) {
-            Some(folder) => Self::new(Library::open(folder, || samples::all(now)).with_google(Self::NAME).with_icloud(None).with_updates(Self::NAME)),
+            Some(folder) => Self::new(Library::open(folder, || samples::all(now)).with_google(Self::NAME).with_icloud(None).with_server(Self::NAME).with_updates(Self::NAME)),
             None => Self::default(),
         }
     }
@@ -298,7 +298,7 @@ impl App {
 
     /// Клавиши окна, когда ни одно текстовое поле их не забрало.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.menu.is_some() || tx.text_focused() {
+        if self.menu.is_some() || tx.text_focused() || self.library.has_dialog() {
             return false;
         }
         let shift = ev.mods.shift;

@@ -205,7 +205,7 @@ fn names_follow_and_missing_files_are_noticed() {
     fs::write(d.at(moved), "one").unwrap();
     d.settle(100.0);
     assert_eq!(d.status(), "Saved in iCloud");
-    d.lib.disconnect_icloud();
+    d.lib.disconnect(Spot::Icloud);
     d.lib.save_now(9);
     assert!(d.lib.doc().file.is_none() && Disk::open_library(&d.dir).icloud_tree().is_none());
 }
@@ -281,4 +281,174 @@ fn simple_formats_open_as_a_copy() {
     d.settle(1.0);
     d.settle(10.0);
     assert_eq!(d.text(LOG), "one");
+}
+
+// --- Сервер ---------------------------------------------------------------------------------------
+
+use crate::server::tests::Fake;
+
+const REMOTE: &str = "/dav/Work/a.txt";
+
+struct Net {
+    dir: Temp,
+    fake: Fake,
+    keys: Credentials,
+    lib: Library<Note>,
+}
+
+impl Net {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let (dir, keys) = (Temp::new(name), Credentials::memory());
+        fs::create_dir_all(dir.0.join("home")).unwrap();
+        let lib = Self::open_library(&dir, &keys);
+        let mut n = Self { dir, fake: Fake::new(files, true), keys, lib };
+        n.join("secret");
+        n
+    }
+
+    fn open_library(dir: &Temp, keys: &Credentials) -> Library<Note> {
+        Library::open(dir.0.join("home"), Vec::new).with_server_keys("Test", keys.clone())
+    }
+
+    fn join(&mut self, password: &str) {
+        self.lib.ask_server();
+        self.lib.joining.address.replace_text(self.fake.address());
+        self.lib.joining.user.replace_text("me");
+        self.lib.joining.password.replace_text(password);
+        self.lib.join_server();
+        self.settle(0.0);
+    }
+
+    fn settle(&mut self, t: f64) {
+        for _ in 0..5000 {
+            self.lib.notice(t, 9);
+            self.lib.follow(t);
+            for a in self.lib.take_arrived() {
+                self.lib.accept(a, t, 9);
+            }
+            if self.lib.server.as_ref().unwrap().running == 0 {
+                self.lib.save_now(9);
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("потоки не закончили работу");
+    }
+
+    fn open(&mut self) {
+        self.lib.fetch_file(REMOTE);
+        self.settle(0.0);
+    }
+
+    fn status(&self) -> String {
+        self.lib.status().map(|s| s.text).unwrap_or_default()
+    }
+}
+
+#[test]
+fn server_file_is_edited_in_place() {
+    let mut n = Net::new("server-edit", &[(REMOTE, "one"), ("/dav/photo.jpg", "x")]);
+    assert!(!n.lib.joining.shown && n.lib.joining.password.text.is_empty());
+    let d = n.lib.server_tree().unwrap();
+    assert!(d.has(REMOTE) && !d.has("/dav/photo.jpg"));
+    n.open();
+    assert_eq!((n.lib.doc().title.as_str(), n.lib.doc().0.as_str(), n.status().as_str()), ("a", "one", "Saved on the server"));
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    assert!(n.lib.is_unsent() && n.fake.text(REMOTE) == "one");
+    n.settle(1.0 + IDLE);
+    assert_eq!((n.fake.text(REMOTE).as_str(), n.status().as_str()), ("one two", "Saved on the server"));
+    // Чужая правка приходит сама, а пока её нет, файл целиком не качаем.
+    n.fake.log.lock().unwrap().clear();
+    n.settle(20.0);
+    assert_eq!(*n.fake.log.lock().unwrap(), ["HEAD"]);
+    n.fake.put(REMOTE, "theirs");
+    n.settle(40.0);
+    assert_eq!(n.lib.doc().0, "theirs");
+    let name = n.lib.doc().id.clone();
+    assert!(n.lib.place_of(&name).is_none(), "в Finder показывать нечего");
+}
+
+#[test]
+fn server_clash_asks_which_version_stays() {
+    for (side, want) in [(Side::Mine, "one mine"), (Side::Google, "other")] {
+        let mut n = Net::new("server-clash", &[(REMOTE, "one")]);
+        n.open();
+        n.lib.doc_mut().0.push_str(" mine");
+        n.settle(1.0);
+        // Начинается с той же буквы: по ней `Note` узнаёт своё место в файле.
+        n.fake.put(REMOTE, "other");
+        n.settle(1.0 + IDLE);
+        n.settle(2.0 + IDLE);
+        assert!(n.lib.has_file_clash() && n.fake.text(REMOTE) == "other");
+        n.lib.resolve_file(side, 30.0, 9);
+        n.settle(30.0 + IDLE);
+        assert_eq!((n.lib.doc().0.as_str(), n.fake.text(REMOTE).as_str()), (want, want));
+    }
+}
+
+#[test]
+fn server_edit_waits_for_the_network_and_a_restart() {
+    let mut n = Net::new("server-offline", &[(REMOTE, "one")]);
+    n.open();
+    *n.fake.broken.lock().unwrap() = Some(("GET", 503));
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    n.settle(1.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "one");
+    n.lib.save_now(9);
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    *n.fake.broken.lock().unwrap() = None;
+    assert!(n.lib.server_tree().is_some_and(|d| d.has(REMOTE)), "дерево видно до ответа сервера");
+    n.settle(100.0);
+    n.settle(100.0 + IDLE);
+    assert_eq!((n.lib.doc().0.as_str(), n.fake.text(REMOTE).as_str()), ("one two", "one two"));
+    let kept = fs::read_to_string(n.dir.0.join("home").join(ADDRESS_FILE)).unwrap();
+    assert!(!kept.contains("secret"));
+}
+
+#[test]
+fn server_refusal_keeps_the_edit_here() {
+    let mut n = Net::new("server-refusal", &[(REMOTE, "one")]);
+    n.open();
+    *n.fake.broken.lock().unwrap() = Some(("PUT", 403));
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    n.settle(1.0 + IDLE);
+    assert_eq!((n.fake.text(REMOTE).as_str(), n.lib.doc().0.as_str()), ("one", "one two"));
+    assert_eq!(n.status(), "Change isn’t on the server");
+}
+
+#[test]
+fn server_file_is_renamed_with_its_document() {
+    let mut n = Net::new("server-rename", &[(REMOTE, "one"), ("/dav/Work/taken.txt", "2")]);
+    n.open();
+    let rename = |n: &mut Net, title: &str, t: f64| {
+        n.lib.title.replace_text(title);
+        n.lib.renaming = true;
+        n.lib.rename(9);
+        n.settle(t);
+        n.settle(t + IDLE);
+    };
+    rename(&mut n, "план", 20.0);
+    assert_eq!(n.fake.text("/dav/Work/план.txt"), "one");
+    rename(&mut n, "taken", 40.0);
+    assert_eq!((n.fake.text("/dav/Work/план.txt").as_str(), n.fake.text("/dav/Work/taken.txt").as_str()), ("one", "2"));
+    assert!(n.lib.notice.is_some());
+}
+
+#[test]
+fn wrong_password_keeps_the_dialog_and_disconnect_forgets_it() {
+    let mut n = Net::new("server-password", &[(REMOTE, "one")]);
+    n.open();
+    n.join("wrong");
+    assert!(n.lib.joining.shown && n.lib.joining.error.is_some());
+    n.lib.leave_server();
+    assert!(n.lib.server_tree().is_some(), "прежнее подключение на месте");
+    n.lib.disconnect(Spot::Server);
+    n.lib.save_now(9);
+    assert!(n.lib.doc().file.is_none() && n.lib.doc().0 == "one");
+    assert!(n.keys.read("Test – WebDAV").unwrap().is_none());
+    assert!(Net::open_library(&n.dir, &n.keys).server_tree().is_none());
+    assert_eq!(n.fake.text(REMOTE), "one");
 }

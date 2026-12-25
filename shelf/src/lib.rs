@@ -8,6 +8,7 @@ pub mod icons;
 pub mod lang;
 mod library;
 pub mod ooxml;
+mod server;
 mod shell;
 mod sync;
 pub mod ui;

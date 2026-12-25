@@ -52,7 +52,7 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64);
         match library_folder(Self::NAME) {
-            Some(folder) => Self::new(Library::open(folder, || samples::all(now)).with_google(Self::NAME).with_icloud(None).with_updates(Self::NAME)),
+            Some(folder) => Self::new(Library::open(folder, || samples::all(now)).with_google(Self::NAME).with_icloud(None).with_server(Self::NAME).with_updates(Self::NAME)),
             None => Self::default(),
         }
     }
