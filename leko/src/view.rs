@@ -46,7 +46,7 @@ fn cell_font(bold: bool, italic: bool) -> TextStyle {
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("sheet-editor").child(toolbar(s)).child(formula_bar::<H>(s.sight())).child(grid::<H>(s.sight()));
+    let main = col().key("sheet-editor").child(toolbar(s, cx)).child(formula_bar::<H>(s.sight())).child(grid::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -60,8 +60,8 @@ fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
 
 // --- Панель инструментов и строка формул ----------------------------------------------------------
 
-fn toolbar<H: Host>(s: &H) -> El {
-    let bar = ui::toolbar(s);
+fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
+    let bar = ui::toolbar(s, cx);
     let s = s.sight();
     let st = s.sheet().style(s.anchor);
     let align = s.sheet().align(s.anchor);
@@ -403,7 +403,7 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                 ("Export…", H::export),
             ];
             let last: [(&str, Action<H>); 2] = [("Rename…", H::start_rename), ("Move to Trash…", H::ask_delete)];
-            for (name, f) in items.into_iter().chain(s.google_items()).chain(last) {
+            for (name, f) in items.into_iter().chain(s.cloud_items()).chain(last) {
                 if name == "Export…" {
                     list = list.child(ui::menu_line());
                 }

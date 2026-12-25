@@ -18,12 +18,14 @@ use rune::rune_json::{Value, json};
 use rune::credentials::Credentials;
 use rune::{TextEdit, Tx, WakeKey};
 
+use crate::browser::{Account, Service, Stop};
 use crate::google::drive::{Drive, Item, Listing, ROOT};
 use crate::google::{Side, Status, wake};
-use crate::library::{Body, Foreign, Imported, Library, Notice};
+use crate::library::{Body, Doc, Foreign, Imported, Library, Notice};
 use crate::ooxml::Losses;
 use crate::server::{self, ADDRESS_FILE, Keys, Mark, Refusal, Server};
 use crate::shell::file_name;
+use crate::lang::t;
 use crate::tr;
 
 /// Как раздел называется в окне.
@@ -34,7 +36,7 @@ const SERVER_FILE: &str = "server.state";
 /// Прежние версии файлов: каждая сохраняется один раз, перед первой нашей записью.
 const ORIGINALS: &str = "Originals";
 /// Папка iCloud Drive среди папок программ. Остальные названы по программам: `com~apple~Pages`.
-const DRIVE: &str = "com~apple~CloudDocs";
+const DRIVE: &str = if cfg!(windows) { "iCloudDrive" } else { "com~apple~CloudDocs" };
 
 const WATCH: WakeKey = WakeKey::new(0x4943_4C44);
 /// Пауза в работе, после которой правки уходят в файл, и предел ожидания.
@@ -235,12 +237,62 @@ enum Fail {
 }
 
 enum Event {
-    Listed(Result<Vec<Item>, String>),
+    Listed(Result<Vec<Item>, NoList>),
     Opened { path: String, copy: bool, got: Result<Found, String> },
     Looked { doc: String, got: Result<Look, Trouble> },
     Saved { doc: String, path: String, seen: u64, old: Stamp, done: Result<Stamp, Fail> },
     Renamed { doc: String, title: String, done: Result<String, String> },
     Joined(Result<Box<Server>, String>),
+    /// Чем кончился вход в браузере. `None`, если его отменили.
+    Signed(Option<Result<Box<Server>, String>>),
+    Folders(Result<Vec<Folder>, String>),
+    Put { doc: String, seen: u64, done: Result<Placed, String> },
+}
+
+/// Папка, в которую можно положить документ.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Folder {
+    pub path: String,
+    /// «Газпром / Договоры».
+    pub label: String,
+}
+
+/// Новый файл на сервере.
+struct Placed {
+    path: String,
+    place: String,
+    /// Имя могло оказаться занято, и файл получил другое.
+    title: String,
+    stamp: Stamp,
+}
+
+/// Окошко «куда сохранить».
+#[derive(Default)]
+pub(crate) struct Putting {
+    /// Документ, который сохраняют. `None`, пока окошко закрыто.
+    pub doc: Option<String>,
+    pub search: TextEdit,
+    /// `None`, пока список не пришёл.
+    pub folders: Option<Result<Vec<Folder>, String>>,
+}
+
+/// Почему список не пришёл.
+struct NoList {
+    why: String,
+    /// Сервер не принял пароль: пора войти снова.
+    locked: bool,
+}
+
+impl From<String> for NoList {
+    fn from(why: String) -> Self {
+        Self { why, locked: false }
+    }
+}
+
+impl From<Refusal> for NoList {
+    fn from(r: Refusal) -> Self {
+        Self { why: r.text(), locked: r == Refusal::SignIn }
+    }
 }
 
 /// То, что ждёт, пока окно закончит начатую правку.
@@ -275,6 +327,20 @@ impl Spot {
     }
 }
 
+/// Как называть место в сообщениях. У безымянного сервера вместо имени слова «на сервере».
+#[derive(Clone, Copy)]
+pub(crate) struct PlaceName(Option<&'static str>);
+
+impl PlaceName {
+    /// Обе строки берутся из словаря, в `named` имя встаёт на место `{}`.
+    pub(crate) fn words(self, named: &'static str, plain: &'static str) -> String {
+        match self.0 {
+            Some(name) => crate::lang::fill(t(named), &[&name]),
+            None => t(plain).into(),
+        }
+    }
+}
+
 /// Откуда читать и куда писать.
 #[derive(Clone)]
 enum Place {
@@ -293,6 +359,10 @@ pub(crate) struct Icloud {
     /// `None`, пока iCloud не подключили.
     tree: Option<Drive>,
     trouble: Option<String>,
+    pub(crate) locked: bool,
+    /// Сервер, который приложение знает само.
+    pub(crate) service: Option<Service>,
+    signing: Option<Stop>,
     dirty: bool,
     pub(crate) opening: Vec<String>,
     /// Файл, который нажали последним, и документ, открытый в ту минуту.
@@ -330,6 +400,9 @@ impl Icloud {
             home,
             tree,
             trouble: None,
+            locked: false,
+            service: None,
+            signing: None,
             dirty: false,
             opening: Vec::new(),
             wanted: None,
@@ -353,9 +426,18 @@ impl Icloud {
     /// Имя раздела в боковой панели.
     pub(crate) fn name(&self) -> &str {
         match &self.place {
+            Place::Server(_) if self.service.is_some() => self.service.map_or("", |s| t(s.name)),
             Place::Server(Some(s)) => s.host(),
             Place::Server(None) => "",
             Place::Disk(_) => NAME,
+        }
+    }
+
+    /// Под каким именем вошли на сервер.
+    pub(crate) fn user(&self) -> String {
+        match &self.place {
+            Place::Server(Some(s)) => s.user.clone(),
+            _ => String::new(),
         }
     }
 
@@ -396,11 +478,11 @@ pub(crate) fn extension(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
-/// Обходит папки. `kinds` это расширения, которые приложение правит на месте, `copies` — открывает копией.
-fn list(base: &Path, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) -> Result<Vec<Item>, String> {
+/// Обходит папки. `takes` узнаёт файлы, которые приложение открывает само, `foreign` — форматы iWork.
+fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     let mut queue = vec![(DRIVE.to_owned(), ROOT.to_owned(), 0)];
-    if let Some(f) = foreign {
+    for f in foreign {
         // Документы Pages и Numbers по умолчанию лежат в папках этих программ, а не в iCloud Drive.
         let own = format!("com~apple~{}/Documents", f.app);
         if base.join(&own).is_dir() {
@@ -428,13 +510,14 @@ fn list(base: &Path, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) 
             }
             let path = format!("{folder}/{name}");
             let ext = extension(&name);
-            let theirs = foreign.is_some_and(|f| f.ext == ext) || kind.is_file() && copies.contains(&ext.as_str());
+            // Документ iWork бывает и папкой.
+            let ours = foreign.iter().any(|f| f.ext == ext) || kind.is_file() && takes(&ext);
             if kind.is_dir() && !PACKAGES.contains(&ext.as_str()) {
                 if depth < DEEPEST {
                     out.push(Item::new(path.clone(), name, id.clone(), true));
                     queue.push((path.clone(), path, depth + 1));
                 }
-            } else if theirs || kind.is_file() && kinds.contains(&ext.as_str()) {
+            } else if ours {
                 let stem = name[..name.len() - ext.len() - 1].to_owned();
                 out.push(Item::new(path, stem, id.clone(), false));
             }
@@ -450,8 +533,8 @@ fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     Ok((Stamp::new(&m, &bytes), bytes))
 }
 
-fn sheets<B: Body>(bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
-    Ok(pack(B::import(bytes)?))
+fn sheets<B: Body>(ext: &str, bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
+    Ok(pack(B::import_file(ext, bytes)?))
 }
 
 fn pack<B: Body>(docs: Vec<Imported<B>>) -> Vec<Sheet> {
@@ -474,16 +557,20 @@ impl Place {
         if matches!(self, Self::Disk(_)) { STATE_FILE } else { SERVER_FILE }
     }
 
-    fn list(&self, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) -> Result<Vec<Item>, String> {
+    fn list<B: Body>(&self) -> Result<Vec<Item>, NoList> {
+        let takes = |ext: &str| B::kind_of(ext).is_some();
         match self {
-            Self::Disk(base) => list(base, kinds, copies, foreign),
+            Self::Disk(base) => {
+                let foreign: Vec<_> = B::KINDS.iter().filter_map(|k| B::foreign(k.foreign?.ext)).map(|(f, _)| f).collect();
+                Ok(list(base, &takes, &foreign)?)
+            }
             Self::Server(None) => Ok(Vec::new()),
             Self::Server(Some(s)) => {
                 let ours = |name: &str| {
                     let ext = extension(name);
-                    [kinds, copies].concat().contains(&ext.as_str()) || foreign.is_some_and(|f| f.ext == ext)
+                    takes(&ext) || B::foreign(&ext).is_some()
                 };
-                let found = s.list().map_err(|e| e.text())?;
+                let found = s.list()?;
                 let item = |(e, parent): (server::Entry, String)| {
                     let name = if e.folder { e.name } else { stem(&e.name) };
                     Item::new(e.path, name, if parent.is_empty() { ROOT.to_owned() } else { parent }, e.folder)
@@ -573,9 +660,38 @@ impl Place {
     }
 }
 
+/// Сохраняет документ новым файлом. Занятое имя получает номер.
+fn create<B: Body>(s: &Server, folder: &str, title: &str, ext: &str, body: &Value) -> Result<Placed, String> {
+    const TRIES: usize = 50;
+    let body = B::load(body).ok_or_else(|| tr!("The document can’t be read back.").to_owned())?;
+    let bytes = body.export(title)?;
+    let place = B::import_file(ext, bytes.clone())?.into_iter().next().map(|d| d.place).unwrap_or_default();
+    for n in 1..=TRIES {
+        let title = if n == 1 { title.to_owned() } else { format!("{title} {n}") };
+        let path = format!("{folder}/{}.{ext}", file_name(&title));
+        match s.create(&path, &bytes) {
+            Ok(mark) => return Ok(Placed { stamp: afar(&mark, &bytes), path, place, title }),
+            Err(Refusal::Changed) => {}
+            Err(e) => return Err(e.text()),
+        }
+    }
+    Err(tr!("There is already a file named “{}” in this folder.", title))
+}
+
+/// Папки из полного списка вместе с путём до них.
+fn labels(all: Vec<(server::Entry, String)>) -> Vec<Folder> {
+    let mut out: Vec<Folder> = Vec::new();
+    for (e, parent) in all.into_iter().filter(|(e, _)| e.folder) {
+        // Родитель в списке всегда раньше.
+        let above = out.iter().find(|f| f.path == parent).map(|f| format!("{} / ", f.label));
+        out.push(Folder { label: above.unwrap_or_default() + &e.name, path: e.path });
+    }
+    out
+}
+
 fn open<B: Body>(place: &Place, path: &str) -> Result<Found, String> {
     let (stamp, bytes, _) = place.read(path).map_err(|e| e.text())?;
-    Ok(Found { stamp, docs: sheets::<B>(bytes)? })
+    Ok(Found { stamp, docs: sheets::<B>(&extension(path), bytes)? })
 }
 
 fn look<B: Body>(place: &Place, path: &str, old: Stamp) -> Result<Look, Trouble> {
@@ -586,7 +702,7 @@ fn look<B: Body>(place: &Place, path: &str, old: Stamp) -> Result<Look, Trouble>
     if stamp.hash == old.hash {
         return Ok(Look::Same(stamp));
     }
-    Ok(Look::Changed(Found { stamp, docs: sheets::<B>(bytes).map_err(Trouble::Disk)? }))
+    Ok(Look::Changed(Found { stamp, docs: sheets::<B>(&extension(path), bytes).map_err(Trouble::Disk)? }))
 }
 
 struct Save {
@@ -611,7 +727,7 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
         return Ok(stamp);
     }
     // Перечитываем то, что получилось: в файл попадает только то, что видно в окне.
-    let back = B::import(new.clone()).map_err(Fail::Refused)?.into_iter().find(|d| d.place == s.place);
+    let back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?.into_iter().find(|d| d.place == s.place);
     if !body.is_same(&back.map(|d| d.body).unwrap_or_default()) {
         return Err(Fail::Refused(tr!("This change can’t be saved in this file without damaging it.").into()));
     }
@@ -748,7 +864,14 @@ impl<B: Body> Library<B> {
     /// Разрешает работать с iCloud Drive. Папку `Mobile Documents` можно подменить: `SHELF_ICLOUD`
     /// в окружении или `base` в тестах.
     pub fn with_icloud(mut self, base: Option<PathBuf>) -> Self {
-        let usual = || Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Mobile Documents"));
+        let usual = || {
+            if cfg!(windows) {
+                // Папку создаёт iCloud для Windows. Без него предлагать нечего.
+                let home = PathBuf::from(std::env::var_os("USERPROFILE")?);
+                return home.join(DRIVE).is_dir().then_some(home);
+            }
+            Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Mobile Documents"))
+        };
         let base = base.or_else(|| std::env::var_os("SHELF_ICLOUD").map(Into::into)).or_else(usual);
         self.icloud = self.folder.clone().zip(base).map(|(home, base)| Icloud::new(base, home));
         self
@@ -764,6 +887,15 @@ impl<B: Body> Library<B> {
     fn with_server_keys(mut self, app: &str, store: Credentials) -> Self {
         self.server = self.folder.clone().map(|home| Icloud::server(Keys::new(store, app), home));
         self
+    }
+
+    /// То же для сервера, который приложение знает само: входят в него через браузер.
+    pub fn with_service(self, app: &str, service: Service) -> Self {
+        let mut lib = self.with_server(app);
+        if let Some(c) = &mut lib.server {
+            c.service = Some(service);
+        }
+        lib
     }
 
     fn files(&self, spot: Spot) -> Option<&Icloud> {
@@ -803,8 +935,7 @@ impl<B: Body> Library<B> {
                 d.busy = true;
                 let place = c.place.clone();
                 c.work(move || {
-                    let copies: Vec<_> = B::COPIES.iter().map(|(ext, _)| *ext).collect();
-                    Event::Listed(place.list(&[&[B::EXT], B::ALSO].concat(), &copies, B::FOREIGN))
+                    Event::Listed(place.list::<B>())
                 });
             } else {
                 next = d.next;
@@ -875,6 +1006,12 @@ impl<B: Body> Library<B> {
     fn on_file_event(&mut self, c: &mut Icloud, e: Event, t: f64) -> bool {
         match e {
             Event::Joined(got) => self.joined(c, got, t),
+            Event::Signed(got) => self.signed(c, got, t),
+            Event::Folders(got) => {
+                self.putting.folders = self.putting.doc.is_some().then_some(got);
+                true
+            }
+            Event::Put { doc, seen, done } => self.was_put(c, &doc, seen, done, t),
             Event::Listed(got) => {
                 let every = c.every();
                 let afar = matches!(c.place, Place::Server(_));
@@ -883,11 +1020,14 @@ impl<B: Body> Library<B> {
                 d.next = t + every;
                 let before = d.to_text();
                 let was = c.trouble.take();
+                c.locked = false;
                 match got {
                     Ok(items) => d.fill(Listing::new(String::new(), items)),
-                    Err(why) => {
+                    Err(NoList { why, locked }) => {
+                        c.locked = locked;
                         // О неудаче говорим один раз, а не при каждом обновлении.
-                        if was.is_none() {
+                        // Без сети список с прошлого раза на месте, а о входе скажет строка в дереве.
+                        if was.is_none() && c.service.is_none() {
                             let title = if afar { tr!("Can’t open the server") } else { tr!("Can’t open iCloud") };
                             self.notice = notice(title, why.clone());
                         }
@@ -1032,7 +1172,7 @@ impl<B: Body> Library<B> {
             d.unfold(&path);
         }
         let mut lines = notes.into_notes();
-        let app = B::copy_format(&extension(&path)).or(B::FOREIGN.map(|f| f.app)).unwrap_or_default();
+        let app = B::copy_format(&extension(&path)).or(B::foreign(&extension(&path)).map(|(f, _)| f.app)).unwrap_or_default();
         if copy {
             if !lines.is_empty() {
                 lines.insert(0, tr!("What’s different in the copy:").into());
@@ -1128,34 +1268,156 @@ impl<B: Body> Library<B> {
         if !std::mem::take(&mut self.joining.busy) || !self.joining.shown {
             return true;
         }
-        let kept = got.and_then(|s| {
+        match got.and_then(|s| self.settle_in(c, *s, t)) {
+            Ok(()) => self.joining = Joining::default(),
+            Err(why) => self.joining.error = Some(why),
+        }
+        true
+    }
+
+    /// Запоминает сервер, который уже принял пароль.
+    fn settle_in(&mut self, c: &mut Icloud, s: Server, t: f64) -> Result<(), String> {
             if let Some(k) = &c.keys {
                 k.write(&s).map_err(|e| tr!("Can’t save the password to the Keychain: {}", e))?;
             }
             fs::create_dir_all(&c.home).and_then(|()| fs::write(c.home.join(ADDRESS_FILE), s.to_text())).map_err(|e| said(&e))?;
-            Ok(*s)
-        });
-        match kept {
-            Ok(s) => {
                 let other = !matches!(&c.place, Place::Server(Some(old)) if old.address() == s.address());
                 c.place = Place::Server(Some(s));
-                c.trouble = None;
+                (c.trouble, c.locked) = (None, false);
                 c.dirty = true;
                 if other || c.tree.is_none() {
                     c.tree = Some(Drive::default());
                 }
                 if let Some(d) = &mut c.tree {
+                    d.whole = c.service.is_some();
                     d.next = 0.0;
                 }
                 // Документы, которые не пускал прежний пароль, можно сверить сразу.
                 for l in self.docs.iter_mut().filter_map(|d| d.file.as_mut()).filter(|l| l.spot() == Spot::Server) {
                     (l.next, l.fails) = (0.0, 0);
                 }
-                self.joining = Joining::default();
                 self.sidebar = true;
                 self.due.get_or_insert(t);
+        Ok(())
+    }
+
+    // --- Вход через браузер ---------------------------------------------------------------------
+
+    pub(crate) fn service(&self) -> Option<Service> {
+        self.server.as_ref()?.service
+    }
+
+    pub(crate) fn is_locked(&self, spot: Spot) -> bool {
+        self.files(spot).is_some_and(|c| c.locked && c.service.is_some())
+    }
+
+    pub(crate) fn is_signing(&self) -> bool {
+        self.server.as_ref().is_some_and(|c| c.signing.is_some())
+    }
+
+    /// Начинает вход и отдаёт адрес страницы. Прежняя незаконченная попытка отменяется.
+    pub(crate) fn sign_in_service(&mut self) -> Result<String, String> {
+        let Some(c) = &mut self.server else { return Err(String::new()) };
+        let Some(service) = c.service else { return Err(String::new()) };
+        let sign = (service.start)()?;
+        let stop = Stop::default();
+        if let Some(old) = c.signing.replace(stop.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+        let wait = sign.wait;
+        c.work(move || {
+            let enter = |a: Account| Server::new(&a.address, &a.user, &a.password)?.join().map(Box::new);
+            Event::Signed(wait(&stop).map(|got| got.and_then(enter)))
+        });
+        Ok(sign.url)
+    }
+
+    fn signed(&mut self, c: &mut Icloud, got: Option<Result<Box<Server>, String>>, t: f64) -> bool {
+        // Отменённая попытка ничего не меняет: вместо неё уже ждут другую.
+        let Some(got) = got else { return false };
+        c.signing = None;
+        if let Err(why) = got.and_then(|s| self.settle_in(c, *s, t)) {
+            let name = c.name().to_owned();
+            self.notice = notice(&tr!("{} wasn’t connected", name), why);
+        }
+        true
+    }
+
+    // --- Новые файлы на сервере -------------------------------------------------------------------
+
+    /// Есть ли сервер, на который можно сохранить документ `id`.
+    pub(crate) fn can_put(&self, id: &str) -> bool {
+        let local = |d: &Doc<B>| d.link.is_none() && d.file.is_none();
+        self.server_tree().is_some() && self.position(id).is_some_and(|i| local(&self.docs[i]))
+    }
+
+    /// Открывает окошко с папками сервера.
+    pub(crate) fn ask_folder(&mut self, id: String) {
+        self.putting = Putting { doc: Some(id), ..Putting::default() };
+        let Some(c) = &mut self.server else { return };
+        let Place::Server(Some(s)) = c.place.clone() else { return };
+        let label = |d: &Drive, f: &Item| Some(d.path(&f.id)).filter(|p| !p.is_empty()).map_or(f.name.clone(), |p| format!("{p} / {}", f.name));
+        let folders = |d: &Drive| d.folders().map(|f| Folder { path: f.id.clone(), label: label(d, f) }).collect();
+        let known: Vec<Folder> = c.tree.as_ref().map(folders).unwrap_or_default();
+        let query = c.service.map(|s| s.all_folders);
+        c.work(move || {
+            let sorted = |mut f: Vec<Folder>| {
+                f.sort_by_cached_key(|f| f.label.to_lowercase());
+                f
+            };
+            // Папки, которыми уже пользуются, нужны чаще пустых, поэтому стоят выше.
+            let got = match query {
+                Some(q) => s.top_folders(q).map(|top| {
+                    let new = top.into_iter().map(|e| Folder { path: e.path, label: e.name });
+                    let new = new.filter(|f| known.iter().all(|k| k.path != f.path)).collect();
+                    [sorted(known), sorted(new)].concat()
+                }),
+                None => s.list().map(|all| sorted(labels(all))),
+            };
+            Event::Folders(got.map_err(|e| e.text()))
+        });
+    }
+
+    /// Кладёт документ новым файлом в папку сервера.
+    pub(crate) fn put(&mut self, id: &str, folder: &str) {
+        self.putting = Putting::default();
+        let Some(i) = self.position(id) else { return };
+        let d = &self.docs[i];
+        let (doc, title, body, seen) = (d.id.clone(), d.title.clone(), d.body.save(), d.body.revision());
+        let (folder, ext) = (folder.trim_end_matches('/').to_owned(), B::KINDS[d.kind()].ext);
+        let Some(c) = &mut self.server else { return };
+        let Place::Server(Some(s)) = c.place.clone() else { return };
+        if self.sending.contains(&doc) {
+            return;
+        }
+        self.sending.push(doc.clone());
+        c.work(move || Event::Put { doc, seen, done: create::<B>(&s, &folder, &title, ext, &body) });
+    }
+
+    fn was_put(&mut self, c: &mut Icloud, doc: &str, seen: u64, done: Result<Placed, String>, t: f64) -> bool {
+        self.sending.retain(|d| d != doc);
+        match done {
+            Ok(p) => {
+                if let Some(d) = self.docs.iter_mut().find(|d| d.id == doc) {
+                    let mut link = FileLink::new(p.path.clone(), p.place, p.title.clone(), true, p.stamp);
+                    // Файл создали мы сами: откладывать прежнюю версию незачем.
+                    link.kept = true;
+                    link.clean = Some(seen);
+                    link.next = t + LOOK_AFAR;
+                    d.file = Some(link);
+                    d.title = p.title;
+                    d.dirty = true;
+                }
+                if let Some(tree) = &mut c.tree {
+                    tree.next = t;
+                    let folder = p.path.rsplit_once('/').map_or("", |(f, _)| f);
+                    tree.unfold(folder);
+                    tree.reveal(folder);
+                }
+                c.dirty = true;
+                self.due.get_or_insert(t);
             }
-            Err(why) => self.joining.error = Some(why),
+            Err(why) => self.notice = notice(tr!("Can’t save the file"), format!("{why} {}", tr!("Your version is safe on this Mac."))),
         }
         true
     }
@@ -1191,6 +1453,10 @@ impl<B: Body> Library<B> {
         c.tree = None;
         c.trouble = None;
         c.dirty = true;
+        c.locked = false;
+        if let Some(stop) = c.signing.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
         if let Place::Server(s) = &mut c.place {
             *s = None;
             let _ = fs::remove_file(c.home.join(ADDRESS_FILE));
@@ -1230,15 +1496,15 @@ impl<B: Body> Library<B> {
         c.opening.push(path.to_owned());
         let (at, path) = (c.place.clone(), path.to_owned());
         let ext = extension(&path);
-        let foreign = B::FOREIGN.filter(|f| f.ext == ext);
+        let foreign = B::foreign(&ext);
         let simple = B::copy_format(&ext).is_some();
         c.work(move || {
             let got = match foreign {
-                Some(f) => at.on_disk(&path, |file| convert(file, f, B::EXT)).and_then(|b| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(b)? })),
+                Some((f, to)) => at.on_disk(&path, |file| convert(file, f, to)).and_then(|b| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(to, b)? })),
                 None if simple => at
                     .read(&path)
                     .map_err(|e| e.text())
-                    .and_then(|(_, b, _)| Ok(Found { stamp: Stamp::default(), docs: pack(B::import_copy(&ext, b)?) })),
+                    .and_then(|(_, b, _)| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(&ext, b)? })),
                 None => open::<B>(&at, &path),
             };
             Event::Opened { path, copy: foreign.is_some() || simple, got }
@@ -1308,51 +1574,56 @@ impl<B: Body> Library<B> {
         }
     }
 
+    pub(crate) fn place_name(&self, spot: Spot) -> PlaceName {
+        PlaceName(match spot {
+            Spot::Icloud => Some(NAME),
+            Spot::Server => self.service().map(|s| t(s.name)),
+        })
+    }
+
     pub(crate) fn file_status(&self) -> Option<Status> {
         let d = self.doc();
         let l = d.file.as_ref()?;
-        let spot = l.spot();
-        let pick = |icloud, server| if spot == Spot::Icloud { icloud } else { server };
-        let calm = |text: &str| Some(Status { text: text.into(), bad: false, more: false });
-        let act = |text: &str| Some(Status { text: text.into(), bad: true, more: true });
+        let place = self.place_name(l.spot());
+        let calm = |text: String| Some(Status { text, bad: false, more: false });
+        let act = |text: String| Some(Status { text, bad: true, more: true });
         let ahead = l.clean != Some(d.seen);
         match &l.trouble {
-            _ if l.held.is_some() => act(tr!("Choose which changes to keep")),
-            _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act(pick(tr!("Change isn’t in iCloud"), tr!("Change isn’t on the server"))),
-            Some(Trouble::Missing | Trouble::NoPlace) => act(pick(tr!("Not found in iCloud"), tr!("Not found on the server"))),
-            Some(Trouble::Disk(_)) => act(tr!("Can’t reach the file")),
-            None if ahead => calm(pick(tr!("Saving to iCloud…"), tr!("Saving to the server…"))),
-            None => calm(pick(tr!("Saved in iCloud"), tr!("Saved on the server"))),
+            _ if l.held.is_some() => act(tr!("Choose which changes to keep").into()),
+            _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act(place.words("Change isn’t in {}", "Change isn’t on the server")),
+            Some(Trouble::Missing | Trouble::NoPlace) => act(place.words("Not found in {}", "Not found on the server")),
+            Some(Trouble::Disk(_)) => act(tr!("Can’t reach the file").into()),
+            None if ahead => calm(place.words("Saving to {}…", "Saving to the server…")),
+            None => calm(place.words("Saved in {}", "Saved on the server")),
         }
     }
 
     pub(crate) fn file_status_press(&mut self) {
         let i = self.current;
         let seen = self.docs[i].seen;
+        let place = self.docs[i].file.as_ref().map_or(PlaceName(None), |l| self.place_name(l.spot()));
         let Some(l) = &mut self.docs[i].file else { return };
         if l.held.is_some() {
             l.asking = true;
             return;
         }
-        let spot = l.spot();
-        let pick = |icloud, server| if spot == Spot::Icloud { icloud } else { server };
         let kept = tr!("Your version is safe on this Mac.");
         if let Some((_, why)) = l.refused.as_ref().filter(|(r, _)| *r == seen) {
-            let title = pick(tr!("This change can’t be saved to iCloud"), tr!("This change can’t be saved to the server"));
+            let title = place.words("This change can’t be saved to {}", "This change can’t be saved to the server");
             let lines = vec![why.clone(), format!("{kept} {}", tr!("Undo the change, or export the document as a new file."))];
-            self.notice = Some(Notice { title: title.into(), lines });
+            self.notice = Some(Notice { title, lines });
             return;
         }
         let (title, line) = match &l.trouble {
             Some(Trouble::Missing) => {
-                (pick(tr!("Not found in iCloud"), tr!("Not found on the server")), tr!("The file “{}” was moved, renamed or deleted.", stem(&l.path)))
+                (place.words("Not found in {}", "Not found on the server"), tr!("The file “{}” was moved, renamed or deleted.", stem(&l.path)))
             }
-            Some(Trouble::NoPlace) => (pick(tr!("Not found in iCloud"), tr!("Not found on the server")), tr!("The sheet “{}” is no longer in the file.", l.place)),
-            Some(Trouble::Disk(why)) => (tr!("Can’t reach the file"), why.clone()),
+            Some(Trouble::NoPlace) => (place.words("Not found in {}", "Not found on the server"), tr!("The sheet “{}” is no longer in the file.", l.place)),
+            Some(Trouble::Disk(why)) => (tr!("Can’t reach the file").into(), why.clone()),
             None => return,
         };
         l.next = 0.0;
-        self.notice = notice(title, format!("{line} {kept}"));
+        self.notice = notice(&title, format!("{line} {kept}"));
     }
 }
 

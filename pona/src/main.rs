@@ -87,7 +87,7 @@ fn window() -> rune::App<App> {
 
 fn main() {
     if rune::single_instance("app.pona.Pona") {
-        shelf::lang::init();
+        shelf::lang::init(App::NAME, &[]);
         shelf::restore(window().init(App::open)).run();
     }
 }

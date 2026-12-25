@@ -69,16 +69,18 @@ impl Fake {
         let mut body = vec![0; head.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
         r.read_exact(&mut body).ok()?;
         let mut parts = first.split(' ');
-        let (method, path) = (parts.next()?, decode(parts.next()?));
+        let (method, path) = (parts.next()?, parts.next()?);
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let path = decode(path);
         self.log.lock().unwrap().push(method.to_owned());
-        let (status, headers, body) = self.act(method, &path, &head, body);
+        let (status, headers, body) = self.act(method, &path, query, &head, body);
         let size = if method == "HEAD" { headers.contains("Content-Length").then_some(String::new()) } else { None };
         let size = size.unwrap_or_else(|| format!("Content-Length: {}\r\n", body.len()));
         let mut out = stream;
         write!(out, "HTTP/1.1 {status} X\r\n{headers}{size}\r\n{}", if method == "HEAD" { "" } else { &body }).ok()
     }
 
-    fn act(&self, method: &str, path: &str, head: &BTreeMap<String, String>, body: Vec<u8>) -> (u16, String, String) {
+    fn act(&self, method: &str, path: &str, query: &str, head: &BTreeMap<String, String>, body: Vec<u8>) -> (u16, String, String) {
         let plain = |status| (status, String::new(), String::new());
         if head.get("authorization") != Some(&format!("Basic {}", rune_base64::STANDARD.encode("me:secret"))) {
             return plain(401);
@@ -101,6 +103,9 @@ impl Fake {
                     let (name, more) = f.split_once('/').map_or((f, false), |(n, _)| (n, true));
                     seen.insert(format!("{folder}{name}{}", if more { "/" } else { "" }), more);
                 }
+                if query == "all" {
+                    seen.insert(format!("{folder}Пусто/"), true);
+                }
                 let item = |(p, folder): (&String, &bool)| {
                     let kind = if *folder { "<d:collection/>" } else { "" };
                     let kind = format!("<d:resourcetype>{kind}</d:resourcetype>");
@@ -114,6 +119,15 @@ impl Fake {
                 (200, tag(f) + &size, f.0.clone())
             }),
             "PUT" => {
+                if head.get("if-none-match").is_some_and(|t| t == "*") {
+                    if files.contains_key(path) {
+                        return plain(412);
+                    }
+                    let f = (String::from_utf8(body).unwrap(), 1);
+                    let tag = tag(&f);
+                    files.insert(path.to_owned(), f);
+                    return (201, tag, String::new());
+                }
                 let Some(f) = files.get_mut(path) else { return plain(404) };
                 if head.get("if-match").is_some_and(|t| *t != format!("\"{}\"", f.1)) {
                     return plain(412);

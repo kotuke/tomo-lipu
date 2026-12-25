@@ -1,5 +1,6 @@
 //! Общий каркас Leko, Nimi и Pona: полка документов с автосохранением и детали окна.
 
+pub mod browser;
 pub mod commands;
 pub mod dates;
 pub mod diff;
@@ -16,7 +17,7 @@ pub mod ui;
 mod updates;
 pub mod words;
 
-pub use library::{Body, Doc, Foreign, Imported, Library, Notice, library_folder};
+pub use library::{Body, Doc, Foreign, Imported, Kind, Library, Notice, library_folder};
 pub use shell::{Shell, restore, window};
 
 /// Сейчас, в миллисекундах от начала эпохи Unix.

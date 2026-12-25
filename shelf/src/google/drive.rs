@@ -92,6 +92,8 @@ pub struct Drive {
     awaited: (Vec<String>, u8),
     pub(crate) busy: bool,
     pub(crate) next: f64,
+    /// Показывать и папки, где документов нет: в них кладут новые.
+    pub(crate) whole: bool,
 }
 
 impl Drive {
@@ -119,7 +121,7 @@ impl Drive {
     fn arrange(&mut self) {
         self.index();
         // Оставляем только папки, в глубине которых есть документы: в iCloud Drive полно папок с фото.
-        let mut kept = vec![false; self.items.len()];
+        let mut kept = vec![self.whole; self.items.len()];
         for i in (0..self.items.len()).filter(|i| !self.items[*i].folder) {
             let mut at = Some(i);
             while let Some(i) = at.filter(|i| !kept[*i]) {
@@ -170,6 +172,10 @@ impl Drive {
         self.items.iter().filter(move |f| !f.folder && f.name.to_lowercase().contains(lower))
     }
 
+    pub fn folders(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|f| f.folder)
+    }
+
     /// «Library / Events». Пусто для верхнего уровня.
     pub fn path(&self, id: &str) -> String {
         let mut names: Vec<_> = self.above(id).map(|f| f.name.as_str()).collect();
@@ -204,6 +210,7 @@ impl Drive {
             "version": VERSION,
             "account": self.account.clone(),
             "loaded": self.loaded,
+            "whole": self.whole,
             "open": Value::Array(open),
             "items": Value::Array(self.items.iter().map(item).collect()),
         })
@@ -229,6 +236,7 @@ impl Drive {
         let mut drive = Self {
             account: v.get("account")?.as_str()?.to_owned(),
             loaded: v.get("loaded")?.as_bool()?,
+            whole: v.get("whole").and_then(Value::as_bool).unwrap_or(false),
             items: v.get("items")?.as_array()?.iter().map(item).collect::<Option<_>>()?,
             open: v.get("open")?.as_array()?.iter().map(|id| id.as_str().map(str::to_owned)).collect::<Option<_>>()?,
             ..Default::default()

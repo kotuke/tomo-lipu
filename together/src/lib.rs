@@ -9,7 +9,7 @@ use rune::{Color, Cx, El, Env, Key, KeyEvent, Runtime, Tx};
 use shelf::commands::{self, Commands, Turn, version};
 use shelf::google::Local;
 use shelf::ui::Theme;
-use shelf::{Body, Doc, Imported, Library, Shell};
+use shelf::{Body, Doc, Imported, Kind, Library, Shell, icons};
 
 enum Any {
     Sheet(leko::Book),
@@ -38,6 +38,27 @@ impl Body for Any {
     type Cloud = Local;
     const EXT: &'static str = "md";
     const FORMAT: &'static str = "Document";
+    const KINDS: &'static [Kind] = &[
+        Kind { new_doc: "New Document", icon: Some((&icons::FILE_TEXT, 0x2F7DE1)), ..nimi::Text::KINDS[0] },
+        Kind { new_doc: "New Sheet", icon: Some((&icons::SUM, 0x3F9B56)), ..leko::Book::KINDS[0] },
+        Kind { new_doc: "New Note", icon: Some((&icons::EDIT, 0x7B5CD0)), ..pona::Note::KINDS[0] },
+    ];
+
+    fn kind(&self) -> usize {
+        match self {
+            Self::Text(_) => 0,
+            Self::Sheet(_) => 1,
+            Self::Note(_) => 2,
+        }
+    }
+
+    fn blank(kind: usize) -> Self {
+        match kind {
+            0 => Self::Text(Default::default()),
+            1 => Self::Sheet(Default::default()),
+            _ => Self::Note(Default::default()),
+        }
+    }
 
     fn revision(&self) -> u64 {
         each!(self, b => b.revision())
@@ -66,7 +87,23 @@ impl Body for Any {
     }
 
     fn import(_: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
-        Err(String::new())
+        unreachable!("вид документа узнают по расширению")
+    }
+
+    fn import_file(ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        fn wrap<B: Body>(ext: &str, bytes: Vec<u8>, f: fn(B) -> Any) -> Result<Vec<Imported<Any>>, String> {
+            let docs = B::import_file(ext, bytes)?.into_iter();
+            Ok(docs.map(|d| Imported { name: d.name, place: d.place, body: f(d.body), notes: d.notes }).collect())
+        }
+        match Self::kind_of(ext) {
+            Some(0) => wrap(ext, bytes, Self::Text),
+            Some(1) => wrap(ext, bytes, Self::Sheet),
+            _ => wrap(ext, bytes, Self::Note),
+        }
+    }
+
+    fn export_copy(&self, ext: &str) -> Result<Vec<u8>, String> {
+        each!(self, b => b.export_copy(ext))
     }
 
     fn export(&self, title: &str) -> Result<Vec<u8>, String> {
@@ -77,8 +114,17 @@ impl Body for Any {
         each!(self, b => b.update(original, place))
     }
 
-    fn is_same(&self, _: &Self) -> bool {
-        false
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Sheet(a), Self::Sheet(b)) => a.is_same(b),
+            (Self::Text(a), Self::Text(b)) => a.is_same(b),
+            (Self::Note(a), Self::Note(b)) => a.is_same(b),
+            _ => false,
+        }
+    }
+
+    fn is_outdated(&self) -> bool {
+        each!(self, b => b.is_outdated())
     }
 }
 
@@ -180,6 +226,8 @@ impl Ui {
     }
 
     fn settle(&mut self) {
+        // Ответы фоновых потоков окно разбирает только по просьбе.
+        self.0.update(|_: &mut App, tx| tx.request_poll());
         for _ in 0..40 {
             self.0.frame(1.0 / 60.0);
         }
@@ -266,4 +314,51 @@ fn every_command_describes_itself() {
         let required = params.get("required").unwrap().as_array().unwrap();
         assert_eq!(required.iter().any(|r| r.as_str() == Some("version")), c.edits, "{}", c.name);
     }
+}
+
+#[test]
+fn files_of_every_kind_open_in_place_and_go_back() {
+    let dir = std::env::temp_dir().join(format!("together-{}", std::process::id()));
+    let cloud = dir.join("com~apple~CloudDocs");
+    std::fs::create_dir_all(&cloud).unwrap();
+    let mut book = leko::Book::default();
+    book.sheet.set(leko::formula::Pos::new(0, 0), "7");
+    std::fs::write(cloud.join("table.xlsx"), book.export("Лист").unwrap()).unwrap();
+    let text = nimi::Text::new(rune::TextEdit::new("hello"));
+    std::fs::write(cloud.join("letter.docx"), text.export("").unwrap()).unwrap();
+    std::fs::write(cloud.join("note.md"), "# hi").unwrap();
+    std::fs::write(cloud.join("photo.png"), "").unwrap();
+
+    let mut ui = Ui::new();
+    let docs = std::mem::take(&mut ui.0.state.library.docs);
+    ui.0.state.library = Library::open(dir.join("home"), || docs).with_icloud(Some(dir.clone()));
+    ui.settle();
+    ui.click("connect-icloud");
+    let wait = |ui: &mut Ui, key: &str| {
+        for _ in 0..200 {
+            ui.settle();
+            if ui.0.find(key).is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("нет элемента {key}");
+    };
+    for (file, title, kind) in [("table.xlsx", "table", 1), ("letter.docx", "letter", 0), ("note.md", "note", 2)] {
+        let key = format!("file-com~apple~CloudDocs/{file}");
+        wait(&mut ui, &key);
+        ui.click(&key);
+        for _ in 0..200 {
+            ui.settle();
+            if ui.0.state.library.doc().title == title {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let doc = ui.0.state.library.doc();
+        assert_eq!((doc.title.as_str(), doc.kind()), (title, kind));
+    }
+    assert!(ui.0.find("file-com~apple~CloudDocs/photo.png").is_none());
+    ui.click("doc-sheet");
+    let _ = std::fs::remove_dir_all(dir);
 }
