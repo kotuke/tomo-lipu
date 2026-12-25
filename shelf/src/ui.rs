@@ -6,13 +6,13 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Cx, El, Icon, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::dates;
-use crate::icloud::Spot;
+use crate::icloud::{Spot, extension};
 use crate::google::drive::{Drive, Item, ROOT};
 use crate::google::{ApiError, Side as GoogleSide, Status, Wish};
 use crate::icons as ic;
 use crate::lang::{find, is_russian, t};
 use crate::tr;
-use crate::library::{Body, Doc, Library, Notice, Offer};
+use crate::library::{Body, Doc, Kind, Library, Notice, Offer};
 use crate::updates::State;
 use crate::shell::Shell;
 
@@ -81,6 +81,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(clash_dialog(s))
         .children(google_dialog(s))
         .children(server_dialog(s))
+        .children(folder_dialog(s))
         .children(notice_dialog(s))
         .children(updates_dialog(s))
         .children(s.library().dropping.then(|| drop_frame(S::theme())))
@@ -97,8 +98,10 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
 
 /// «.xlsx and .csv»: форматы, которые приложение создаёт само.
 fn kinds<S: Shell>() -> String {
-    let all: Vec<_> = [S::Body::EXT].into_iter().chain(S::Body::COPIES.iter().map(|(ext, _)| *ext)).map(|e| format!(".{e}")).collect();
-    all.join(tr!(" and "))
+    let own = |k: &Kind| [k.ext].into_iter().chain(k.copies.iter().map(|(ext, _)| *ext)).map(|e| format!(".{e}")).collect::<Vec<_>>();
+    let mut all: Vec<_> = S::Body::KINDS.iter().flat_map(own).collect();
+    let last = all.pop().unwrap_or_default();
+    if all.is_empty() { last } else { format!("{}{}{last}", all.join(", "), tr!(" and ")) }
 }
 
 pub fn icon_button<S: 'static>(
@@ -172,19 +175,22 @@ pub fn gap() -> El {
 }
 
 /// Панель инструментов с названием документа. Кнопки приложение добавляет само.
-pub fn toolbar<S: Shell>(s: &S) -> El {
+pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
+    let chrome = cx.chrome_insets();
     let lib = s.library();
     let mut bar = row()
         .w_full()
         .h(TITLEBAR)
-        .px(12.0)
+        .pl(12.0)
+        // В Windows кнопки окна стоят справа, поверх панели.
+        .pr(12.0 + chrome.trailing)
         .gap(2.0)
         .items_center()
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], hairline());
     if !lib.sidebar {
-        // Слева остаются кнопки окна, поэтому отступ больше.
-        bar = bar.pl(82.0).child(icon_button(
+        // В macOS слева остаются кнопки окна, поэтому отступ больше.
+        bar = bar.pl(if chrome.trailing > 0.0 { 12.0 } else { 82.0 }).child(icon_button(
             S::theme(),
             "show-sidebar",
             "Show Sidebar",
@@ -277,7 +283,13 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
             text(p.clone()).font(font(12.0, 500.0)).color(red()).grow(1.0).min_w(0.0).truncate(),
         ),
         None => match lib.status() {
-            Some(st) => cloud_status::<S>(st, cloud_mark(lib.doc()), foot),
+            Some(st) => {
+                let place = lib.doc().file.as_ref().map(|l| l.spot());
+                cloud_status::<S>(st, place.map_or(&ic::GOOGLE, |spot| cloud_mark(lib, spot)), foot)
+            },
+            None if lib.sending.contains(&lib.doc().id) => foot
+                .child(icon(cloud_mark(lib, Spot::Server), 14.0).color(muted()))
+                .child(text(lib.place_name(Spot::Server).words("Saving to {}…", "Saving to the server…")).font(font(12.0, 400.0)).color(muted())),
             None => foot
                 .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
                 .child(text(tr!("On This Mac")).font(font(12.0, 400.0)).color(muted())),
@@ -353,8 +365,20 @@ fn files<S: Shell>(s: &S, spot: Spot) -> Option<Source<'_, S>> {
     })
 }
 
+/// Значок файла, которого ещё нет на полке. Когда виды документов разные, важнее вид, а не место:
+/// где лежит файл, говорит заголовок раздела.
+fn file_mark<B: Body>(name: &str, place: &'static Icon) -> (&'static Icon, Color) {
+    match B::kind_of(&extension(name)).and_then(|k| B::KINDS[k].icon) {
+        Some((i, ink)) => (i, Color::srgb(ink)),
+        None => (place, muted()),
+    }
+}
+
 /// Значок файла говорит и о том, где файл лежит: в Google, в iCloud, на сервере или только на этом Mac.
 fn mark<B: Body>(d: &Doc<B>) -> &'static Icon {
+    if let Some((i, _)) = B::KINDS[d.kind()].icon {
+        return i;
+    }
     match (&d.link, &d.file) {
         (Some(_), _) => &ic::FILE_GOOGLE,
         (_, Some(l)) if l.spot() == Spot::Server => &ic::FILE_CLOUD,
@@ -363,11 +387,19 @@ fn mark<B: Body>(d: &Doc<B>) -> &'static Icon {
     }
 }
 
-fn cloud_mark<B: Body>(d: &Doc<B>) -> &'static Icon {
-    match &d.file {
-        Some(l) if l.spot() == Spot::Server => &ic::CLOUD,
-        Some(_) => &ic::APPLE,
-        None => &ic::GOOGLE,
+fn mark_icon((i, ink): (&'static Icon, Color)) -> El {
+    icon(i, FILE).color(ink)
+}
+
+/// Цвет вида документа, а если вид один, то `plain`.
+fn kind_ink<B: Body>(d: &Doc<B>, plain: Color) -> Color {
+    B::KINDS[d.kind()].icon.map_or(plain, |(_, ink)| Color::srgb(ink))
+}
+
+fn cloud_mark<B: Body>(lib: &Library<B>, spot: Spot) -> &'static Icon {
+    match spot {
+        Spot::Server => lib.service().map_or(&ic::CLOUD, |s| s.mark),
+        Spot::Icloud => &ic::APPLE,
     }
 }
 
@@ -422,7 +454,7 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
                 .gap(6.0)
                 .items_center()
                 .child(text(f.name.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
-                .child(icon(source.mark, FILE).color(muted())),
+                .child(mark_icon(file_mark::<S::Body>(&f.id, source.mark))),
         )
         .child(
             text(if opening { tr!("Opening…").into() } else { path })
@@ -439,17 +471,26 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
 fn tree<S: Shell>(s: &S) -> El {
     let lib = s.library();
     let mut rows = Vec::new();
-    let local = |i: &usize| lib.docs[*i].link.is_none() && lib.docs[*i].file.is_none();
-    if (0..lib.docs.len()).any(|i| local(&i)) {
-        rows.push(section(tr!("On This Mac")));
-        rows.extend((0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
-    }
-    for spot in Spot::ALL {
-        if let Some(source) = files(s, spot) {
-            rows.push(files_section::<S>(source.name, spot));
-            roots(s, &source, lib.files_trouble(spot).is_some(), &mut rows);
+    let place = |spot| {
+        let mut rows = Vec::new();
+        let Some(source) = files(s, spot) else { return rows };
+        rows.push(files_section::<S>(source.name, spot));
+        if lib.is_locked(spot) {
+            let again = tree_row("sign-in-again".into(), tr!("Sign In Again…"), 0, None, &ic::ALERT_CIRCLE, red(), false);
+            rows.push(again.role("button").on_press(S::connect_server));
         }
+        roots(s, &source, lib.files_trouble(spot).is_some(), &mut rows);
+        rows
+    };
+    let local = |i: &usize| lib.docs[*i].link.is_none() && lib.docs[*i].file.is_none();
+    let mut own: Vec<El> = (0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)).collect();
+    if !own.is_empty() {
+        own.insert(0, section(tr!("On This Mac")));
     }
+    let (cloud, server) = (place(Spot::Icloud), place(Spot::Server));
+    // Сервер, ради которого сделано приложение, стоит первым.
+    let parts = if lib.service().is_some() { [server, own, cloud] } else { [own, cloud, server] };
+    rows.extend(parts.into_iter().flatten());
     if let Some(source) = google(s) {
         rows.push(section(source.name));
         roots(s, &source, source.drive.trouble.is_some(), &mut rows);
@@ -492,14 +533,20 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
         let open = source.drive.is_open(&f.id);
         match docs {
             _ if f.folder => {
-                rows.push(fold_row(source, f, &ic::FOLDER, S::theme().accent, open, level));
+                let mut line = fold_row(source, f, &ic::FOLDER, S::theme().accent, open, level);
+                if Spot::of(&f.id) == Spot::Server {
+                    let id = f.id.clone();
+                    line = line.on_secondary_press(move |s: &mut S, at, tx| s.folder_menu(&id, at, tx));
+                }
+                rows.push(line);
                 if open {
                     branch(s, source, &f.id, level + 1, rows);
                 }
             }
             [] => {
                 let (id, press) = (f.id.clone(), source.open);
-                let mut line = tree_row(format!("file-{id}"), &f.name, level, None, source.mark, muted(), false)
+                let (sign, ink) = file_mark::<S::Body>(&f.id, source.mark);
+                let mut line = tree_row(format!("file-{id}"), &f.name, level, None, sign, ink, false)
                     .on_press(move |s: &mut S, tx: &mut Tx| press(s, &id, tx));
                 if source.opening.contains(&f.id) {
                     line = line.child(text(tr!("Opening…")).font(font(12.0, 400.0)).color(muted()));
@@ -508,7 +555,8 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
             }
             [i] => rows.push(shelf_row(s, *i, lib.docs[*i].title.clone(), level)),
             tabs => {
-                rows.push(fold_row(source, f, source.mark, muted(), open, level));
+                let (sign, ink) = file_mark::<S::Body>(&f.id, source.mark);
+                rows.push(fold_row(source, f, sign, ink, open, level));
                 if open {
                     for i in tabs {
                         // Имя файла уже стоит строкой выше.
@@ -590,7 +638,7 @@ fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
     let id = d.id.clone();
     let on = i == lib.current;
     let under_menu = lib.menu_for.as_ref() == Some(&d.id);
-    let line = tree_row(format!("doc-{id}"), &title, level, None, mark(d), if on { ink() } else { muted() }, on)
+    let line = tree_row(format!("doc-{id}"), &title, level, None, mark(d), kind_ink(d, if on { ink() } else { muted() }), on)
         .border(1.5, if under_menu { theme.accent } else { CLEAR })
         .on_press(move |s: &mut S, tx: &mut Tx| s.open_doc(i, tx))
         .on_secondary_press(move |s: &mut S, at, tx| s.doc_menu(&id, at, tx));
@@ -599,6 +647,23 @@ fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
 
 /// Предложения подключить облака. Каждое можно убрать крестиком, тогда остаётся пункт в меню File.
 fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
+    let sign_in = lib.service().filter(|_| lib.server_tree().is_none()).map(|service| {
+        let name = if lib.is_signing() { tr!("Waiting for the browser…").to_owned() } else { tr!("Sign in to {}", t(service.name)) };
+        row()
+            .key("sign-in-service")
+            .w_full()
+            .h(38.0)
+            .px(12.0)
+            .gap(9.0)
+            .items_center()
+            .radius(9.0)
+            .fill(S::theme().accent)
+            .role("button")
+            .label(name.clone())
+            .on_press(S::connect_server)
+            .child(icon(service.mark, 17.0).color(white()))
+            .child(text(name).font(font(13.0, 600.0)).color(white()).grow(1.0).min_w(0.0).truncate())
+    });
     let button = |key: &'static str, name: &'static str, mark: &'static Icon, offer: Offer, f: Press<S>| {
         let name = t(name);
         let hide = format!("hide-{key}");
@@ -648,6 +713,7 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
     .filter(|(can, .., offer, _)| *can && !lib.is_offer_hidden(*offer))
     .map(|(_, key, name, mark, offer, f)| button(key, name, mark, offer, f))
     .collect();
+    let list: Vec<_> = sign_in.into_iter().chain(list).collect();
     (!list.is_empty()).then(|| col().key("connect").w_full().px(10.0).pt(8.0).pb(2.0).gap(6.0).children(list))
 }
 
@@ -732,7 +798,7 @@ fn doc_item<S: Shell>(d: &Doc<S::Body>, i: usize, on: bool, under_menu: bool, ma
                 .gap(6.0)
                 .items_center()
                 .child(text(d.title.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
-                .children(marked.then(|| icon(mark(d), FILE).color(muted()))),
+                .children((marked || S::Body::KINDS.len() > 1).then(|| mark_icon((mark(d), kind_ink(d, muted()))))),
         )
         .child(
             row()
@@ -1025,25 +1091,41 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
             s.import(tx);
         }),
     ));
-    if lib.has_icloud() {
+    let cloud = lib.has_icloud().then(|| {
         let on = lib.icloud_tree().is_some();
         let row = settings_row(Some(&ic::APPLE), "iCloud", on.then(|| (tr!("Connected"), muted())));
-        body = body.child(row.child(if on {
+        row.child(if on {
             small_button::<S>("settings-icloud", tr!("Disconnect"), |s, _| s.library_mut().disconnect(Spot::Icloud))
         } else {
             small_button::<S>("settings-icloud", tr!("Connect"), S::connect_icloud)
-        }));
-    }
-    if let Some(server) = &lib.server {
+        })
+    });
+    let server = lib.server.as_ref().map(|server| {
         let on = lib.server_tree().is_some();
         let trouble = on && lib.files_trouble(Spot::Server).is_some();
-        let about = if trouble { (tr!("Can’t open the server"), red()) } else { (server.name(), muted()) };
-        let row = settings_row(Some(&ic::CLOUD), tr!("WebDAV server"), on.then_some(about));
-        let first = if on { tr!("Change…") } else { tr!("Connect…") };
-        let row = row.child(small_button::<S>("settings-server", first, S::connect_server));
-        let off = || small_button::<S>("settings-server-off", tr!("Disconnect"), |s, _| s.library_mut().disconnect(Spot::Server));
-        body = body.child(row.children(on.then(off)));
-    }
+        let named = lib.service();
+        let user = server.user();
+        let about = match named {
+            _ if lib.is_locked(Spot::Server) => (tr!("Sign In Again…"), red()),
+            _ if trouble => (tr!("Can’t open the server"), red()),
+            Some(_) => (user.as_str(), muted()),
+            None => (server.name(), muted()),
+        };
+        let name = named.map_or(tr!("WebDAV server"), |s| t(s.name));
+        let row = settings_row(Some(cloud_mark(lib, Spot::Server)), name, on.then_some(about));
+        let first = match (named, on) {
+            (Some(_), _) => tr!("Sign In"),
+            (None, true) => tr!("Change…"),
+            (None, false) => tr!("Connect…"),
+        };
+        let ask = named.is_none() || !on || lib.is_locked(Spot::Server);
+        let row = row.children(ask.then(|| small_button::<S>("settings-server", first, S::connect_server)));
+        let off = || small_button::<S>("settings-server-off", if named.is_some() { tr!("Sign Out") } else { tr!("Disconnect") }, |s, _| s.library_mut().disconnect(Spot::Server));
+        row.children(on.then(off))
+    });
+    // Сервер, ради которого сделано приложение, стоит первым и здесь.
+    let places = if lib.service().is_some() { [server, cloud] } else { [cloud, server] };
+    body = body.children(places.into_iter().flatten());
     if lib.has_google() {
         let again = lib.drive().is_some_and(|d| d.trouble == Some(ApiError::SignIn));
         let about = lib.drive().map(|d| match d.account.as_str() {
@@ -1071,6 +1153,9 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
             s.library_mut().settings = false;
             s.check_updates(tx);
         })));
+    }
+    if !S::version().is_empty() {
+        body = body.child(settings_row(None, &tr!("Version {}", S::version()), None));
     }
     let close = |s: &mut S| s.library_mut().settings = false;
     let done = dialog_button::<S>("close-settings", "Done", S::theme().accent, white(), |s, _| s.library_mut().settings = false);
@@ -1128,6 +1213,60 @@ fn server_dialog<S: Shell>(s: &S) -> Option<El> {
             dialog_button::<S>("join-server", "Connect", accent, white(), S::join_server),
         ],
     ))
+}
+
+/// Куда сохранить документ на сервере. Папка выбирается одним нажатием.
+fn folder_dialog<S: Shell>(s: &S) -> Option<El> {
+    /// Больше за раз не просмотреть: дальше помогает поиск.
+    const SHOWN: usize = 200;
+    let lib = s.library();
+    let p = &lib.putting;
+    let doc = &lib.docs[lib.position(p.doc.as_ref()?)?];
+    let accent = S::theme().accent;
+    let search = text_input(&p.search, font(13.0, 400.0))
+        .key(crate::shell::FOLDER_FIELD)
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .label(tr!("Find a folder"))
+        .placeholder(tr!("Find a folder"), muted())
+        .caret(accent, accent.alpha(0.25))
+        .on_edit(|s: &mut S| &mut s.library_mut().putting.search);
+    let search = row().w_full().h(30.0).px(9.0).items_center().radius(7.0).fill(white()).border(1.0, hairline()).child(search);
+    let q = p.search.text.trim().to_lowercase();
+    let says = |t: &str, ink: Color| vec![text(t).key("folders-said").font(font(12.0, 400.0)).color(ink).px(8.0).py(6.0).w_full().wrap_anywhere()];
+    let rows = match &p.folders {
+        None => says(tr!("Loading…"), muted()),
+        Some(Err(why)) => says(why, red()),
+        Some(Ok(all)) => {
+            let hits = all.iter().filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q)).take(SHOWN);
+            let hits: Vec<_> = hits
+                .map(|f| {
+                    let path = f.path.clone();
+                    row()
+                        .key(format!("put-{}", f.path))
+                        .w_full()
+                        .h(30.0)
+                        .px(8.0)
+                        .gap(7.0)
+                        .items_center()
+                        .radius(7.0)
+                        .hover(hover())
+                        .role("button")
+                        .label(f.label.clone())
+                        .on_press(move |s: &mut S, tx: &mut Tx| s.put_doc(&path, tx))
+                        .child(icon(&ic::FOLDER, FILE).color(accent))
+                        .child(text(f.label.clone()).font(font(13.0, 400.0)).grow(1.0).min_w(0.0).truncate())
+                })
+                .collect();
+            if hits.is_empty() { says(tr!("No folders found"), muted()) } else { hits }
+        }
+    };
+    let list = col().key("folders").w_full().h(260.0).gap(1.0).scroll(rune::ScrollSpec::default()).children(rows);
+    let title = tr!("Where to save “{}”", doc.title);
+    let close = |s: &mut S| s.library_mut().putting = Default::default();
+    let cancel = dialog_button::<S>("cancel-put", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().putting = Default::default());
+    Some(modal("folder-dialog", 420.0, title, close, vec![search, list], vec![cancel]))
 }
 
 /// Высота строки настроек.

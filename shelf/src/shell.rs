@@ -19,6 +19,8 @@ use crate::ui::{TITLE_FIELD, TITLEBAR, Theme};
 
 /// Первое поле окошка «Connect to a Server».
 pub(crate) const SERVER_FIELD: &str = "server-address";
+/// Поиск папки в окошке «куда сохранить».
+pub(crate) const FOLDER_FIELD: &str = "folder-search";
 
 /// Пункт меню: название и действие.
 pub type Command<S> = (&'static str, fn(&mut S, &mut Tx));
@@ -29,6 +31,16 @@ pub trait Shell: Sized + 'static {
     /// Как приложение называет свой документ: «Sheet», «Document».
     const NOUN: &'static str;
     const NEW_DOC: &'static str;
+
+    /// Идентификатор программы: под ним macOS хранит её язык.
+    fn bundle() -> String {
+        format!("app.{}.{}", Self::NAME.to_lowercase(), Self::NAME)
+    }
+
+    /// Версия для настроек. Пусто, если её показывает строка об обновлениях.
+    fn version() -> &'static str {
+        ""
+    }
 
     /// Имя приложения на языке интерфейса. В путях и идентификаторах остаётся `NAME`.
     fn title() -> &'static str {
@@ -93,10 +105,23 @@ pub trait Shell: Sized + 'static {
         tx.request_poll();
     }
 
+    /// Кнопка «New». Если видов документа несколько, спрашивает какой.
     fn new_doc(&mut self, tx: &mut Tx) {
+        if let [_] = Self::Body::KINDS {
+            return self.new_doc_of(0, tx);
+        }
+        let menu = Self::Body::KINDS.iter().enumerate().fold(PopupMenu::new(), |m, (i, k)| m.item(PopupItem::new(i.to_string(), t(k.new_doc))));
+        tx.popup_menu(menu, "new-doc", |s: &mut Self, picked, tx| {
+            if let Some(kind) = picked.and_then(|p| p.parse().ok()) {
+                s.new_doc_of(kind, tx);
+            }
+        });
+    }
+
+    fn new_doc_of(&mut self, kind: usize, tx: &mut Tx) {
         self.settle(tx);
         tx.blur();
-        self.library_mut().add(tx.unix_ms());
+        self.library_mut().add(kind, tx.unix_ms());
         self.enter(tx);
     }
 
@@ -136,12 +161,13 @@ pub trait Shell: Sized + 'static {
         let lib = self.library();
         let spot = lib.position(id).and_then(|i| lib.docs[i].file.as_ref()).map(|l| l.spot());
         if spot == Some(Spot::Server) {
-            menu = menu.separator().item(PopupItem::new("unlink", tr!("Disconnect from the Server")));
+            let name = lib.place_name(Spot::Server).words("Disconnect from {}", "Disconnect from the Server");
+            menu = menu.separator().item(PopupItem::new("unlink", name));
         } else if spot.is_some() {
             menu = menu
                 .separator()
                 .item(PopupItem::new("reveal", tr!("Show in Finder")))
-                .item(PopupItem::new("unlink", tr!("Disconnect from iCloud")));
+                .item(PopupItem::new("unlink", lib.place_name(Spot::Icloud).words("Disconnect from {}", "Disconnect from the Server")));
         } else if lib.has_google() {
             menu = menu.separator();
             menu = if lib.position(id).is_some_and(|i| lib.docs[i].link.is_some()) {
@@ -150,6 +176,9 @@ pub trait Shell: Sized + 'static {
             } else {
                 menu.item(PopupItem::new("upload", tr!("Save to {}", product::<Self>())))
             };
+        }
+        if lib.can_put(id) {
+            menu = menu.separator().item(PopupItem::new("put", t(lib.service().map_or("Save to the Server…", |s| s.save))));
         }
         let menu = menu
             .separator()
@@ -167,6 +196,7 @@ pub trait Shell: Sized + 'static {
                 Some("export") => s.export_doc(id, tx),
                 Some("browse") => s.browse_doc(&id, tx),
                 Some("upload") => s.upload_doc(id, tx),
+                Some("put") => s.ask_folder(id, tx),
                 Some("reveal") => s.reveal_doc(&id, tx),
                 Some("unlink") => s.library_mut().unlink(&id),
                 Some("delete") => {
@@ -208,8 +238,9 @@ pub trait Shell: Sized + 'static {
 
     fn import(&mut self, tx: &mut Tx) {
         self.settle(tx);
-        let options = FileDialogOptions { title: tr!("Import").into(), ..Default::default() }
-            .filter(t(Self::Body::FORMAT), &Self::Body::extensions());
+        let kinds = Self::Body::KINDS;
+        let name = if let [one] = kinds { t(one.format) } else { tr!("Documents") };
+        let options = FileDialogOptions { title: tr!("Import").into(), ..Default::default() }.filter(name, &Self::Body::extensions());
         tx.open_files(options, |s: &mut Self, picked, tx| match picked {
             Ok(Some(paths)) => s.open_paths(&paths, tx),
             Ok(None) => {}
@@ -236,14 +267,15 @@ pub trait Shell: Sized + 'static {
         self.settle(tx);
         let lib = self.library();
         let Some(doc) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
+        let kind = &Self::Body::KINDS[doc.kind()];
         let mut options = FileDialogOptions {
             title: tr!("Export").into(),
-            file_name: Some(format!("{}.{}", file_name(&doc.title), Self::Body::EXT)),
+            file_name: Some(format!("{}.{}", file_name(&doc.title), kind.ext)),
             confirm_label: Some(tr!("Export").into()),
             ..Default::default()
         }
-        .filter(t(Self::Body::FORMAT), &[Self::Body::EXT]);
-        for (ext, name) in Self::Body::COPIES {
+        .filter(t(kind.format), &[kind.ext]);
+        for (ext, name) in kind.copies {
             options = options.filter(*name, &[*ext]);
         }
         tx.save_file(options, move |s: &mut Self, picked, _| {
@@ -321,8 +353,58 @@ pub trait Shell: Sized + 'static {
         self.settle(tx);
         let lib = self.library_mut();
         lib.settings = false;
+        if lib.service().is_some() {
+            return self.sign_in_service(tx);
+        }
         lib.ask_server();
         tx.focus(SERVER_FIELD, true);
+    }
+
+    /// Открывает страницу входа в браузере.
+    fn sign_in_service(&mut self, tx: &mut Tx) {
+        let lib = self.library_mut();
+        let opened = lib.sign_in_service().and_then(|url| tx.open_url_redacted(&url).map_err(|e| e.to_string()));
+        if let Err(why) = opened {
+            lib.notice = Some(failure(tr!("Can’t open the browser"), &why));
+        }
+        tx.request_poll();
+    }
+
+    /// Спрашивает, в какую папку сервера положить документ.
+    fn ask_folder(&mut self, id: String, tx: &mut Tx) {
+        self.settle(tx);
+        self.library_mut().ask_folder(id);
+        tx.focus(FOLDER_FIELD, true);
+        tx.request_poll();
+    }
+
+    fn put_open_doc(&mut self, tx: &mut Tx) {
+        self.ask_folder(self.library().doc().id.clone(), tx);
+    }
+
+    fn put_doc(&mut self, folder: &str, tx: &mut Tx) {
+        let lib = self.library_mut();
+        if let Some(id) = lib.putting.doc.clone() {
+            lib.put(&id, folder);
+        }
+        tx.request_poll();
+    }
+
+    /// Меню папки в дереве: новый документ сразу в ней.
+    fn folder_menu(&mut self, folder: &str, at: PointerPress, tx: &mut Tx) {
+        let kinds = Self::Body::KINDS;
+        let one = [Self::NEW_DOC];
+        let names: Vec<_> = if kinds.len() == 1 { one.to_vec() } else { kinds.iter().map(|k| k.new_doc).collect() };
+        let menu = names.iter().enumerate().fold(PopupMenu::new(), |m, (i, name)| m.item(PopupItem::new(i.to_string(), t(name))));
+        let folder = folder.to_owned();
+        tx.popup_menu(menu, at, move |s: &mut Self, picked, tx| {
+            let Some(kind) = picked.and_then(|p| p.parse().ok()) else { return };
+            s.new_doc_of(kind, tx);
+            let lib = s.library_mut();
+            let id = lib.doc().id.clone();
+            lib.put(&id, &folder);
+            tx.request_poll();
+        });
     }
 
     fn join_server(&mut self, tx: &mut Tx) {
@@ -332,11 +414,17 @@ pub trait Shell: Sized + 'static {
 
     /// Меню у заголовка с адресом сервера.
     fn server_menu(&mut self, tx: &mut Tx) {
+        let named = self.library().service().is_some();
+        let (change, off) = if named {
+            (tr!("Sign In Again…"), tr!("Sign Out"))
+        } else {
+            (tr!("Change Address or Password…"), tr!("Disconnect the Server"))
+        };
         let menu = PopupMenu::new()
             .item(PopupItem::new("refresh", tr!("Refresh")))
-            .item(PopupItem::new("change", tr!("Change Address or Password…")))
+            .item(PopupItem::new("change", change))
             .separator()
-            .item(PopupItem::new("disconnect", tr!("Disconnect the Server")));
+            .item(PopupItem::new("disconnect", off));
         tx.popup_menu(menu, "server", |s: &mut Self, picked, tx| match picked {
             Some("refresh") => {
                 s.library_mut().refresh_server();
@@ -428,18 +516,21 @@ pub trait Shell: Sized + 'static {
         tx.request_poll();
     }
 
-    /// Пункты меню «More». Пусто там, где Google не подключён: в тестах и снимках.
-    fn google_items(&self) -> Vec<Command<Self>> {
+    /// Пункты меню «More» о местах, где документ может лежать.
+    fn cloud_items(&self) -> Vec<Command<Self>> {
         let lib = self.library();
+        let put: Command<Self> = (lib.service().map_or("Save to the Server…", |s| s.save), Self::put_open_doc);
+        let mut items: Vec<_> = lib.can_put(&lib.doc().id).then_some(put).into_iter().collect();
         if !lib.has_google() || lib.doc().file.is_some() {
-            return Vec::new();
+            return items;
         }
         let this: Command<Self> = if lib.doc().link.is_some() {
             ("Open in Browser", Self::open_in_browser)
         } else {
             ("Save to Google", Self::save_to_google)
         };
-        vec![this]
+        items.push(this);
+        items
     }
 
     fn answer(&mut self, side: Side, tx: &mut Tx) {
@@ -546,7 +637,7 @@ pub trait Shell: Sized + 'static {
 
     fn switch_language(&mut self, tx: &mut Tx) {
         self.settle(tx);
-        lang::switch(Self::NAME);
+        lang::switch(&Self::bundle(), Self::NAME);
         self.enter_language();
         if let Some(f) = REMENU.get() {
             f();
@@ -655,11 +746,22 @@ pub fn window<S: Shell>(
 fn menu<S: Shell>() -> Vec<MenuItem<S>> {
     let key = |k: &str| k.parse().expect("сочетание задано верно");
     let file = |name: &'static str, id: &str, f: fn(&mut S, &mut Tx)| MenuItem::new(t(name), f).id(id).menu("File");
-    let mut items = vec![
-        file(S::NEW_DOC, "new-doc", S::new_doc).key_equivalent(key("cmd+n")),
+    let mut items = Vec::new();
+    if let [_] = S::Body::KINDS {
+        items.push(file(S::NEW_DOC, "new-doc", S::new_doc).key_equivalent(key("cmd+n")));
+    } else {
+        // Пункт меню принимает только функцию, поэтому номер вида в ней постоянный.
+        let make: [fn(&mut S, &mut Tx); 4] =
+            [|s, tx| s.new_doc_of(0, tx), |s, tx| s.new_doc_of(1, tx), |s, tx| s.new_doc_of(2, tx), |s, tx| s.new_doc_of(3, tx)];
+        for (i, (k, f)) in S::Body::KINDS.iter().zip(make).enumerate() {
+            let item = file(k.new_doc, &format!("new-doc-{i}"), f);
+            items.push(if i == 0 { item.key_equivalent(key("cmd+n")) } else { item });
+        }
+    }
+    items.extend([
         file("Import…", "import", S::import).key_equivalent(key("cmd+o")),
         file("Export…", "export", S::export).key_equivalent(key("cmd+shift+e")),
-    ];
+    ]);
     if !product::<S>().is_empty() {
         items.extend([
             file("Open from Google Drive…", "open-google", S::pick_google).key_equivalent(key("cmd+shift+o")),
@@ -670,6 +772,7 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
     }
     items.push(file("Connect iCloud…", "connect-icloud", S::connect_icloud));
     items.push(file("Connect to a Server…", "connect-server", S::connect_server));
+    items.push(file("Save to the Server…", "save-server", S::put_open_doc));
     let about = "orderFrontStandardAboutPanel:";
     items.push(MenuItem::new(tr!("Check for Updates…"), S::check_updates).id("updates").after(about));
     let settings = MenuItem::new(tr!("Settings…"), S::show_settings).id("settings").after(about);

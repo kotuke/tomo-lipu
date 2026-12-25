@@ -15,6 +15,9 @@ use rune::Label;
 #[path = "lang/russian.rs"]
 mod russian;
 
+/// Строки приложения, которых нет в общем словаре.
+static EXTRA: OnceLock<&'static [(&'static str, &'static str)]> = OnceLock::new();
+
 static RUSSIAN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -45,9 +48,16 @@ fn preferred(tags: &[String]) -> bool {
     tags.iter().find_map(|t| known(t)).unwrap_or(false)
 }
 
-/// Узнаёт язык при запуске. `SHELF_LANG` подменяет его для снимков и проверок.
-pub fn init() {
-    let tags = std::env::var("SHELF_LANG").map_or_else(|_| rune::system_languages(), |l| vec![l]);
+/// Язык, выбранный в самом приложении. В macOS его помнит система.
+const LANGUAGE_FILE: &str = "language.state";
+
+/// Узнаёт язык при запуске. `SHELF_LANG` подменяет его для снимков и проверок. `extra` это строки
+/// приложения, которых нет в общем словаре: английская и русская.
+pub fn init(app: &str, extra: &'static [(&'static str, &'static str)]) {
+    let _ = EXTRA.set(extra);
+    let chosen = std::env::var("SHELF_LANG").ok();
+    let chosen = chosen.or_else(|| std::fs::read_to_string(crate::library_folder(app)?.join(LANGUAGE_FILE)).ok());
+    let tags = chosen.map_or_else(rune::system_languages, |l| vec![l]);
     speak(preferred(&tags));
 }
 
@@ -58,12 +68,21 @@ fn speak(russian: bool) {
 
 /// Меняет язык и запоминает его там же, где это делают Системные настройки: в разделе «Язык и регион»
 /// у каждой программы может быть свой язык, и окна самой macOS берут его оттуда же.
-pub(crate) fn switch(app: &str) {
+pub(crate) fn switch(bundle: &str, app: &str) {
     let russian = !is_russian();
     speak(russian);
+    if !cfg!(target_os = "macos") {
+        // Не вышло запомнить: язык вернётся к системному после перезапуска.
+        if let Some(folder) = crate::library_folder(app) {
+            // До первого сохранения папки ещё нет.
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(folder.join(LANGUAGE_FILE), if russian { "ru" } else { "en" });
+        }
+        return;
+    }
     let order = if russian { ["ru", "en"] } else { ["en", "ru"] };
     let _ = Command::new("/usr/bin/defaults")
-        .args(["write", &format!("app.{}.{app}", app.to_lowercase()), "AppleLanguages", "-array"])
+        .args(["write", bundle, "AppleLanguages", "-array"])
         .args(order)
         .status();
 }
@@ -71,11 +90,35 @@ pub(crate) fn switch(app: &str) {
 /// Русский перевод строки, если он есть.
 pub fn find(en: &str) -> Option<&'static str> {
     static WORDS: OnceLock<HashMap<&str, &str>> = OnceLock::new();
-    WORDS.get_or_init(|| russian::WORDS.iter().copied().collect()).get(en).copied()
+    WORDS.get_or_init(|| russian::WORDS.iter().chain(EXTRA.get().copied().unwrap_or_default()).copied().collect()).get(en).copied()
 }
+
+/// Строки, где названо то, чего в Windows нет.
+const WINDOWS: &[(&str, &str, &str)] = &[
+    ("On This Mac", "On This Computer", "На этом компьютере"),
+    ("Files on this Mac", "Files on this computer", "Файлы на этом компьютере"),
+    ("Show in Finder", "Show in Explorer", "Показать в Проводнике"),
+    ("Can’t show the file in Finder", "Can’t show the file in Explorer", "Не удалось показать файл в Проводнике"),
+    ("Your version is safe on this Mac.", "Your version is safe on this computer.", "Ваша версия цела на этом компьютере."),
+    (
+        "Can’t save the password to the Keychain: {}",
+        "Can’t save the password in Credential Manager: {}",
+        "Не удалось сохранить пароль в диспетчере учётных данных: {}",
+    ),
+    (
+        "iCloud Drive is turned off on this Mac. Turn it on in System Settings, Apple Account, iCloud.",
+        "iCloud Drive is turned off. Turn it on in iCloud for Windows.",
+        "iCloud Drive выключен. Включите его в программе iCloud для Windows.",
+    ),
+];
 
 /// Строка на языке интерфейса.
 pub fn t(en: &'static str) -> &'static str {
+    if cfg!(windows)
+        && let Some((_, en, ru)) = WINDOWS.iter().find(|(mac, ..)| *mac == en)
+    {
+        return if is_russian() { ru } else { en };
+    }
     if !is_russian() {
         return en;
     }

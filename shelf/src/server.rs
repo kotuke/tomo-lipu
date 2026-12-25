@@ -148,8 +148,12 @@ impl Server {
     }
 
     fn ask(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response<ureq::Body>, Refusal> {
+        self.ask_at(method, path, "", headers, body)
+    }
+
+    fn ask_at(&self, method: &str, path: &str, query: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response<ureq::Body>, Refusal> {
         let secret = rune_base64::STANDARD.encode(format!("{}:{}", self.user, self.password));
-        let mut r = Request::builder().method(method).uri(format!("{}{}", self.origin, encode(path)));
+        let mut r = Request::builder().method(method).uri(format!("{}{}{query}", self.origin, encode(path)));
         r = r.header("Authorization", format!("Basic {secret}"));
         for (name, value) in headers {
             r = r.header(*name, *value);
@@ -207,8 +211,12 @@ impl Server {
 
     /// Содержимое одной папки.
     fn entries(&self, folder: &str) -> Result<Vec<Entry>, Refusal> {
+        self.entries_at(folder, "")
+    }
+
+    fn entries_at(&self, folder: &str, query: &str) -> Result<Vec<Entry>, Refusal> {
         let headers = [("Depth", "1"), ("Content-Type", "application/xml; charset=utf-8")];
-        let mut answer = self.ask("PROPFIND", folder, &headers, WANTED.as_bytes())?;
+        let mut answer = self.ask_at("PROPFIND", folder, query, &headers, WANTED.as_bytes())?;
         let odd = || Refusal::Said(tr!("This address isn’t a WebDAV server.").into());
         if answer.status().as_u16() != 207 {
             return Err(odd());
@@ -298,6 +306,18 @@ impl Server {
         let mark = Mark::of(&answer);
         // Метку новой версии отдаёт не каждый сервер.
         if mark.tag.is_some() { Ok(mark) } else { self.mark(path) }
+    }
+
+    /// Создаёт файл. Если имя занято, это [`Refusal::Changed`]: чужой файл не трогаем.
+    pub fn create(&self, path: &str, bytes: &[u8]) -> Result<Mark, Refusal> {
+        let answer = self.ask("PUT", path, &[("If-None-Match", "*")], bytes)?;
+        let mark = Mark::of(&answer);
+        if mark.tag.is_some() { Ok(mark) } else { self.mark(path) }
+    }
+
+    /// Папки верхнего уровня. `query` просит сервер назвать и пустые.
+    pub fn top_folders(&self, query: &str) -> Result<Vec<Entry>, Refusal> {
+        Ok(self.entries_at(&self.root, query)?.into_iter().filter(|e| e.folder).collect())
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Refusal> {

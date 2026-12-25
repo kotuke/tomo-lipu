@@ -51,7 +51,8 @@ files aren't supported.
   `~/Library/Application Support/<app>/Originals`.
 - **Any WebDAV server.** Connect Nextcloud or another server in Settings with its
   address and an app password, and its folders appear in the sidebar. Edits go into the
-  same file. If someone else has changed it, the app asks which version to keep. The
+  same file, and new documents can be saved to any folder there. If someone else has
+  changed a file, the app asks which version to keep. The
   password stays in the Keychain, and addresses without encryption are refused.
 - **Google Docs and Google Sheets.** Choose files in Google's own window, and
   they appear in the sidebar. The apps can't see the rest of your Drive. Edits
@@ -165,7 +166,9 @@ the Keychain.
 
 `leko`, `nimi` and `pona` are libraries with a small app on top, so other programs can
 use the editors in their own windows. `together` holds all three in one window: it is a
-test and an example. Each editor also has commands for scripts and assistants, such as
+test and an example. One window can hold documents of different kinds, and a server the
+program knows in advance can ask people to sign in with a browser instead of a password
+(`shelf::browser::Service`). Each editor also has commands for scripts and assistants, such as
 `read`, `replace` and `write`, with JSON schemas and one undo step per answer; see
 [commands.rs](shelf/src/commands.rs).
 

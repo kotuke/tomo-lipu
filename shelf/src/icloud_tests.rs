@@ -97,7 +97,7 @@ fn folders_show_only_our_files() {
         fs::create_dir_all(base.join(p).parent().unwrap()).unwrap();
         fs::write(base.join(p), "").unwrap();
     }
-    let names: Vec<_> = list(&base, &["txt"], &[], Some(pages)).unwrap().into_iter().filter(|f| !f.folder).map(|f| f.name).collect();
+    let names: Vec<_> = list(&base, &|ext| ext == "txt", &[pages]).unwrap().into_iter().filter(|f| !f.folder).map(|f| f.name).collect();
     assert!(names.contains(&"plan".to_owned()) && names.contains(&"One".to_owned()));
 }
 
@@ -451,4 +451,69 @@ fn wrong_password_keeps_the_dialog_and_disconnect_forgets_it() {
     assert!(n.keys.read("Test – WebDAV").unwrap().is_none());
     assert!(Net::open_library(&n.dir, &n.keys).server_tree().is_none());
     assert_eq!(n.fake.text(REMOTE), "one");
+}
+
+// --- Сервер, который приложение знает само ----------------------------------------------------------
+
+/// Вход, который подтвердили сразу. Адрес поддельного сервера у каждого теста свой, а вход это
+/// обычная функция, поэтому адрес она берёт отсюда.
+static ADDRESS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn service() -> Service {
+    Service {
+        name: "Test",
+        save: "Save to the Server…",
+        mark: &crate::icons::CLOUD,
+        all_folders: "?all",
+        start: || {
+            let address = ADDRESS.lock().unwrap().clone();
+            Ok(crate::browser::SignIn {
+                url: "https://example.com/".into(),
+                wait: Box::new(move |stop| {
+                    let account = Account { address, user: "me".into(), password: "secret".into() };
+                    (!stop.load(Ordering::Relaxed)).then_some(Ok(account))
+                }),
+            })
+        },
+    }
+}
+
+#[test]
+fn a_known_server_is_joined_through_the_browser_and_takes_new_files() {
+    let mut n = Net::new("server-service", &[(REMOTE, "one"), ("/dav/Work/Untitled.txt", "taken")]);
+    n.lib.disconnect(Spot::Server);
+    n.lib.server.as_mut().unwrap().service = Some(service());
+    *ADDRESS.lock().unwrap() = n.fake.address();
+    assert_eq!(n.lib.sign_in_service().unwrap(), "https://example.com/");
+    assert!(n.lib.is_signing());
+    n.settle(0.0);
+    assert!(!n.lib.is_signing() && n.lib.notice.is_none() && n.lib.server_tree().unwrap().has(REMOTE));
+
+    n.lib.add(0, 9);
+    n.lib.doc_mut().0.push_str("new");
+    let id = n.lib.doc().id.clone();
+    assert!(n.lib.can_put(&id));
+    n.lib.ask_folder(id.clone());
+    n.settle(1.0);
+    let folders = n.lib.putting.folders.clone().unwrap().unwrap();
+    let labels: Vec<_> = folders.iter().map(|f| f.label.as_str()).collect();
+    assert_eq!(labels, ["Work", "Пусто"], "папка без файлов тоже предлагается");
+    n.lib.put(&id, &folders[0].path);
+    n.settle(2.0);
+    n.settle(3.0);
+    assert_eq!(n.fake.text("/dav/Work/Untitled.txt"), "taken", "занятое имя не трогаем");
+    assert_eq!((n.fake.text("/dav/Work/Untitled 2.txt").as_str(), n.lib.doc().title.as_str()), ("new", "Untitled 2"));
+    assert_eq!(n.status(), "Saved in Test");
+    assert!(!n.lib.can_put(&id) && n.lib.server_tree().unwrap().has("/dav/Work/Untitled 2.txt"));
+    n.lib.doc_mut().0.push('!');
+    n.settle(20.0);
+    n.settle(20.0 + IDLE);
+    assert_eq!(n.fake.text("/dav/Work/Untitled 2.txt"), "new!", "дальше файл правится на месте");
+
+    // Пароль отозвали: дерево на месте, а окно предлагает войти снова.
+    *n.fake.broken.lock().unwrap() = Some(("PROPFIND", 401));
+    n.lib.refresh_server();
+    n.settle(40.0);
+    assert!(n.lib.is_locked(Spot::Server) && n.lib.notice.is_none());
+    assert!(n.lib.server_tree().unwrap().has(REMOTE));
 }

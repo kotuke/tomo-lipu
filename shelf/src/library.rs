@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rune::rune_json::{self, Value, json};
-use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
+use rune::{Icon, TextEdit, Tx, WakeKey, WindowPlacement};
 
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
-use crate::icloud::{FileLink, Icloud, Joining, extension};
+use crate::icloud::{FileLink, Icloud, Joining, Putting, extension};
 use crate::ooxml::Losses;
 use crate::tr;
 use crate::updates::Updates;
@@ -34,6 +34,32 @@ const OFFERS_FILE: &str = "hidden-offers.state";
 const DRIVE_FILE: &str = "google.state";
 /// Список всего Диска, который хранили версии до 0.1.7. Доступа к нему у приложения больше нет.
 const OLD_DRIVE_FILE: &str = "drive.state";
+
+/// Вид документа и форматы, в которых он живёт. У приложений Томо Липу вид один, но окно может
+/// держать и несколько: тогда содержимое это `enum`, а виды перечислены в [`Body::KINDS`].
+#[derive(Clone, Copy)]
+pub struct Kind {
+    pub ext: &'static str,
+    pub also: &'static [&'static str],
+    pub format: &'static str,
+    pub copies: &'static [(&'static str, &'static str)],
+    pub foreign: Option<Foreign>,
+    /// Пункт меню, который создаёт такой документ.
+    pub new_doc: &'static str,
+    /// Значок и его цвет. Нужен, когда в одном списке лежат документы разных видов.
+    pub icon: Option<(&'static Icon, u32)>,
+}
+
+impl Kind {
+    fn takes(&self, ext: &str) -> bool {
+        self.is_native(ext) || self.copies.iter().any(|(e, _)| e.eq_ignore_ascii_case(ext))
+    }
+
+    /// Файл с таким расширением правится на месте.
+    fn is_native(&self, ext: &str) -> bool {
+        [self.ext].iter().chain(self.also).any(|e| e.eq_ignore_ascii_case(ext))
+    }
+}
 
 /// Содержимое документа: таблица, текст или заметка.
 pub trait Body: Default + 'static {
@@ -79,14 +105,43 @@ pub trait Body: Default + 'static {
     /// Одинаковое ли содержимое: так проверяется файл перед записью.
     fn is_same(&self, other: &Self) -> bool;
 
+    /// Виды документов, которые бывают на одной полке.
+    const KINDS: &'static [Kind] = &[Kind {
+        ext: Self::EXT,
+        also: Self::ALSO,
+        format: Self::FORMAT,
+        copies: Self::COPIES,
+        foreign: Self::FOREIGN,
+        new_doc: "New Document",
+        icon: None,
+    }];
+    /// Номер вида в [`Body::KINDS`].
+    fn kind(&self) -> usize {
+        0
+    }
+    fn blank(_kind: usize) -> Self {
+        Self::default()
+    }
+
+    /// Вид, который открывает файлы с таким расширением.
+    fn kind_of(ext: &str) -> Option<usize> {
+        Self::KINDS.iter().position(|k| k.takes(ext))
+    }
     /// Всё, что приложение открывает само.
     fn extensions() -> Vec<&'static str> {
-        [Self::EXT].iter().chain(Self::ALSO).copied().chain(Self::COPIES.iter().map(|(ext, _)| *ext)).collect()
+        let all = |k: &Kind| [k.ext].into_iter().chain(k.also.iter().copied()).chain(k.copies.iter().map(|(ext, _)| *ext)).collect::<Vec<_>>();
+        Self::KINDS.iter().flat_map(all).collect()
+    }
+    /// Формат iWork и расширение, в которое его переводят. Переводят его программы Apple.
+    fn foreign(ext: &str) -> Option<(Foreign, &'static str)> {
+        let kinds = Self::KINDS.iter().filter(|_| cfg!(target_os = "macos"));
+        kinds.filter_map(|k| Some((k.foreign?, k.ext))).find(|(f, _)| f.ext == ext)
     }
     /// Название формата, если файл с таким расширением открывается копией.
     fn copy_format(ext: &str) -> Option<&'static str> {
-        Self::COPIES.iter().find(|(e, _)| e.eq_ignore_ascii_case(ext)).map(|(_, name)| *name)
+        Self::KINDS.iter().flat_map(|k| k.copies).find(|(e, _)| e.eq_ignore_ascii_case(ext)).map(|(_, name)| *name)
     }
+    /// Документы из файла с расширением `ext`.
     fn import_file(ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
         if Self::copy_format(ext).is_some() { Self::import_copy(ext, bytes) } else { Self::import(bytes) }
     }
@@ -226,6 +281,9 @@ pub struct Library<B: Body> {
     /// Сервер WebDAV: с файлами на нём работает тот же код, что и с iCloud.
     pub(crate) server: Option<Icloud>,
     pub(crate) joining: Joining,
+    pub(crate) putting: Putting,
+    /// Документы, которые сейчас сохраняются на сервер новым файлом.
+    pub(crate) sending: Vec<String>,
     /// `None`, пока Google не подключили.
     pub(crate) drive: Option<Drive>,
     pub(crate) drive_dirty: bool,
@@ -269,7 +327,7 @@ impl Offer {
 
 /// Папка с документами. Переменная `<APP>_LIBRARY` подменяет её для проверок.
 pub fn library_folder(app: &str) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os(format!("{}_LIBRARY", app.to_uppercase())) {
+    if let Some(p) = std::env::var_os(format!("{}_LIBRARY", app.to_uppercase().replace(' ', "_"))) {
         return Some(p.into());
     }
     if cfg!(windows) {
@@ -314,6 +372,8 @@ impl<B: Body> Library<B> {
             icloud: None,
             server: None,
             joining: Joining::default(),
+            putting: Putting::default(),
+            sending: Vec::new(),
             drive: None,
             drive_dirty: false,
             asking: None,
@@ -410,6 +470,7 @@ impl<B: Body> Library<B> {
     pub fn has_dialog(&self) -> bool {
         self.settings
             || self.joining.shown
+            || self.putting.doc.is_some()
             || self.asking.is_some()
             || self.confirm_delete.is_some()
             || self.notice.is_some()
@@ -451,13 +512,13 @@ impl<B: Body> Library<B> {
         }
     }
 
-    /// Новый пустой документ в начале списка. Становится текущим.
-    pub fn add(&mut self, now: i64) {
+    /// Новый пустой документ вида `kind` в начале списка. Становится текущим.
+    pub fn add(&mut self, kind: usize, now: i64) {
         let title = (1..)
             .map(|n| if n == 1 { tr!("Untitled").to_owned() } else { format!("{} {n}", tr!("Untitled")) })
             .find(|t| self.docs.iter().all(|d| d.title != *t))
             .unwrap_or_default();
-        self.insert(title, B::default(), now);
+        self.insert(title, B::blank(kind), now);
     }
 
     /// Кладёт документ в начало списка и делает текущим.
@@ -797,7 +858,7 @@ pub(crate) mod tests {
         let dir = Temp::new("restart");
         let mut lib = dir.open();
         assert_eq!(lib.due, Some(0.0), "примеры записываются сразу: иначе часть их пропала бы");
-        lib.add(10);
+        lib.add(0, 10);
         lib.doc_mut().0.push_str("two “quoted”\n");
         lib.title.replace_text("  Renamed ");
         lib.renaming = true;
@@ -825,7 +886,7 @@ pub(crate) mod tests {
         fs::write(dir.0.join("8.json"), newer).unwrap();
         let mut lib = dir.open();
         assert_eq!(lib.problem.as_deref(), Some("Can’t read 2 files"));
-        lib.add(7);
+        lib.add(0, 7);
         assert_eq!(lib.doc().id, "9", "имя нечитаемого файла занято");
         lib.save_now(9);
         assert_eq!(fs::read_to_string(dir.0.join("8.json")).unwrap(), newer);

@@ -33,7 +33,7 @@ shelf::palette! {
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("note-editor").child(toolbar(s)).child(page::<H>(s.sight()));
+    let main = col().key("note-editor").child(toolbar(s, cx)).child(page::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -42,8 +42,8 @@ fn tool<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: b
     ui::icon_button(H::theme(), key, label, i, on, f).preserve_focus_on_press(true)
 }
 
-fn toolbar<H: Host>(s: &H) -> El {
-    let mut bar = ui::toolbar(s);
+fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
+    let mut bar = ui::toolbar(s, cx);
     let s = s.sight();
     if !s.reading {
         let kind = s.kind();
@@ -236,6 +236,8 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                 ("Rename…", H::start_rename),
                 ("Move to Trash…", H::ask_delete),
             ];
+            let [export, rest @ ..] = files;
+            let files = [export].into_iter().chain(s.cloud_items()).chain(rest);
             for (name, f) in edits.into_iter().filter(|_| !sight.reading).chain(files) {
                 if name == "Export…" && !sight.reading {
                     list = list.child(ui::menu_line());

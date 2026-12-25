@@ -21,6 +21,7 @@ pub use auth::Client;
 use auth::{Ask, Pick};
 pub(crate) use auth::Keys;
 pub(crate) use drive::{Drive, Listing};
+pub(crate) use net::unescape;
 pub use net::{Api, ApiError, Hosts, escape};
 
 /// Пауза в работе, после которой правки уходят в Google.
