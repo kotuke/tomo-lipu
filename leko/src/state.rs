@@ -1,15 +1,17 @@
-//! Состояние окна и все действия пользователя. Отрисовка живёт в `view.rs`.
+//! Состояние редактора таблиц и все действия пользователя. Отрисовка живёт в `view.rs`.
+//!
+//! Редактор не знает, в каком окне он стоит: окно реализует [`Host`] и отдаёт ему состояние и
+//! открытую таблицу.
 
 use std::cell::Cell;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-use rune::{Color, Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
-use shelf::ui::Theme;
-use shelf::{Doc, Library, Shell, library_folder};
+use rune::{Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
+use shelf::Shell;
 
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
-use crate::samples;
 use crate::sheet::{HAlign, Sheet, Style};
 
 pub const GUTTER: f32 = 44.0;
@@ -92,8 +94,9 @@ struct Copied {
     cut: bool,
 }
 
-pub struct App {
-    pub library: Library<Book>,
+/// Где стоит курсор и что сейчас правят. Сама таблица лежит у окна.
+#[derive(Default)]
+pub struct Editor {
     /// Активная ячейка: с неё началось выделение.
     pub anchor: Pos,
     /// Противоположный угол выделения.
@@ -110,60 +113,90 @@ pub struct App {
     copied: Option<Copied>,
 }
 
-impl Default for App {
-    /// Примеры в памяти, без файлов: для тестов и снимков.
-    fn default() -> Self {
-        Self::new(Library::new(samples::all(0)))
+/// Окно, в котором открыта таблица.
+pub trait Host: Shell {
+    fn parts(&self) -> (&Editor, &Book);
+    fn parts_mut(&mut self) -> (&mut Editor, &mut Book);
+
+    fn sight(&self) -> Sight<'_> {
+        let (editor, book) = self.parts();
+        Sight { editor, book }
+    }
+
+    fn desk(&mut self) -> Desk<'_> {
+        let (editor, book) = self.parts_mut();
+        Desk { editor, book }
     }
 }
 
-impl App {
-    /// Листы пользователя с диска.
-    pub fn open() -> Self {
-        let now = rune::time::system_now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        match library_folder(Self::NAME) {
-            Some(folder) => Self::new(Library::open(folder, || samples::all(now)).with_google(Self::NAME).with_icloud(None).with_server(Self::NAME).with_updates(Self::NAME)),
-            None => Self::default(),
-        }
-    }
+/// Редактор вместе с открытой таблицей, только для чтения.
+#[derive(Clone, Copy)]
+pub struct Sight<'a> {
+    pub editor: &'a Editor,
+    pub book: &'a Book,
+}
 
-    fn new(library: Library<Book>) -> Self {
-        let mut app = Self {
-            library,
-            anchor: Pos::default(),
-            head: Pos::default(),
-            editing: None,
-            field: TextEdit::default(),
-            menu: None,
-            filling: None,
-            scroll: Rc::default(),
-            copied: None,
-        };
-        app.sync_field();
-        app
+impl Deref for Sight<'_> {
+    type Target = Editor;
+    fn deref(&self) -> &Editor {
+        self.editor
     }
 }
 
-impl App {
-    pub fn doc(&self) -> &Doc<Book> {
-        self.library.doc()
+impl<'a> Sight<'a> {
+    pub fn sheet(&self) -> &'a Sheet {
+        &self.book.sheet
     }
+}
 
-    pub fn sheet(&self) -> &Sheet {
-        &self.doc().sheet
+/// Редактор вместе с открытой таблицей: через него идут все правки человека.
+pub struct Desk<'a> {
+    pub editor: &'a mut Editor,
+    pub book: &'a mut Book,
+}
+
+impl Deref for Desk<'_> {
+    type Target = Editor;
+    fn deref(&self) -> &Editor {
+        self.editor
     }
+}
 
-    pub fn sheet_mut(&mut self) -> &mut Sheet {
-        &mut self.library.doc_mut().sheet
+impl DerefMut for Desk<'_> {
+    fn deref_mut(&mut self) -> &mut Editor {
+        self.editor
     }
+}
 
+impl Editor {
     pub fn selection(&self) -> Range {
         Range::new(self.anchor, self.head)
     }
+}
 
-    fn sync_field(&mut self) {
+/// Клавиши окна, когда ни одно текстовое поле их не забрало.
+pub fn key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.sight().menu.is_some() || tx.text_focused() || s.library().has_dialog() {
+        return false;
+    }
+    if ev.key == Key::Command('v') {
+        tx.read_clipboard(|s: &mut H, c, tx| s.desk().paste(c.text(), tx));
+        return true;
+    }
+    s.desk().key(ev, tx)
+}
+
+impl Desk<'_> {
+    pub fn sheet(&self) -> &Sheet {
+        &self.book.sheet
+    }
+
+    pub fn sheet_mut(&mut self) -> &mut Sheet {
+        &mut self.book.sheet
+    }
+
+    /// Показывает в строке формул содержимое активной ячейки.
+    pub fn sync_field(&mut self) {
         let text = format::shown(self.sheet().input(self.anchor));
         self.field.replace_text(text);
     }
@@ -191,12 +224,36 @@ impl App {
                 None
             }
         };
-        let doc = self.doc();
+        let doc = &*self.book;
         if let Some(x) = shift(doc.col_x(p.col), doc.widths[p.col], ox, vw - GUTTER) {
             tx.scroll_to_x(GRID, x);
         }
         if let Some(y) = shift(p.row as f32 * ROW, ROW, oy, vh - HEADER) {
             tx.scroll_to_y(GRID, y);
+        }
+    }
+
+    // --- События окна -------------------------------------------------------------------------
+
+    /// Окно сейчас покажет другую таблицу или закроется.
+    pub fn leave(&mut self, tx: &mut Tx) {
+        self.menu = None;
+        self.commit(tx);
+    }
+
+    /// Открыта другая таблица.
+    pub fn enter(&mut self, tx: &mut Tx) {
+        self.anchor = Pos::default();
+        self.head = Pos::default();
+        self.sync_field();
+        tx.scroll_to_x(GRID, 0.0);
+        tx.scroll_to_y(GRID, 0.0);
+    }
+
+    /// Таблицу изменили не здесь.
+    pub fn refreshed(&mut self) {
+        if self.editing.is_none() {
+            self.sync_field();
         }
     }
 
@@ -210,7 +267,8 @@ impl App {
         if let Some(t) = typed {
             self.field.replace_text(t);
         }
-        self.field.set_caret(self.field.text.len());
+        let end = self.field.text.len();
+        self.field.set_caret(end);
         self.reveal(self.anchor, tx);
         tx.focus(CELL_FIELD, false);
     }
@@ -296,11 +354,7 @@ impl App {
         p
     }
 
-    /// Клавиши окна, когда ни одно текстовое поле их не забрало.
-    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.menu.is_some() || tx.text_focused() || self.library.has_dialog() {
-            return false;
-        }
+    fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let shift = ev.mods.shift;
         let page = ((self.scroll.get().viewport[1] - HEADER) / ROW).max(2.0) as isize - 1;
         match &ev.key {
@@ -314,7 +368,6 @@ impl App {
                 }
                 self.clear();
             }
-            Key::Command('v') => tx.read_clipboard(|s: &mut Self, c, tx| s.paste(c.text(), tx)),
             Key::Command('a') => {
                 self.anchor = Pos::default();
                 self.head = Pos::new(ROWS - 1, COLS - 1);
@@ -359,7 +412,7 @@ impl App {
 
     fn pos_at(&self, d: &Drag) -> Pos {
         let row = (d.y / ROW).floor().clamp(0.0, (ROWS - 1) as f32) as usize;
-        Pos::new(row, self.doc().col_at(d.x))
+        Pos::new(row, self.book.col_at(d.x))
     }
 
     pub fn drag_cells(&mut self, d: &Drag, tx: &mut Tx) {
@@ -391,7 +444,7 @@ impl App {
     }
 
     pub fn drag_cols(&mut self, col: usize, d: &Drag, tx: &mut Tx) {
-        let to = self.doc().col_at(self.doc().col_x(col) + d.x);
+        let to = self.book.col_at(self.book.col_x(col) + d.x);
         if d.phase == Phase::Down {
             self.commit(tx);
             let from = if d.press_mods().shift { self.anchor.col } else { col };
@@ -405,11 +458,11 @@ impl App {
 
     pub fn resize_col(&mut self, col: usize, d: &mut Drag) {
         if d.phase == Phase::Down {
-            d.data = self.doc().widths[col];
+            d.data = self.book.widths[col];
         }
         // `dx` считается от точки нажатия в координатах окна, поэтому сам сдвиг края его не меняет.
         let width = if d.cancelled() { d.data } else { d.data + d.dx };
-        self.library.doc_mut().widths[col] = width.max(MIN_COL).round();
+        self.book.widths[col] = width.max(MIN_COL).round();
     }
 
     /// Маркер заполнения тянет выделение вдоль одной оси, той, где указатель ушёл дальше.
@@ -424,10 +477,10 @@ impl App {
             }
             return;
         }
-        let right = self.doc().col_x(sel.hi.col) + self.doc().widths[sel.hi.col];
+        let right = self.book.col_x(sel.hi.col) + self.book.widths[sel.hi.col];
         let bottom = (sel.hi.row + 1) as f32 * ROW;
         let row = ((bottom + d.dy) / ROW).floor().clamp(0.0, (ROWS - 1) as f32) as usize;
-        let p = Pos::new(row, self.doc().col_at(right + d.dx));
+        let p = Pos::new(row, self.book.col_at(right + d.dx));
         let beyond = |v: usize, lo: usize, hi: usize| v.saturating_sub(hi).max(lo.saturating_sub(v));
         let (rows, cols) =
             (beyond(p.row, sel.lo.row, sel.hi.row), beyond(p.col, sel.lo.col, sel.hi.col));
@@ -472,25 +525,14 @@ impl App {
     pub fn restyle(&mut self, tx: &mut Tx, f: impl Fn(&mut Style)) {
         self.commit(tx);
         self.menu = None;
-        let r = self.used(self.selection());
+        let r = self.sheet().used(self.selection());
         self.sheet_mut().restyle(r, f);
-    }
-
-    /// Выделение целых столбцов не должно заводить по тысяче пустых ячеек на столбец: оформляем
-    /// до последней заполненной строки, но не меньше одной.
-    fn used(&self, r: Range) -> Range {
-        if r.hi.row - r.lo.row + 1 < ROWS && r.hi.col - r.lo.col + 1 < COLS {
-            return r;
-        }
-        let last = self.sheet().last_used();
-        let hi = Pos::new(r.hi.row.min(last.row).max(r.lo.row), r.hi.col.min(last.col).max(r.lo.col));
-        Range::new(r.lo, hi)
     }
 
     fn toggle(&mut self, field: fn(&mut Style) -> &mut bool) {
         let mut st = self.sheet().style(self.anchor);
         let on = !*field(&mut st);
-        let r = self.used(self.selection());
+        let r = self.sheet().used(self.selection());
         self.sheet_mut().restyle(r, |st| *field(st) = on);
     }
 
@@ -553,7 +595,7 @@ impl App {
     // --- Буфер обмена -------------------------------------------------------------------------
 
     fn copy(&mut self, tx: &mut Tx) {
-        let r = self.used(self.selection());
+        let r = self.sheet().used(self.selection());
         let rows = |f: &dyn Fn(Pos) -> String| {
             (r.lo.row..=r.hi.row)
                 .map(|row| {
@@ -600,53 +642,6 @@ impl App {
         let Some(hi) = cells.iter().map(|(p, _, _)| *p).reduce(|a, b| Range::new(a, b).hi) else { return };
         self.sheet_mut().paste(cells);
         self.select(o, hi, tx);
-    }
-}
-
-impl Shell for App {
-    type Body = Book;
-    const NAME: &'static str = "Leko";
-    const NOUN: &'static str = "Sheet";
-    const NEW_DOC: &'static str = "New Sheet";
-
-    fn theme() -> Theme {
-        Theme {
-            accent: Color::srgb(0x3F9B56),
-            selected: Color::srgb(0xD2E5D8),
-            pressed: Color::srgb(0xE4F1E7),
-            pressed_ink: Color::srgb(0x2F7A44),
-        }
-    }
-
-    fn library(&self) -> &Library<Book> {
-        &self.library
-    }
-
-    fn library_mut(&mut self) -> &mut Library<Book> {
-        &mut self.library
-    }
-
-    fn leave(&mut self, tx: &mut Tx) {
-        self.menu = None;
-        self.commit(tx);
-    }
-
-    fn enter_language(&mut self) {
-        self.sync_field();
-    }
-
-    fn refreshed(&mut self, _: &mut Tx) {
-        if self.editing.is_none() {
-            self.sync_field();
-        }
-    }
-
-    fn enter(&mut self, tx: &mut Tx) {
-        self.anchor = Pos::default();
-        self.head = Pos::default();
-        self.sync_field();
-        tx.scroll_to_x(GRID, 0.0);
-        tx.scroll_to_y(GRID, 0.0);
     }
 }
 

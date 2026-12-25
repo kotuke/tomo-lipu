@@ -1,16 +1,16 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
 use shelf::ui::{self, dropdown, font, gap, hairline, ink, muted, red, swatch_button, white};
-use shelf::{Shell, icons as ic, tr};
+use shelf::{icons as ic, tr};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, Cx, El, Icon, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, Icon, KeyEvent, Tx, col, el, row, text, text_input};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
 use crate::sheet::HAlign;
 use crate::state::*;
 
-type Action = fn(&mut App, &mut Tx);
+type Action<H> = fn(&mut H, &mut Tx);
 
 shelf::palette! {
     grid_line = Color::srgb(0xEDEDF0);
@@ -44,59 +44,61 @@ fn cell_font(bold: bool, italic: bool) -> TextStyle {
     if italic { f.italic() } else { f }
 }
 
-pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let main = col().child(toolbar(s)).child(formula_bar(s)).child(grid(s));
+pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
+    // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
+    let main = col().key("sheet-editor").child(toolbar(s)).child(formula_bar::<H>(s.sight())).child(grid::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
-fn icon_button(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action) -> El {
-    ui::icon_button(App::theme(), key, label, i, on, f)
+fn icon_button<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action<H>) -> El {
+    ui::icon_button(H::theme(), key, label, i, on, f)
 }
 
-fn open_menu(m: Menu) -> impl Fn(&mut App, &mut Tx) {
-    move |s, _| s.menu = Some(m)
+fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
+    move |s, _| s.desk().menu = Some(m)
 }
 
 // --- Панель инструментов и строка формул ----------------------------------------------------------
 
-fn toolbar(s: &App) -> El {
+fn toolbar<H: Host>(s: &H) -> El {
+    let bar = ui::toolbar(s);
+    let s = s.sight();
     let st = s.sheet().style(s.anchor);
     let align = s.sheet().align(s.anchor);
-    ui::toolbar(s)
-        .child(dropdown("menu-format", "Number Format", st.format.name(), open_menu(Menu::Format)))
+    bar.child(dropdown("menu-format", "Number Format", st.format.name(), open_menu::<H>(Menu::Format)))
         .child(gap())
-        .child(icon_button("bold", "Bold", &ic::BOLD, st.bold, App::toggle_bold))
-        .child(icon_button("italic", "Italic", &ic::ITALIC, st.italic, App::toggle_italic))
+        .child(icon_button("bold", "Bold", &ic::BOLD, st.bold, |s: &mut H, tx| s.desk().toggle_bold(tx)))
+        .child(icon_button("italic", "Italic", &ic::ITALIC, st.italic, |s: &mut H, tx| s.desk().toggle_italic(tx)))
         .child(swatch_button(
             "menu-color",
             "Text Color",
             &ic::LETTER_A,
             st.color.map_or(ink(), Color::srgb),
-            open_menu(Menu::Color),
+            open_menu::<H>(Menu::Color),
         ))
         .child(swatch_button(
             "menu-fill",
             "Fill Color",
             &ic::BUCKET_DROPLET,
             Color::srgb(st.fill.unwrap_or(0xE4E4E7)),
-            open_menu(Menu::Fill),
+            open_menu::<H>(Menu::Fill),
         ))
         .child(gap())
-        .child(icon_button("align-left", "Align Left", &ic::ALIGN_LEFT, align == HAlign::Left, |s, tx| {
-            s.set_align(HAlign::Left, tx);
+        .child(icon_button("align-left", "Align Left", &ic::ALIGN_LEFT, align == HAlign::Left, |s: &mut H, tx| {
+            s.desk().set_align(HAlign::Left, tx);
         }))
-        .child(icon_button("align-center", "Align Center", &ic::ALIGN_CENTER, align == HAlign::Center, |s, tx| {
-            s.set_align(HAlign::Center, tx);
+        .child(icon_button("align-center", "Align Center", &ic::ALIGN_CENTER, align == HAlign::Center, |s: &mut H, tx| {
+            s.desk().set_align(HAlign::Center, tx);
         }))
-        .child(icon_button("align-right", "Align Right", &ic::ALIGN_RIGHT, align == HAlign::Right, |s, tx| {
-            s.set_align(HAlign::Right, tx);
+        .child(icon_button("align-right", "Align Right", &ic::ALIGN_RIGHT, align == HAlign::Right, |s: &mut H, tx| {
+            s.desk().set_align(HAlign::Right, tx);
         }))
         .child(gap())
-        .child(icon_button("sum", "Insert Sum", &ic::SUM, false, App::auto_sum))
-        .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s, _| s.menu = Some(Menu::More)))
+        .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
+        .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
 }
 
-fn formula_bar(s: &App) -> El {
+fn formula_bar<H: Host>(s: Sight) -> El {
     let in_cell = s.editing.is_some_and(|e| e.place == Place::Cell);
     let f = cell_font(false, false);
     // Пока правка идёт в ячейке, здесь только её текст: второе поле показывало бы второй курсор.
@@ -110,9 +112,9 @@ fn formula_bar(s: &App) -> El {
             .min_w(0.0)
             .label(tr!("Formula"))
             .caret(accent(), accent().alpha(0.25))
-            .on_edit(|s: &mut App| &mut s.field)
-            .on_input_key(App::field_key)
-            .on_focus_change(|s: &mut App, on, _| if on { s.edit_bar() } else { s.store() })
+            .on_edit(|s: &mut H| &mut s.desk().editor.field)
+            .on_input_key(field_key::<H>)
+            .on_focus_change(|s: &mut H, on, _| if on { s.desk().edit_bar() } else { s.desk().store() })
     };
     row()
         .w_full()
@@ -147,21 +149,25 @@ fn name_box(r: Range) -> String {
 
 // --- Сетка ----------------------------------------------------------------------------------------
 
-fn grid(s: &App) -> El {
-    let width = GUTTER + s.doc().col_x(COLS);
+fn field_key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.desk().field_key(ev, tx)
+}
+
+fn grid<H: Host>(s: Sight) -> El {
+    let width = GUTTER + s.book.col_x(COLS);
     let numbers = col()
         .key("numbers")
         .sticky_left(0.0)
         .w(GUTTER)
         .fill(head())
         .growth(rune::GrowthSpec::default())
-        .virtual_rows(ROWS, ROW, |_: &App, i| i.to_string().into(), row_number);
+        .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), row_number::<H>);
     let rows = col()
         .key("rows")
         .w(width - GUTTER)
-        .on_drag(|s: &mut App, d, tx| s.drag_cells(d, tx))
+        .on_drag(|s: &mut H, d, tx| s.desk().drag_cells(d, tx))
         .growth(rune::GrowthSpec::default())
-        .virtual_rows(ROWS, ROW, |_: &App, i| i.to_string().into(), grid_row);
+        .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), grid_row::<H>);
     let scroll = s.scroll.clone();
     let view = col()
         .key(GRID)
@@ -169,11 +175,11 @@ fn grid(s: &App) -> El {
         .h_full()
         .scroll_xy()
         .on_scroll_offset(move |p| scroll.set(p))
-        .child(col().w(width).child(header(s, width)).child(row().w(width).child(numbers).child(rows)));
+        .child(col().w(width).child(header::<H>(s, width)).child(row().w(width).child(numbers).child(rows)));
     el().w_full().grow(1.0).min_h(0.0).child(view).children(stats(s))
 }
 
-fn header(s: &App, width: f32) -> El {
+fn header<H: Host>(s: Sight, width: f32) -> El {
     let sel = s.selection();
     let corner = el()
         .key("corner")
@@ -189,15 +195,15 @@ fn header(s: &App, width: f32) -> El {
             .pin(None, Some(0.0), Some(0.0), Some(0.0))
             .w(6.0)
             .cursor(Cursor::ResizeColumn)
-            .on_drag(move |s: &mut App, d, _| s.resize_col(c, d));
+            .on_drag(move |s: &mut H, d, _| s.desk().resize_col(c, d));
         line = line.child(
             el().key(format!("col-{}", col_name(c)))
-                .w(s.doc().widths[c])
+                .w(s.book.widths[c])
                 .h(HEADER)
                 .center()
                 .fill(if on { head_on() } else { head() })
                 .border_sides([0.0, 0.0, 1.0, 0.0], hairline())
-                .on_drag(move |s: &mut App, d, tx| s.drag_cols(c, d, tx))
+                .on_drag(move |s: &mut H, d, tx| s.desk().drag_cols(c, d, tx))
                 .child(header_text(col_name(c).to_string(), on))
                 .child(el().pin(None, Some(4.0), Some(0.0), Some(4.0)).w(1.0).fill(hairline()))
                 .child(grip),
@@ -212,18 +218,19 @@ fn header_text(t: String, on: bool) -> El {
         .color(if on { Color::srgb(0x2F7A44) } else { muted() })
 }
 
-fn row_number(s: &App, r: usize) -> El {
-    let sel = s.selection();
+fn row_number<H: Host>(s: &H, r: usize) -> El {
+    let sel = s.sight().selection();
     let on = (sel.lo.row..=sel.hi.row).contains(&r);
     el().size(GUTTER, ROW)
         .center()
         .fill(if on { head_on() } else { head() })
         .border_sides([0.0, 1.0, 0.0, 0.0], hairline())
-        .on_drag(move |s: &mut App, d, tx| s.drag_rows(r, d, tx))
+        .on_drag(move |s: &mut H, d, tx| s.desk().drag_rows(r, d, tx))
         .child(header_text((r + 1).to_string(), on))
 }
 
-fn grid_row(s: &App, r: usize) -> El {
+fn grid_row<H: Host>(s: &H, r: usize) -> El {
+    let s = s.sight();
     let sel = s.selection();
     let on = (sel.lo.row..=sel.hi.row).contains(&r);
     // Маркер и редактор выходят за край строки, поэтому она рисуется поверх следующей.
@@ -239,19 +246,19 @@ fn grid_row(s: &App, r: usize) -> El {
         line = line.child(outline(s, f, r, accent().alpha(0.6), 1.0));
     }
     if r == sel.hi.row && s.editing.is_none() && sel.hi != Pos::new(ROWS - 1, COLS - 1) {
-        line = line.child(fill_handle(s, sel));
+        line = line.child(fill_handle::<H>(s, sel));
     }
     if let Some(e) = s.editing.filter(|e| e.place == Place::Cell && e.pos.row == r) {
-        line = line.child(cell_editor(s, e.pos));
+        line = line.child(cell_editor::<H>(s, e.pos));
     }
     line
 }
 
-fn cell(s: &App, p: Pos, sel: Range) -> El {
+fn cell(s: Sight, p: Pos, sel: Range) -> El {
     let sheet = s.sheet();
     let st = sheet.style(p);
     let mut e = row()
-        .w(s.doc().widths[p.col])
+        .w(s.book.widths[p.col])
         .h(ROW)
         .px(8.0)
         .items_center()
@@ -287,9 +294,9 @@ fn cell(s: &App, p: Pos, sel: Range) -> El {
 }
 
 /// Часть рамки диапазона, которая приходится на строку `r`.
-fn outline(s: &App, range: Range, r: usize, color: Color, w: f32) -> El {
-    let x = s.doc().col_x(range.lo.col);
-    let width = s.doc().col_x(range.hi.col) + s.doc().widths[range.hi.col] - x;
+fn outline(s: Sight, range: Range, r: usize, color: Color, w: f32) -> El {
+    let x = s.book.col_x(range.lo.col);
+    let width = s.book.col_x(range.hi.col) + s.book.widths[range.hi.col] - x;
     let side = |on: bool| if on { w } else { 0.0 };
     // На 1 pt левее, чтобы рамка легла поверх линии сетки, а не рядом с ней.
     el().absolute(x - 1.0, 0.0)
@@ -297,23 +304,23 @@ fn outline(s: &App, range: Range, r: usize, color: Color, w: f32) -> El {
         .border_sides([side(r == range.lo.row), w, side(r == range.hi.row), w], color)
 }
 
-fn fill_handle(s: &App, sel: Range) -> El {
-    let x = s.doc().col_x(sel.hi.col) + s.doc().widths[sel.hi.col];
+fn fill_handle<H: Host>(s: Sight, sel: Range) -> El {
+    let x = s.book.col_x(sel.hi.col) + s.book.widths[sel.hi.col];
     el().key("fill-handle")
         .absolute(x - 6.0, ROW - 6.0)
         .size(10.0, 10.0)
         .center()
         .cursor(Cursor::Crosshair)
-        .on_drag(|s: &mut App, d, tx| s.drag_fill(d, tx))
+        .on_drag(|s: &mut H, d, tx| s.desk().drag_fill(d, tx))
         .child(el().size(9.0, 9.0).radius(4.5).fill(accent()).border(1.0, white()))
 }
 
-fn cell_editor(s: &App, p: Pos) -> El {
+fn cell_editor<H: Host>(s: Sight, p: Pos) -> El {
     let st = s.sheet().style(p);
     // Поле растёт вместе с текстом, чтобы длинная формула не пряталась в узком столбце.
-    let width = s.doc().widths[p.col].max(s.field.text.chars().count() as f32 * 8.0 + 24.0).min(420.0);
+    let width = s.book.widths[p.col].max(s.field.text.chars().count() as f32 * 8.0 + 24.0).min(420.0);
     row()
-        .absolute(s.doc().col_x(p.col) - 1.0, 0.0)
+        .absolute(s.book.col_x(p.col) - 1.0, 0.0)
         .size(width + 1.0, ROW)
         .px(8.0)
         .items_center()
@@ -328,13 +335,13 @@ fn cell_editor(s: &App, p: Pos) -> El {
                 .min_w(0.0)
                 .label(tr!("Cell"))
                 .caret(accent(), accent().alpha(0.25))
-                .on_edit(|s: &mut App| &mut s.field)
-                .on_input_key(App::field_key)
-                .on_focus_change(|s: &mut App, on, _| if !on { s.store() }),
+                .on_edit(|s: &mut H| &mut s.desk().editor.field)
+                .on_input_key(field_key::<H>)
+                .on_focus_change(|s: &mut H, on, _| if !on { s.desk().store() }),
         )
 }
 
-fn stats(s: &App) -> Option<El> {
+fn stats(s: Sight) -> Option<El> {
     let sel = s.selection();
     let sum = s.sheet().summary(sel).filter(|x| x.count > 1)?;
     // Среднее и сумма целых без формата не должны тянуть хвост из десяти знаков.
@@ -348,9 +355,10 @@ fn stats(s: &App) -> Option<El> {
 
 // --- Меню -----------------------------------------------------------------------------------------
 
-fn menu(s: &App) -> Option<El> {
-    let menu = s.menu?;
-    let st = s.sheet().style(s.anchor);
+fn menu<H: Host>(s: &H) -> Option<El> {
+    let sight = s.sight();
+    let menu = sight.menu?;
+    let st = sight.sheet().style(sight.anchor);
     let mut list = col();
     let anchor = match menu {
         Menu::Format => {
@@ -364,15 +372,15 @@ fn menu(s: &App) -> Option<El> {
                     Format::Currency(c) => format!("{} ({})", shelf::lang::t(c.name()), c.sign()),
                     f => f.name().into(),
                 };
-                list = list.child(menu_item(&name, on, None, move |s, tx| s.restyle(tx, |st| st.format = f)));
+                list = list.child(menu_item(&name, on, None, move |s: &mut H, tx| s.desk().restyle(tx, |st| st.format = f)));
             }
             "menu-format"
         }
         Menu::Color => {
             for (name, c) in TEXT_COLORS {
                 let dot = Color::srgb(c.unwrap_or(0x1D1D1F));
-                list = list.child(menu_item(name, st.color == c, Some(dot), move |s, tx| {
-                    s.restyle(tx, |st| st.color = c);
+                list = list.child(menu_item(name, st.color == c, Some(dot), move |s: &mut H, tx| {
+                    s.desk().restyle(tx, |st| st.color = c);
                 }));
             }
             "menu-color"
@@ -380,36 +388,36 @@ fn menu(s: &App) -> Option<El> {
         Menu::Fill => {
             for (name, c) in FILLS {
                 let dot = Color::srgb(c.unwrap_or(0xFFFFFF));
-                list = list.child(menu_item(name, st.fill == c, Some(dot), move |s, tx| {
-                    s.restyle(tx, |st| st.fill = c);
+                list = list.child(menu_item(name, st.fill == c, Some(dot), move |s: &mut H, tx| {
+                    s.desk().restyle(tx, |st| st.fill = c);
                 }));
             }
             "menu-fill"
         }
         Menu::More => {
-            let items: [(&str, Action); 5] = [
-                ("Undo", App::undo),
-                ("Redo", App::redo),
-                ("Clear Contents", |s, _| s.clear()),
-                ("Clear Formatting", |s, tx| s.restyle(tx, |st| *st = Default::default())),
-                ("Export…", App::export),
+            let items: [(&str, Action<H>); 5] = [
+                ("Undo", |s, tx| s.desk().undo(tx)),
+                ("Redo", |s, tx| s.desk().redo(tx)),
+                ("Clear Contents", |s, _| s.desk().clear()),
+                ("Clear Formatting", |s, tx| s.desk().restyle(tx, |st| *st = Default::default())),
+                ("Export…", H::export),
             ];
-            let last: [(&str, Action); 2] = [("Rename…", App::start_rename), ("Move to Trash…", App::ask_delete)];
+            let last: [(&str, Action<H>); 2] = [("Rename…", H::start_rename), ("Move to Trash…", H::ask_delete)];
             for (name, f) in items.into_iter().chain(s.google_items()).chain(last) {
                 if name == "Export…" {
                     list = list.child(ui::menu_line());
                 }
-                list = list.child(menu_item(name, false, None, move |s, tx| {
-                    s.menu = None;
+                list = list.child(menu_item(name, false, None, move |s: &mut H, tx| {
+                    s.desk().menu = None;
                     f(s, tx);
                 }));
             }
             "menu-more"
         }
     };
-    Some(ui::menu(list, anchor, |s: &mut App| s.menu = None))
+    Some(ui::menu(list, anchor, |s: &mut H| s.desk().menu = None))
 }
 
-fn menu_item(name: &str, on: bool, dot: Option<Color>, f: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    ui::menu_item(App::theme(), name, on, dot, f)
+fn menu_item<H: Host>(name: &str, on: bool, dot: Option<Color>, f: impl Fn(&mut H, &mut Tx) + 'static) -> El {
+    ui::menu_item(H::theme(), name, on, dot, f)
 }

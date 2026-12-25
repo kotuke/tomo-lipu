@@ -1,0 +1,20 @@
+//! Редактор таблиц: разбор и запись `.xlsx` и `.csv`, формулы, сетка и команды помощника.
+//!
+//! Собственного окна здесь нет. Окно держит [`Editor`] и открытую [`Book`], реализует [`Host`],
+//! рисует [`view`] и передаёт клавиши в [`key`].
+
+pub mod commands;
+mod csv;
+mod currency;
+pub mod format;
+pub mod formula;
+pub mod samples;
+pub mod sheet;
+mod sheets;
+pub mod state;
+mod store;
+mod view;
+mod xlsx;
+
+pub use state::{Book, Desk, Editor, Host, Sight, key};
+pub use view::view;

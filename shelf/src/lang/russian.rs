@@ -309,7 +309,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Link address", "Адрес ссылки"),
     ("Enter a web or email address", "Введите адрес сайта или почты"),
     ("Can’t open the link", "Не удалось открыть ссылку"),
-    ("Pona opens only web and email links.", "Пона открывает только ссылки на сайты и почту."),
+    ("{} opens only web and email links.", "{} открывает только ссылки на сайты и почту."),
     ("Default", "Обычный"),
     ("None", "Без заливки"),
     ("Blue", "Синий"),

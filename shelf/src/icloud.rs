@@ -7,13 +7,12 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rune::rune_json::{Value, json};
 use rune::credentials::Credentials;
@@ -77,7 +76,12 @@ impl Stamp {
     }
 
     fn quick(m: &fs::Metadata) -> Self {
-        Self { modified: m.mtime().wrapping_mul(1_000_000_000).wrapping_add(m.mtime_nsec()), len: m.len(), hash: 0 }
+        // Наносекунды от начала эпохи: столько же давал `stat`, по которому сделаны прежние отметки.
+        let modified = m.modified().map_or(0, |t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i64,
+            Err(e) => -(e.duration().as_nanos() as i64),
+        });
+        Self { modified, len: m.len(), hash: 0 }
     }
 
     fn is_quick(&self, m: &fs::Metadata) -> bool {

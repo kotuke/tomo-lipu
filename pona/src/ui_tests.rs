@@ -4,7 +4,9 @@ use rune::{AccessibilityLink, Env, Key, KeyEvent, Mods, Runtime};
 use shelf::Shell;
 use shelf::ui::SEARCH_FIELD;
 
-use crate::state::*;
+use pona::state::*;
+
+use crate::App;
 
 struct Ui(Runtime<App>, AccessibilityLink);
 
@@ -71,7 +73,7 @@ impl Ui {
     }
 
     fn text(&self) -> &str {
-        &self.0.state.edit().text
+        &self.0.state.sight().edit().text
     }
 
     /// Что нарисовано в поле, когда знаки спрятаны.
@@ -112,7 +114,7 @@ fn toolbar_and_shortcuts_keep_the_selection() {
     assert_eq!(ui.text(), "plain *word*");
     ui.click_key("menu-style");
     ui.click_key("item-Title");
-    assert_eq!((ui.text(), ui.0.state.kind_name()), ("# plain *word*", "Title"));
+    assert_eq!((ui.text(), ui.0.state.sight().kind_name()), ("# plain *word*", "Title"));
     ui.click_key("menu-style");
     ui.click_key("item-Title");
     assert_eq!(ui.text(), "# plain *word*", "повторный выбор не снимает стиль");
@@ -132,7 +134,7 @@ fn signs_come_back_only_around_the_caret() {
     ui.settle();
     assert_eq!(ui.shown(), "**bold** x");
     ui.cmd('a');
-    assert_eq!(ui.0.state.edit().selected(), "**bold** x");
+    assert_eq!(ui.0.state.sight().edit().selected(), "**bold** x");
 }
 
 #[test]
@@ -144,7 +146,7 @@ fn links_apply_and_refuse_nonsense() {
     ui.settle();
     ui.type_text("nonsense");
     ui.key(Key::Enter);
-    assert!(ui.0.state.bad_link && ui.0.state.menu == Some(Menu::Link));
+    assert!(ui.0.state.sight().bad_link && ui.0.state.sight().menu == Some(Menu::Link));
     ui.cmd('a');
     ui.type_text("./other.md");
     ui.key(Key::Enter);
@@ -155,10 +157,10 @@ fn links_apply_and_refuse_nonsense() {
 #[test]
 fn reading_shows_the_page_and_checks_tasks() {
     let mut ui = Ui::blank();
-    ui.0.state.edit_mut().replace_text("---\nid: 1\n---\n# Plan\n\n- [x] done\n- [ ] later\n\n| a | b |\n|---|---|\n| c | d |\n");
+    ui.0.state.desk().edit_mut().replace_text("---\nid: 1\n---\n# Plan\n\n- [x] done\n- [ ] later\n\n| a | b |\n|---|---|\n| c | d |\n");
     ui.settle();
     ui.click_key("reading");
-    assert!(ui.0.state.reading && ui.0.find(EDITOR).is_none() && ui.0.find("bold").is_none());
+    assert!(ui.0.state.sight().reading && ui.0.find(EDITOR).is_none() && ui.0.find("bold").is_none());
     let elements = ui.0.elements();
     let texts: Vec<_> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
     assert!(texts.contains(&"Plan") && texts.contains(&"d") && !texts.iter().any(|t| t.contains("id: 1")), "{texts:?}");
@@ -172,7 +174,7 @@ fn reading_shows_the_page_and_checks_tasks() {
     ui.settle();
     assert!(ui.text().contains("- [x] done\n- [x] later"), "{}", ui.text());
     ui.click_key("new-doc");
-    assert!(!ui.0.state.reading, "новая заметка открывается для письма");
+    assert!(!ui.0.state.sight().reading, "новая заметка открывается для письма");
     ui.type_text("hi");
     assert_eq!(ui.text(), "hi");
 }

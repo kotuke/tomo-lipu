@@ -1,5 +1,6 @@
 //! Общий каркас Leko, Nimi и Pona: полка документов с автосохранением и детали окна.
 
+pub mod commands;
 pub mod dates;
 pub mod diff;
 pub mod google;
@@ -17,3 +18,8 @@ pub mod words;
 
 pub use library::{Body, Doc, Foreign, Imported, Library, Notice, library_folder};
 pub use shell::{Shell, restore, window};
+
+/// Сейчас, в миллисекундах от начала эпохи Unix.
+pub fn now() -> i64 {
+    rune::time::system_now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}

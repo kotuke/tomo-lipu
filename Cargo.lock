@@ -1332,6 +1332,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "together"
+version = "0.1.0"
+dependencies = [
+ "leko",
+ "nimi",
+ "pona",
+ "rune",
+ "shelf",
+]
+
+[[package]]
 name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

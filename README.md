@@ -163,6 +163,15 @@ the documents folder, `SHELF_ICLOUD` the iCloud folder and `SHELF_UPDATE_PORT` t
 update server. With `SHELF_KEYS=memory` the server password is kept in memory instead of
 the Keychain.
 
+`leko`, `nimi` and `pona` are libraries with a small app on top, so other programs can
+use the editors in their own windows. `together` holds all three in one window: it is a
+test and an example. Each editor also has commands for scripts and assistants, such as
+`read`, `replace` and `write`, with JSON schemas and one undo step per answer; see
+[commands.rs](shelf/src/commands.rs).
+
+The code also builds for Windows from a Mac with `cargo xwin build --target
+x86_64-pc-windows-msvc`, given LLVM and lld from Homebrew. There are no Windows releases.
+
 `python3 scripts/readme-images.py` draws the pictures in `docs/images` from the real
 windows with sample documents. It needs Pillow and ffmpeg. Quit the apps first, and run
 it again after visible changes to the interface.

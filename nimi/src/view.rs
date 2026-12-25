@@ -4,12 +4,11 @@ use rune::tok::TextStyle;
 use rune::{Block, Color, Cx, El, Icon, Mark, RichStyle, Span, Tx, col, el, text_input};
 use shelf::ui::{self, dropdown, font, gap, ink, muted, swatch_button, white};
 use shelf::words::{counts, grouped};
-use shelf::{Shell, icons as ic};
-use shelf::tr;
+use shelf::{icons as ic, tr};
 
 use crate::state::*;
 
-type Action = fn(&mut App, &mut Tx);
+type Action<H> = fn(&mut H, &mut Tx);
 
 const PAGE_W: f32 = 720.0;
 /// Пропорции листа Letter.
@@ -31,55 +30,57 @@ const COLORS: [(&str, Option<u32>); 6] = [
     ("Gray", Some(0x6E6E73)),
 ];
 
-pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    let main = col().child(toolbar(s)).child(page(s));
+pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
+    // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
+    let main = col().key("text-editor").child(toolbar(s)).child(page::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
 /// Кнопка панели не забирает фокус: выделение в тексте остаётся на месте.
-fn tool(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action) -> El {
-    ui::icon_button(App::theme(), key, label, i, on, f).preserve_focus_on_press(true)
+fn tool<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action<H>) -> El {
+    ui::icon_button(H::theme(), key, label, i, on, f).preserve_focus_on_press(true)
 }
 
-fn open_menu(m: Menu) -> impl Fn(&mut App, &mut Tx) {
-    move |s, _| s.menu = Some(m)
+fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
+    move |s, _| s.desk().menu = Some(m)
 }
 
-fn toolbar(s: &App) -> El {
+fn toolbar<H: Host>(s: &H) -> El {
+    let bar = ui::toolbar(s);
+    let s = s.sight();
     let e = s.edit();
     let has = |m: Mark| e.has_mark(&m);
     let block = e.current_block();
     let color = e.active_color().and_then(rune::color::hex).unwrap_or(ink());
-    ui::toolbar(s)
-        .child(dropdown("menu-style", "Paragraph Style", s.style_name(), open_menu(Menu::Style)).preserve_focus_on_press(true))
+    bar.child(dropdown("menu-style", "Paragraph Style", s.style_name(), open_menu::<H>(Menu::Style)).preserve_focus_on_press(true))
         .child(gap())
-        .child(tool("bold", "Bold", &ic::BOLD, has(Mark::Bold), |s, tx| s.mark(Mark::Bold, tx)))
-        .child(tool("italic", "Italic", &ic::ITALIC, has(Mark::Italic), |s, tx| s.mark(Mark::Italic, tx)))
-        .child(tool("underline", "Underline", &ic::UNDERLINE, has(Mark::Underline), |s, tx| {
-            s.mark(Mark::Underline, tx);
+        .child(tool("bold", "Bold", &ic::BOLD, has(Mark::Bold), |s: &mut H, tx| s.desk().mark(Mark::Bold, tx)))
+        .child(tool("italic", "Italic", &ic::ITALIC, has(Mark::Italic), |s: &mut H, tx| s.desk().mark(Mark::Italic, tx)))
+        .child(tool("underline", "Underline", &ic::UNDERLINE, has(Mark::Underline), |s: &mut H, tx| {
+            s.desk().mark(Mark::Underline, tx);
         }))
-        .child(tool("strike", "Strikethrough", &ic::STRIKETHROUGH, has(Mark::Strike), |s, tx| {
-            s.mark(Mark::Strike, tx);
+        .child(tool("strike", "Strikethrough", &ic::STRIKETHROUGH, has(Mark::Strike), |s: &mut H, tx| {
+            s.desk().mark(Mark::Strike, tx);
         }))
         .child(
-            swatch_button("menu-color", "Text Color", &ic::LETTER_A, color, open_menu(Menu::Color))
+            swatch_button("menu-color", "Text Color", &ic::LETTER_A, color, open_menu::<H>(Menu::Color))
                 .preserve_focus_on_press(true),
         )
         .child(gap())
-        .child(tool("bullets", "Bulleted List", &ic::LIST, matches!(block, Block::Bullet(_)), |s, tx| {
-            s.block(Block::Bullet(0), tx);
+        .child(tool("bullets", "Bulleted List", &ic::LIST, matches!(block, Block::Bullet(_)), |s: &mut H, tx| {
+            s.desk().block(Block::Bullet(0), tx);
         }))
-        .child(tool("numbers", "Numbered List", &ic::LIST_NUMBERS, matches!(block, Block::Numbered(_)), |s, tx| {
-            s.block(Block::Numbered(0), tx);
+        .child(tool("numbers", "Numbered List", &ic::LIST_NUMBERS, matches!(block, Block::Numbered(_)), |s: &mut H, tx| {
+            s.desk().block(Block::Numbered(0), tx);
         }))
-        .child(tool("quote", "Quote", &ic::BLOCKQUOTE, block == Block::Quote, |s, tx| s.block(Block::Quote, tx)))
+        .child(tool("quote", "Quote", &ic::BLOCKQUOTE, block == Block::Quote, |s: &mut H, tx| s.desk().block(Block::Quote, tx)))
         .child(gap())
-        .child(tool("menu-link", "Link", &ic::LINK, e.active_link().is_some(), App::open_link))
-        .child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s, _| s.menu = Some(Menu::More)))
+        .child(tool("menu-link", "Link", &ic::LINK, e.active_link().is_some(), |s: &mut H, tx| s.desk().open_link(tx)))
+        .child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
 }
 
 /// Размеры и цвет заголовков. Rune сам увеличивает их слабее, чем нужно странице.
-fn headings(s: &App) -> impl Iterator<Item = Span> {
+fn headings(s: Sight<'_>) -> impl Iterator<Item = Span> {
     let style = |b: Block| match b.heading_level()? {
         1 => Some((28.0, ink())),
         2 => Some((19.0, heading())),
@@ -95,7 +96,7 @@ fn headings(s: &App) -> impl Iterator<Item = Span> {
 }
 
 /// Линию под текстом рисуем сами: у Rune 080b627 она в поле ввода остаётся прозрачной.
-fn underlines(s: &App) -> impl Iterator<Item = Span> {
+fn underlines(s: Sight<'_>) -> impl Iterator<Item = Span> {
     let marks = s.edit().marks();
     marks.iter().filter(|m| m.mark == Mark::Underline).map(|m| {
         let color = marks
@@ -106,7 +107,7 @@ fn underlines(s: &App) -> impl Iterator<Item = Span> {
     })
 }
 
-fn page(s: &App) -> El {
+fn page<H: Host>(s: Sight) -> El {
     let rich = RichStyle {
         code_bg: Color::srgb(0xEAF1FA),
         code_block_bg: Color::srgb(0xF1F6FC),
@@ -128,7 +129,7 @@ fn page(s: &App) -> El {
         .spellcheck(true)
         .indent_with_tab(true)
         .return_inserts_newline(true)
-        .on_edit(|s: &mut App| s.edit_mut());
+        .on_edit(|s: &mut H| &mut s.desk().text.edit);
     let sheet = col()
         .w_full()
         .max_w(PAGE_W)
@@ -149,7 +150,7 @@ fn page(s: &App) -> El {
     el().w_full().grow(1.0).min_h(0.0).child(desk).child(stats(s))
 }
 
-fn stats(s: &App) -> El {
+fn stats(s: Sight) -> El {
     let e = s.edit();
     let picked = e.selected();
     let (words, chars, minutes) = counts(if picked.is_empty() { &e.text } else { picked });
@@ -157,27 +158,28 @@ fn stats(s: &App) -> El {
     ui::pill([("Words", grouped(words)), ("Characters", grouped(chars)), ("Reading", read)])
 }
 
-fn menu(s: &App) -> Option<El> {
-    let theme = App::theme();
+fn menu<H: Host>(s: &H) -> Option<El> {
+    let sight = s.sight();
+    let theme = H::theme();
     let mut list = col();
-    let anchor = match s.menu? {
+    let anchor = match sight.menu? {
         Menu::Style => {
-            let now = s.edit().current_block();
+            let now = sight.edit().current_block();
             for (name, b) in STYLES {
-                list = list.child(ui::menu_item(theme, name, b.same_kind(now), None, move |s: &mut App, tx| {
-                    s.change(tx, |e| e.set_block(b));
+                list = list.child(ui::menu_item(theme, name, b.same_kind(now), None, move |s: &mut H, tx| {
+                    s.desk().change(tx, |e| e.set_block(b));
                 }));
             }
             "menu-style"
         }
         Menu::Color => {
-            let now = s.edit().active_color();
+            let now = sight.edit().active_color();
             for (name, c) in COLORS {
                 let hex = c.map(|c| format!("#{c:06x}"));
                 let on = now == hex.as_deref();
                 let dot = Color::srgb(c.unwrap_or(0x1D1D1F));
-                list = list.child(ui::menu_item(theme, name, on, Some(dot), move |s: &mut App, tx| {
-                    s.change(tx, |e| e.set_color(hex.as_deref()));
+                list = list.child(ui::menu_item(theme, name, on, Some(dot), move |s: &mut H, tx| {
+                    s.desk().change(tx, |e| e.set_color(hex.as_deref()));
                 }));
             }
             "menu-color"
@@ -185,23 +187,23 @@ fn menu(s: &App) -> Option<El> {
         Menu::Link => {
             return Some(ui::link_popover(
                 theme,
-                &s.link,
-                s.bad_link,
-                |s: &mut App| &mut s.link,
-                App::link_key,
-                App::apply_link,
-                |s| s.menu = None,
+                &sight.editor.link,
+                sight.bad_link,
+                |s: &mut H| &mut s.desk().editor.link,
+                |s, ev, tx| s.desk().link_key(ev, tx),
+                |s, tx| s.desk().apply_link(tx),
+                |s| s.desk().menu = None,
             ));
         }
         Menu::More => {
-            let items: [(&str, Action); 5] = [
-                ("Undo", |s, tx| s.change(tx, |e| e.undo())),
-                ("Redo", |s, tx| s.change(tx, |e| e.redo())),
-                ("Insert Divider", |s, tx| s.change(tx, |e| e.insert_rule())),
-                ("Clear Formatting", App::clear_formatting),
-                ("Export…", App::export),
+            let items: [(&str, Action<H>); 5] = [
+                ("Undo", |s, tx| s.desk().change(tx, |e| e.undo())),
+                ("Redo", |s, tx| s.desk().change(tx, |e| e.redo())),
+                ("Insert Divider", |s, tx| s.desk().change(tx, |e| e.insert_rule())),
+                ("Clear Formatting", |s, tx| s.desk().clear_formatting(tx)),
+                ("Export…", H::export),
             ];
-            let last: [(&str, Action); 2] = [("Rename…", App::start_rename), ("Move to Trash…", App::ask_delete)];
+            let last: [(&str, Action<H>); 2] = [("Rename…", H::start_rename), ("Move to Trash…", H::ask_delete)];
             for (name, f) in items.into_iter().chain(s.google_items()).chain(last) {
                 if name == "Export…" {
                     list = list.child(ui::menu_line());
@@ -211,5 +213,5 @@ fn menu(s: &App) -> Option<El> {
             "menu-more"
         }
     };
-    Some(ui::menu(list, anchor, |s: &mut App| s.menu = None))
+    Some(ui::menu(list, anchor, |s: &mut H| s.desk().menu = None))
 }

@@ -1,11 +1,15 @@
-//! Состояние окна и действия пользователя. Отрисовка живёт в `view.rs`.
+//! Состояние редактора текстов и действия пользователя. Отрисовка живёт в `view.rs`.
+//!
+//! Редактор не знает, в каком окне он стоит: окно реализует [`Host`] и отдаёт ему состояние и
+//! открытый документ.
 
-use rune::{Block, Color, Key, KeyEvent, Mark, TextEdit, Tx};
-use shelf::ui::{LINK_FIELD, Theme};
+use std::ops::{Deref, DerefMut};
+
+use rune::{Block, Key, KeyEvent, Mark, TextEdit, Tx};
+use shelf::Shell;
+use shelf::ui::LINK_FIELD;
 use shelf::words::link_url;
-use shelf::{Library, Shell, library_folder};
 
-use crate::samples;
 use crate::text::Text;
 
 pub const EDITOR: &str = "editor";
@@ -29,8 +33,9 @@ pub const STYLES: [(&str, Block); 6] = [
     ("Code", Block::Code),
 ];
 
-pub struct App {
-    pub library: Library<Text>,
+/// Открытое меню и ввод ссылки. Сам документ лежит у окна.
+#[derive(Default)]
+pub struct Editor {
     pub menu: Option<Menu>,
     /// Адрес в окошке ссылки.
     pub link: TextEdit,
@@ -38,35 +43,58 @@ pub struct App {
     pub bad_link: bool,
 }
 
-impl Default for App {
-    /// Примеры в памяти, без файлов: для тестов и снимков.
-    fn default() -> Self {
-        Self::new(Library::new(samples::all(0)))
+/// Окно, в котором открыт документ.
+pub trait Host: Shell {
+    fn parts(&self) -> (&Editor, &Text);
+    fn parts_mut(&mut self) -> (&mut Editor, &mut Text);
+
+    fn sight(&self) -> Sight<'_> {
+        let (editor, text) = self.parts();
+        Sight { editor, text }
+    }
+
+    fn desk(&mut self) -> Desk<'_> {
+        let (editor, text) = self.parts_mut();
+        Desk { editor, text }
     }
 }
 
-impl App {
-    /// Документы пользователя с диска.
-    pub fn open() -> Self {
-        let now = rune::time::system_now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as i64);
-        match library_folder(Self::NAME) {
-            Some(folder) => Self::new(Library::open(folder, || samples::all(now)).with_google(Self::NAME).with_icloud(None).with_server(Self::NAME).with_updates(Self::NAME)),
-            None => Self::default(),
-        }
-    }
+/// Редактор вместе с открытым документом, только для чтения.
+#[derive(Clone, Copy)]
+pub struct Sight<'a> {
+    pub editor: &'a Editor,
+    pub text: &'a Text,
+}
 
-    fn new(library: Library<Text>) -> Self {
-        Self { library, menu: None, link: TextEdit::default(), bad_link: false }
+impl Deref for Sight<'_> {
+    type Target = Editor;
+    fn deref(&self) -> &Editor {
+        self.editor
     }
+}
 
-    pub fn edit(&self) -> &TextEdit {
-        &self.library.doc().edit
+/// Редактор вместе с открытым документом: через него идут все правки человека.
+pub struct Desk<'a> {
+    pub editor: &'a mut Editor,
+    pub text: &'a mut Text,
+}
+
+impl Deref for Desk<'_> {
+    type Target = Editor;
+    fn deref(&self) -> &Editor {
+        self.editor
     }
+}
 
-    pub fn edit_mut(&mut self) -> &mut TextEdit {
-        &mut self.library.doc_mut().edit
+impl DerefMut for Desk<'_> {
+    fn deref_mut(&mut self) -> &mut Editor {
+        self.editor
+    }
+}
+
+impl<'a> Sight<'a> {
+    pub fn edit(&self) -> &'a TextEdit {
+        &self.text.edit
     }
 
     pub fn style_name(&self) -> &'static str {
@@ -76,6 +104,29 @@ impl App {
             Block::Rule => "Divider",
             b => STYLES.iter().find(|(_, s)| s.same_kind(b)).map_or("Heading", |(name, _)| name),
         }
+    }
+}
+
+impl Desk<'_> {
+    pub fn edit(&self) -> &TextEdit {
+        &self.text.edit
+    }
+
+    pub fn edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.text.edit
+    }
+
+    /// Окно сейчас покажет другой документ или закроется.
+    pub fn leave(&mut self) {
+        self.menu = None;
+        // Незаконченный ввод иероглифов иначе пропал бы при смене документа.
+        self.edit_mut().finish_composition();
+    }
+
+    /// Открыт другой документ.
+    pub fn enter(&mut self, tx: &mut Tx) {
+        tx.scroll_to_y(PAGE, 0.0);
+        tx.focus(EDITOR, false);
     }
 
     /// Меняет текст кнопкой или пунктом меню и возвращает курсор в документ.
@@ -110,7 +161,8 @@ impl App {
     pub fn open_link(&mut self, tx: &mut Tx) {
         let url = self.edit().active_link().unwrap_or_default().to_owned();
         self.link.replace_text(url);
-        self.link.set_selection(0, self.link.text.len());
+        let end = self.link.text.len();
+        self.link.set_selection(0, end);
         self.bad_link = false;
         self.menu = Some(Menu::Link);
         tx.focus_when_shown(LINK_FIELD, false);
@@ -148,40 +200,5 @@ impl App {
                 }
             });
         });
-    }
-}
-
-impl Shell for App {
-    type Body = Text;
-    const NAME: &'static str = "Nimi";
-    const NOUN: &'static str = "Document";
-    const NEW_DOC: &'static str = "New Document";
-
-    fn theme() -> Theme {
-        Theme {
-            accent: Color::srgb(0x2F7DE1),
-            selected: Color::srgb(0xCFE3FA),
-            pressed: Color::srgb(0xE1EEFC),
-            pressed_ink: Color::srgb(0x1F5FB8),
-        }
-    }
-
-    fn library(&self) -> &Library<Text> {
-        &self.library
-    }
-
-    fn library_mut(&mut self) -> &mut Library<Text> {
-        &mut self.library
-    }
-
-    fn leave(&mut self, _: &mut Tx) {
-        self.menu = None;
-        // Незаконченный ввод иероглифов иначе пропал бы при смене документа.
-        self.edit_mut().finish_composition();
-    }
-
-    fn enter(&mut self, tx: &mut Tx) {
-        tx.scroll_to_y(PAGE, 0.0);
-        tx.focus(EDITOR, false);
     }
 }
