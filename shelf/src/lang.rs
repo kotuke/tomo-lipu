@@ -73,7 +73,11 @@ pub(crate) fn switch(bundle: &str, app: &str) {
     speak(russian);
     if !cfg!(target_os = "macos") {
         // Не вышло запомнить: язык вернётся к системному после перезапуска.
-        let _ = crate::library_folder(app).map(|f| std::fs::write(f.join(LANGUAGE_FILE), if russian { "ru" } else { "en" }));
+        if let Some(folder) = crate::library_folder(app) {
+            // До первого сохранения папки ещё нет.
+            let _ = std::fs::create_dir_all(&folder);
+            let _ = std::fs::write(folder.join(LANGUAGE_FILE), if russian { "ru" } else { "en" });
+        }
         return;
     }
     let order = if russian { ["ru", "en"] } else { ["en", "ru"] };
