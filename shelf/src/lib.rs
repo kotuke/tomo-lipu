@@ -18,7 +18,7 @@ mod updates;
 pub mod words;
 
 pub use library::{Body, Doc, Foreign, Imported, Kind, Library, Notice, library_folder};
-pub use shell::{Shell, restore, window};
+pub use shell::{OPEN_FILE, Shell, restore, window};
 
 /// Сейчас, в миллисекундах от начала эпохи Unix.
 pub fn now() -> i64 {

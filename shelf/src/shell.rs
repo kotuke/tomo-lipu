@@ -721,6 +721,11 @@ pub fn restore<S: Shell>(app: App<S>) -> App<S> {
     }
 }
 
+/// В Windows файл приходит в аргументе запуска, а второй запуск Rune передаёт первому только
+/// ссылки. Поэтому «Открыть с помощью» должно вызывать программу так: `"App.exe" "open-file://%1"`.
+/// Путь стоит как есть, без кодирования. В системе эта схема не зарегистрирована: сайту её не открыть.
+pub const OPEN_FILE: &str = "open-file://";
+
 /// Окно приложения с меню File и автосохранением.
 pub fn window<S: Shell>(
     init: fn() -> S,
@@ -735,6 +740,12 @@ pub fn window<S: Shell>(
     })
     .titlebar(Titlebar::new(TITLEBAR).traffic_lights(15.0, 19.0))
     .on_open_files(S::open_paths)
+    .on_open_url(|s, url, tx| {
+        if let Some(path) = url.strip_prefix(OPEN_FILE) {
+            s.open_paths(&[path.into()], tx);
+            tx.focus_window("main");
+        }
+    })
     .on_close_request(|s, tx| if s.hold(tx) { CloseResponse::Defer } else { CloseResponse::Close })
     .on_quit_request(|s, tx| if s.hold(tx) { QuitResponse::Defer } else { QuitResponse::Quit })
     .on_close(S::finish)
