@@ -1,4 +1,6 @@
-//! Документы прямо в папке iCloud Drive: список, правка на месте и слежение за чужими изменениями.
+//! Документы прямо в файлах, в iCloud Drive или на сервере WebDAV: список, правка на месте и слежение
+//! за чужими изменениями. Что делать с документом, от места не зависит; места отличает [`Place`], а
+//! запросы к серверу живут в `server`.
 //!
 //! Открытого API у iCloud нет, но сами файлы лежат на диске, а синхронизирует их macOS. Чтение может
 //! ждать загрузки из сети, поэтому с диском работают только фоновые потоки.
@@ -14,12 +16,14 @@ use std::thread;
 use std::time::Duration;
 
 use rune::rune_json::{Value, json};
-use rune::{Tx, WakeKey};
+use rune::credentials::Credentials;
+use rune::{TextEdit, Tx, WakeKey};
 
 use crate::google::drive::{Drive, Item, Listing, ROOT};
 use crate::google::{Side, Status, wake};
 use crate::library::{Body, Foreign, Imported, Library, Notice};
 use crate::ooxml::Losses;
+use crate::server::{self, ADDRESS_FILE, Keys, Mark, Refusal, Server};
 use crate::shell::file_name;
 use crate::tr;
 
@@ -27,6 +31,7 @@ use crate::tr;
 pub const NAME: &str = "iCloud";
 /// Пока файл лежит на месте, iCloud считается подключённым.
 pub(crate) const STATE_FILE: &str = "icloud.state";
+const SERVER_FILE: &str = "server.state";
 /// Прежние версии файлов: каждая сохраняется один раз, перед первой нашей записью.
 const ORIGINALS: &str = "Originals";
 /// Папка iCloud Drive среди папок программ. Остальные названы по программам: `com~apple~Pages`.
@@ -39,6 +44,9 @@ const LONGEST: f64 = 10.0;
 /// Как часто смотрим, не изменился ли открытый файл, и перечитываем список папок.
 const LOOK: f64 = 4.0;
 const EVERY: f64 = 60.0;
+/// Сервер отвечает по сети, а каждая папка это отдельный запрос.
+const LOOK_AFAR: f64 = 10.0;
+const EVERY_AFAR: f64 = 300.0;
 /// Самая долгая пауза между попытками после сбоя.
 const SLOWEST: f64 = 60.0;
 
@@ -61,8 +69,11 @@ pub(crate) struct Stamp {
 impl Stamp {
     fn new(m: &fs::Metadata, bytes: &[u8]) -> Self {
         // FNV-1a: отпечаток хранится между запусками, а стандартный может смениться с версией Rust.
-        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
-        Self { hash, ..Self::quick(m) }
+        Self { hash: Self::hash(bytes), ..Self::quick(m) }
+    }
+
+    fn hash(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
     }
 
     fn quick(m: &fs::Metadata) -> Self {
@@ -80,6 +91,15 @@ pub(crate) enum Trouble {
     /// Лист переименовали или удалили.
     NoPlace,
     Disk(String),
+}
+
+impl Trouble {
+    fn text(&self) -> String {
+        match self {
+            Self::Missing | Self::NoPlace => tr!("The file was moved, renamed or deleted.").into(),
+            Self::Disk(why) => why.clone(),
+        }
+    }
 }
 
 /// Файл, который документ правит на месте.
@@ -163,6 +183,15 @@ impl FileLink {
         Some(link)
     }
 
+    pub(crate) fn spot(&self) -> Spot {
+        Spot::of(&self.path)
+    }
+
+    /// Через сколько снова посмотреть, не изменился ли файл.
+    fn look(&self) -> f64 {
+        if self.spot() == Spot::Server { LOOK_AFAR } else { LOOK }
+    }
+
     pub(crate) fn edited(&mut self, t: f64) {
         self.first_edit.get_or_insert(t);
         self.last_edit = t;
@@ -170,7 +199,7 @@ impl FileLink {
 
     fn fail(&mut self, why: Trouble, t: f64) {
         self.fails = (self.fails + 1).min(10);
-        self.next = t + (LOOK * f64::from(self.fails)).min(SLOWEST);
+        self.next = t + (self.look() * f64::from(self.fails)).min(SLOWEST);
         self.trouble = Some(why);
     }
 }
@@ -207,6 +236,7 @@ enum Event {
     Looked { doc: String, got: Result<Look, Trouble> },
     Saved { doc: String, path: String, seen: u64, old: Stamp, done: Result<Stamp, Fail> },
     Renamed { doc: String, title: String, done: Result<String, String> },
+    Joined(Result<Box<Server>, String>),
 }
 
 /// То, что ждёт, пока окно закончит начатую правку.
@@ -215,9 +245,45 @@ pub(crate) enum Arrival {
     Changed { doc: String, found: Found },
 }
 
-pub(crate) struct Icloud {
+/// Окошко с адресом сервера.
+#[derive(Default)]
+pub(crate) struct Joining {
+    pub shown: bool,
+    pub address: TextEdit,
+    pub user: TextEdit,
+    pub password: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// Где лежит файл. Видно по пути: у файла на сервере он начинается с `/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Spot {
+    Icloud,
+    Server,
+}
+
+impl Spot {
+    pub(crate) const ALL: [Self; 2] = [Self::Icloud, Self::Server];
+
+    pub(crate) fn of(path: &str) -> Self {
+        if path.starts_with('/') { Self::Server } else { Self::Icloud }
+    }
+}
+
+/// Откуда читать и куда писать.
+#[derive(Clone)]
+enum Place {
     /// `~/Library/Mobile Documents`.
-    base: PathBuf,
+    Disk(PathBuf),
+    /// `None`, пока сервер не подключили.
+    Server(Option<Server>),
+}
+
+pub(crate) struct Icloud {
+    place: Place,
+    /// Пароль от сервера.
+    keys: Option<Keys>,
     /// Папка полки: там временные файлы и прежние версии.
     home: PathBuf,
     /// `None`, пока iCloud не подключили.
@@ -236,10 +302,27 @@ pub(crate) struct Icloud {
 
 impl Icloud {
     fn new(base: PathBuf, home: PathBuf) -> Self {
+        Self::at(Place::Disk(base), None, home)
+    }
+
+    fn server(keys: Keys, home: PathBuf) -> Self {
+        let known = fs::read_to_string(home.join(ADDRESS_FILE)).ok().and_then(|t| server::restore(&t, &keys));
+        let found = known.is_some();
+        let mut c = Self::at(Place::Server(known), Some(keys), home);
+        if !found {
+            c.tree = None;
+        } else if c.tree.is_none() {
+            c.tree = Some(Drive::default());
+        }
+        c
+    }
+
+    fn at(place: Place, keys: Option<Keys>, home: PathBuf) -> Self {
         let (send, events) = channel();
-        let tree = fs::read_to_string(home.join(STATE_FILE)).ok().and_then(|t| Drive::from_text(&t));
+        let tree = fs::read_to_string(home.join(place.state_file())).ok().and_then(|t| Drive::from_text(&t));
         Self {
-            base,
+            place,
+            keys,
             home,
             tree,
             trouble: None,
@@ -263,13 +346,22 @@ impl Icloud {
         });
     }
 
-    fn file(&self, path: &str) -> PathBuf {
-        self.base.join(path)
+    /// Имя раздела в боковой панели.
+    pub(crate) fn name(&self) -> &str {
+        match &self.place {
+            Place::Server(Some(s)) => s.host(),
+            Place::Server(None) => "",
+            Place::Disk(_) => NAME,
+        }
+    }
+
+    fn every(&self) -> f64 {
+        if matches!(self.place, Place::Disk(_)) { EVERY } else { EVERY_AFAR }
     }
 
     pub(crate) fn keep(&mut self) {
         if std::mem::take(&mut self.dirty) {
-            let path = self.home.join(STATE_FILE);
+            let path = self.home.join(self.place.state_file());
             // Неудача не страшна: список собирается заново.
             let _ = match &self.tree {
                 Some(d) => fs::write(path, d.to_text()),
@@ -347,7 +439,7 @@ fn list(base: &Path, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) 
     Ok(out)
 }
 
-fn read(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
+fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     // Сведения берём до чтения: если файл сменится посередине, следующий взгляд это заметит.
     let m = fs::metadata(path)?;
     let bytes = fs::read(path)?;
@@ -362,17 +454,131 @@ fn pack<B: Body>(docs: Vec<Imported<B>>) -> Vec<Sheet> {
     docs.into_iter().map(|d| Sheet { place: d.place, name: d.name, body: d.body.save(), notes: d.notes }).collect()
 }
 
-fn open<B: Body>(path: &Path) -> Result<Found, String> {
-    let (stamp, bytes) = read(path).map_err(|e| said(&e))?;
+impl From<Refusal> for Trouble {
+    fn from(r: Refusal) -> Self {
+        if r == Refusal::Missing { Self::Missing } else { Self::Disk(r.text()) }
+    }
+}
+
+/// Отметка о файле на сервере: вместо времени правки число из `ETag`.
+fn afar(mark: &Mark, bytes: &[u8]) -> Stamp {
+    Stamp { modified: mark.number(), len: bytes.len() as u64, hash: Stamp::hash(bytes) }
+}
+
+impl Place {
+    fn state_file(&self) -> &'static str {
+        if matches!(self, Self::Disk(_)) { STATE_FILE } else { SERVER_FILE }
+    }
+
+    fn list(&self, kinds: &[&str], copies: &[&str], foreign: Option<Foreign>) -> Result<Vec<Item>, String> {
+        match self {
+            Self::Disk(base) => list(base, kinds, copies, foreign),
+            Self::Server(None) => Ok(Vec::new()),
+            Self::Server(Some(s)) => {
+                let ours = |name: &str| {
+                    let ext = extension(name);
+                    [kinds, copies].concat().contains(&ext.as_str()) || foreign.is_some_and(|f| f.ext == ext)
+                };
+                let found = s.list().map_err(|e| e.text())?;
+                let item = |(e, parent): (server::Entry, String)| {
+                    let name = if e.folder { e.name } else { stem(&e.name) };
+                    Item::new(e.path, name, if parent.is_empty() { ROOT.to_owned() } else { parent }, e.folder)
+                };
+                Ok(found.into_iter().filter(|(e, _)| e.folder || ours(&e.name)).map(item).collect())
+            }
+        }
+    }
+
+    /// Файл и метка его версии: с ней потом пишут обратно.
+    fn read(&self, path: &str) -> Result<(Stamp, Vec<u8>, Mark), Trouble> {
+        match self {
+            Self::Disk(base) => read_disk(&base.join(path)).map(|(s, b)| (s, b, Mark::default())).map_err(|e| trouble(&e)),
+            Self::Server(Some(s)) => {
+                let (mark, bytes) = s.read(path)?;
+                Ok((afar(&mark, &bytes), bytes, mark))
+            }
+            Self::Server(None) => Err(Refusal::SignIn.into()),
+        }
+    }
+
+    /// Тот ли это файл, без чтения содержимого. `false`, если проверить можно только чтением.
+    fn is_same(&self, path: &str, old: Stamp) -> Result<bool, Trouble> {
+        match self {
+            Self::Disk(base) => Ok(old.is_quick(&fs::metadata(base.join(path)).map_err(|e| trouble(&e))?)),
+            Self::Server(Some(s)) => {
+                let mark = s.mark(path)?;
+                Ok(!mark.is_blank() && mark.number() == old.modified && old.hash != 0)
+            }
+            Self::Server(None) => Err(Refusal::SignIn.into()),
+        }
+    }
+
+    /// Пишет поверх версии `was`, которую только что прочитали.
+    fn write(&self, home: &Path, path: &str, was: Stamp, mark: &Mark, bytes: &[u8]) -> Result<Stamp, Fail> {
+        match self {
+            Self::Disk(base) => {
+                let file = base.join(path);
+                let disk = |e: io::Error| Fail::Disk(trouble(&e));
+                if !was.is_quick(&fs::metadata(&file).map_err(disk)?) {
+                    return Err(Fail::Changed);
+                }
+                replace(&file, home, bytes).map_err(disk)?;
+                Ok(Stamp::new(&fs::metadata(&file).map_err(disk)?, bytes))
+            }
+            Self::Server(Some(s)) => match s.write(path, mark, bytes) {
+                Ok(new) => Ok(afar(&new, bytes)),
+                Err(Refusal::Changed) => Err(Fail::Changed),
+                // Отказ сам по себе не пройдёт: повторять ту же запись незачем.
+                Err(Refusal::Said(why)) => Err(Fail::Refused(why)),
+                Err(e) => Err(Fail::Disk(e.into())),
+            },
+            Self::Server(None) => Err(Fail::Disk(Refusal::SignIn.into())),
+        }
+    }
+
+    /// Отдаёт новое имя файла.
+    fn rename(&self, path: &str, title: &str) -> Result<String, String> {
+        match self {
+            Self::Disk(base) => rename(&base.join(path), title),
+            Self::Server(Some(s)) => {
+                let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
+                let name = format!("{}.{}", file_name(title), extension(path));
+                s.rename(path, &format!("{folder}/{name}")).map_err(|e| match e {
+                    Refusal::Changed => tr!("There is already a file named “{}” in this folder.", name),
+                    e => e.text(),
+                })?;
+                Ok(name)
+            }
+            Self::Server(None) => Err(Refusal::SignIn.text()),
+        }
+    }
+
+    /// Файл для программы, которая умеет читать только с диска.
+    fn on_disk<T>(&self, path: &str, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+        let Self::Disk(base) = self else {
+            static COUNT: AtomicUsize = AtomicUsize::new(0);
+            let (_, bytes, _) = self.read(path).map_err(|e| e.text())?;
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            let folder = std::env::temp_dir().join(format!("tomo-lipu-server-{}-{n}", std::process::id()));
+            let file = folder.join(format!("file.{}", extension(path)));
+            let done = fs::create_dir_all(&folder).and_then(|()| fs::write(&file, bytes)).map_err(|e| said(&e)).and_then(|()| f(&file));
+            let _ = fs::remove_dir_all(&folder);
+            return done;
+        };
+        f(&base.join(path))
+    }
+}
+
+fn open<B: Body>(place: &Place, path: &str) -> Result<Found, String> {
+    let (stamp, bytes, _) = place.read(path).map_err(|e| e.text())?;
     Ok(Found { stamp, docs: sheets::<B>(bytes)? })
 }
 
-fn look<B: Body>(path: &Path, old: Stamp) -> Result<Look, Trouble> {
-    let m = fs::metadata(path).map_err(|e| trouble(&e))?;
-    if old.is_quick(&m) {
+fn look<B: Body>(place: &Place, path: &str, old: Stamp) -> Result<Look, Trouble> {
+    if place.is_same(path, old)? {
         return Ok(Look::Same(old));
     }
-    let (stamp, bytes) = read(path).map_err(|e| trouble(&e))?;
+    let (stamp, bytes, _) = place.read(path)?;
     if stamp.hash == old.hash {
         return Ok(Look::Same(stamp));
     }
@@ -380,7 +586,8 @@ fn look<B: Body>(path: &Path, old: Stamp) -> Result<Look, Trouble> {
 }
 
 struct Save {
-    file: PathBuf,
+    at: Place,
+    path: String,
     home: PathBuf,
     place: String,
     body: Value,
@@ -390,7 +597,7 @@ struct Save {
 
 fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     let disk = |e: io::Error| Fail::Disk(trouble(&e));
-    let (stamp, bytes) = read(&s.file).map_err(disk)?;
+    let (stamp, bytes, mark) = s.at.read(&s.path).map_err(Fail::Disk)?;
     if stamp.hash != s.old.hash {
         return Err(Fail::Changed);
     }
@@ -405,8 +612,8 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
         return Err(Fail::Refused(tr!("This change can’t be saved in this file without damaging it.").into()));
     }
     if !s.kept {
-        let name = s.file.file_name().unwrap_or_default().to_string_lossy();
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+        let name = s.path.rsplit('/').next().unwrap_or_default();
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         let folder = s.home.join(ORIGINALS);
         fs::create_dir_all(&folder).map_err(disk)?;
         let copy = folder.join(format!("{stem} {:08x}.{ext}", stamp.hash as u32));
@@ -414,13 +621,7 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
             fs::write(copy, &bytes).map_err(disk)?;
         }
     }
-    let m = fs::metadata(&s.file).map_err(disk)?;
-    if !stamp.is_quick(&m) {
-        return Err(Fail::Changed);
-    }
-    replace(&s.file, &s.home, &new).map_err(disk)?;
-    let m = fs::metadata(&s.file).map_err(disk)?;
-    Ok(Stamp::new(&m, &new))
+    s.at.write(&s.home, &s.path, stamp, &mark, &new)
 }
 
 /// Подменяет файл целиком: сбой посреди записи оставит прежний. Готовим подмену из копии самого
@@ -549,6 +750,26 @@ impl<B: Body> Library<B> {
         self
     }
 
+    /// Разрешает работать с сервером WebDAV. Пароль лежит в «Связке ключей», а с `SHELF_KEYS=memory`
+    /// только в памяти: проверкам нечего делать в связке пользователя.
+    pub fn with_server(self, app: &str) -> Self {
+        let memory = std::env::var_os("SHELF_KEYS").is_some_and(|v| v == "memory");
+        self.with_server_keys(app, if memory { Credentials::memory() } else { Credentials::system() })
+    }
+
+    fn with_server_keys(mut self, app: &str, store: Credentials) -> Self {
+        self.server = self.folder.clone().map(|home| Icloud::server(Keys::new(store, app), home));
+        self
+    }
+
+    fn files(&self, spot: Spot) -> Option<&Icloud> {
+        if spot == Spot::Icloud { self.icloud.as_ref() } else { self.server.as_ref() }
+    }
+
+    fn files_mut(&mut self, spot: Spot) -> &mut Option<Icloud> {
+        if spot == Spot::Icloud { &mut self.icloud } else { &mut self.server }
+    }
+
     pub(crate) fn watch(&mut self, t: f64, tx: &mut Tx) -> bool {
         let (changed, next) = self.follow(t);
         if next.is_finite() {
@@ -560,8 +781,13 @@ impl<B: Body> Library<B> {
     /// Разбирает ответы потоков и раздаёт им работу. Отдаёт, пора ли перерисовать окно и когда
     /// заглянуть снова.
     fn follow(&mut self, t: f64) -> (bool, f64) {
+        let both = Spot::ALL.map(|spot| self.follow_one(spot, t));
+        (both.iter().any(|(changed, _)| *changed), both[0].1.min(both[1].1))
+    }
+
+    fn follow_one(&mut self, spot: Spot, t: f64) -> (bool, f64) {
         // На время работы вынимаем: обработчикам нужны и папка, и документы.
-        let Some(mut c) = self.icloud.take() else { return (false, f64::INFINITY) };
+        let Some(mut c) = self.files_mut(spot).take() else { return (false, f64::INFINITY) };
         let mut changed = false;
         while let Ok(e) = c.events.try_recv() {
             c.running -= 1;
@@ -571,23 +797,25 @@ impl<B: Body> Library<B> {
         if let Some(d) = c.tree.as_mut().filter(|d| !d.busy) {
             if t >= d.next {
                 d.busy = true;
-                let base = c.base.clone();
+                let place = c.place.clone();
                 c.work(move || {
                     let copies: Vec<_> = B::COPIES.iter().map(|(ext, _)| *ext).collect();
-                    Event::Listed(list(&base, &[&[B::EXT], B::ALSO].concat(), &copies, B::FOREIGN))
+                    Event::Listed(place.list(&[&[B::EXT], B::ALSO].concat(), &copies, B::FOREIGN))
                 });
             } else {
                 next = d.next;
             }
         }
         for i in 0..self.docs.len() {
-            next = next.min(self.tend(&mut c, i, t));
+            if self.docs[i].file.as_ref().is_some_and(|l| l.spot() == spot) {
+                next = next.min(self.tend(&mut c, i, t));
+            }
         }
         if c.running > 0 {
             // Окно, закрытое другими, может проспать сигнал потока.
             next = next.min(t + 1.0);
         }
-        self.icloud = Some(c);
+        *self.files_mut(spot) = Some(c);
         (changed, next)
     }
 
@@ -603,7 +831,7 @@ impl<B: Body> Library<B> {
         let d = &mut self.docs[i];
         let Some(l) = &mut d.file else { return NEVER };
         let id = d.id.clone();
-        let file = c.file(&l.path);
+        let (at, path) = (c.place.clone(), l.path.clone());
         let ours = l.clean != Some(d.seen) && l.refused.as_ref().is_none_or(|(seen, _)| *seen != d.seen);
         if ours {
             let quiet = (l.last_edit + IDLE).min(l.first_edit.unwrap_or(l.last_edit) + LONGEST);
@@ -617,15 +845,15 @@ impl<B: Body> Library<B> {
             }
             l.busy = true;
             l.first_edit = None;
-            let (seen, old, path) = (d.seen, l.stamp, l.path.clone());
-            let job = Save { file, home: c.home.clone(), place: l.place.clone(), body: d.body.save(), old, kept: l.kept };
+            let (seen, old) = (d.seen, l.stamp);
+            let job = Save { at, path: path.clone(), home: c.home.clone(), place: l.place.clone(), body: d.body.save(), old, kept: l.kept };
             c.work(move || Event::Saved { doc: id, path, seen, old, done: save::<B>(&job) });
             return NEVER;
         }
         if l.sole && d.title != l.name && l.trouble.is_none() {
             l.busy = true;
             let title = d.title.clone();
-            c.work(move || Event::Renamed { doc: id, done: rename(&file, &title), title });
+            c.work(move || Event::Renamed { doc: id, done: at.rename(&path, &title), title });
             return NEVER;
         }
         if !current {
@@ -636,16 +864,19 @@ impl<B: Body> Library<B> {
         }
         l.busy = true;
         let old = if l.reread { Stamp::default() } else { l.stamp };
-        c.work(move || Event::Looked { doc: id, got: look::<B>(&file, old) });
+        c.work(move || Event::Looked { doc: id, got: look::<B>(&at, &path, old) });
         NEVER
     }
 
     fn on_file_event(&mut self, c: &mut Icloud, e: Event, t: f64) -> bool {
         match e {
+            Event::Joined(got) => self.joined(c, got, t),
             Event::Listed(got) => {
+                let every = c.every();
+                let afar = matches!(c.place, Place::Server(_));
                 let Some(d) = &mut c.tree else { return false };
                 d.busy = false;
-                d.next = t + EVERY;
+                d.next = t + every;
                 let before = d.to_text();
                 let was = c.trouble.take();
                 match got {
@@ -653,7 +884,8 @@ impl<B: Body> Library<B> {
                     Err(why) => {
                         // О неудаче говорим один раз, а не при каждом обновлении.
                         if was.is_none() {
-                            self.notice = notice(tr!("Can’t open iCloud"), why.clone());
+                            let title = if afar { tr!("Can’t open the server") } else { tr!("Can’t open iCloud") };
+                            self.notice = notice(title, why.clone());
                         }
                         c.trouble = Some(why);
                     }
@@ -681,7 +913,7 @@ impl<B: Body> Library<B> {
                 match got {
                     Ok(seen) => {
                         l.fails = 0;
-                        l.next = t + LOOK;
+                        l.next = t + l.look();
                         match seen {
                             Look::Same(stamp) => l.stamp = stamp,
                             Look::Changed(found) => c.arrived.push(Arrival::Changed { doc, found }),
@@ -700,7 +932,7 @@ impl<B: Body> Library<B> {
                     match done {
                         Ok(stamp) => {
                             l.fails = 0;
-                            l.next = t + LOOK;
+                            l.next = t + l.look();
                             l.trouble = None;
                             l.refused = None;
                             l.kept |= stamp != old;
@@ -710,8 +942,8 @@ impl<B: Body> Library<B> {
                         Err(Fail::Changed) => {
                             // Сначала узнаем, что там теперь, а решать будет пользователь.
                             l.busy = true;
-                            let (file, old) = (c.file(&l.path), l.stamp);
-                            c.work(move || Event::Looked { doc, got: look::<B>(&file, old) });
+                            let (at, path, old) = (c.place.clone(), l.path.clone(), l.stamp);
+                            c.work(move || Event::Looked { doc, got: look::<B>(&at, &path, old) });
                         }
                         Err(Fail::Refused(why)) => l.refused = Some((seen, why)),
                         Err(Fail::Disk(why)) => l.fail(why, t),
@@ -792,7 +1024,7 @@ impl<B: Body> Library<B> {
                 d.file = Some(link);
             }
         }
-        if let Some(d) = self.icloud.as_mut().and_then(|c| c.tree.as_mut()).filter(|_| !sole && !copy) {
+        if let Some(d) = self.files_mut(Spot::of(&path)).as_mut().and_then(|c| c.tree.as_mut()).filter(|_| !sole && !copy) {
             d.unfold(&path);
         }
         let mut lines = notes.into_notes();
@@ -801,7 +1033,8 @@ impl<B: Body> Library<B> {
             if !lines.is_empty() {
                 lines.insert(0, tr!("What’s different in the copy:").into());
             }
-            lines.insert(0, tr!("Edits stay in this copy on your Mac. The {} file in iCloud doesn’t change.", app));
+            let place = if Spot::of(&path) == Spot::Icloud { NAME } else { tr!("the cloud") };
+            lines.insert(0, tr!("Edits stay in this copy on your Mac. The {} file in {} doesn’t change.", app, place));
             self.notice = Some(Notice { title: tr!("Opened as a copy").into(), lines });
         } else if !lines.is_empty() {
             lines.insert(0, tr!("They stay in the file when you save.").into());
@@ -848,8 +1081,95 @@ impl<B: Body> Library<B> {
         self.icloud.as_ref()?.tree.as_ref()
     }
 
-    pub(crate) fn icloud_trouble(&self) -> Option<&str> {
-        self.icloud.as_ref()?.trouble.as_deref()
+    pub(crate) fn server_tree(&self) -> Option<&Drive> {
+        self.server.as_ref()?.tree.as_ref()
+    }
+
+    pub(crate) fn files_trouble(&self, spot: Spot) -> Option<&str> {
+        self.files(spot)?.trouble.as_deref()
+    }
+
+    /// Открывает окошко с адресом сервера. Прежний адрес уже вписан, пароль нужно ввести заново.
+    pub(crate) fn ask_server(&mut self) {
+        let known = match self.server.as_ref().map(|c| &c.place) {
+            Some(Place::Server(Some(s))) => (s.address(), s.user.clone()),
+            _ => Default::default(),
+        };
+        let f = &mut self.joining;
+        f.address.replace_text(known.0);
+        f.user.replace_text(known.1);
+        f.password.replace_text("");
+        (f.shown, f.busy, f.error) = (true, false, None);
+    }
+
+    /// Проверяет введённое. Окошко закроется, только когда сервер ответит.
+    pub(crate) fn join_server(&mut self) {
+        let f = &mut self.joining;
+        if f.busy {
+            return;
+        }
+        let made = Server::new(&f.address.text, &f.user.text, &f.password.text);
+        let Some(c) = &mut self.server else { return };
+        match made {
+            Ok(s) => {
+                (f.busy, f.error) = (true, None);
+                c.work(move || Event::Joined(s.join().map(Box::new)));
+            }
+            Err(why) => f.error = Some(why),
+        }
+    }
+
+    fn joined(&mut self, c: &mut Icloud, got: Result<Box<Server>, String>, t: f64) -> bool {
+        // Окошко успели закрыть: человек передумал.
+        if !std::mem::take(&mut self.joining.busy) || !self.joining.shown {
+            return true;
+        }
+        let kept = got.and_then(|s| {
+            if let Some(k) = &c.keys {
+                k.write(&s).map_err(|e| tr!("Can’t save the password to the Keychain: {}", e))?;
+            }
+            fs::create_dir_all(&c.home).and_then(|()| fs::write(c.home.join(ADDRESS_FILE), s.to_text())).map_err(|e| said(&e))?;
+            Ok(*s)
+        });
+        match kept {
+            Ok(s) => {
+                let other = !matches!(&c.place, Place::Server(Some(old)) if old.address() == s.address());
+                c.place = Place::Server(Some(s));
+                c.trouble = None;
+                c.dirty = true;
+                if other || c.tree.is_none() {
+                    c.tree = Some(Drive::default());
+                }
+                if let Some(d) = &mut c.tree {
+                    d.next = 0.0;
+                }
+                // Документы, которые не пускал прежний пароль, можно сверить сразу.
+                for l in self.docs.iter_mut().filter_map(|d| d.file.as_mut()).filter(|l| l.spot() == Spot::Server) {
+                    (l.next, l.fails) = (0.0, 0);
+                }
+                self.joining = Joining::default();
+                self.sidebar = true;
+                self.due.get_or_insert(t);
+            }
+            Err(why) => self.joining.error = Some(why),
+        }
+        true
+    }
+
+    pub(crate) fn leave_server(&mut self) {
+        // Пароль не должен пережить окошко.
+        self.joining = Joining::default();
+    }
+
+    /// То, что прочитали с диска и с сервера и ещё не показали.
+    pub(crate) fn take_arrived(&mut self) -> Vec<Arrival> {
+        [&mut self.icloud, &mut self.server].into_iter().flatten().flat_map(|c| std::mem::take(&mut c.arrived)).collect()
+    }
+
+    pub(crate) fn refresh_server(&mut self) {
+        if let Some(d) = self.server.as_mut().and_then(|c| c.tree.as_mut()) {
+            d.next = 0.0;
+        }
     }
 
     pub(crate) fn connect_icloud(&mut self) {
@@ -861,21 +1181,28 @@ impl<B: Body> Library<B> {
         }
     }
 
-    /// Файлы остаются в iCloud, а открытые документы становятся обычными документами этого Mac.
-    pub(crate) fn disconnect_icloud(&mut self) {
-        let Some(c) = &mut self.icloud else { return };
+    /// Файлы остаются на месте, а открытые документы становятся обычными документами этого Mac.
+    pub(crate) fn disconnect(&mut self, spot: Spot) {
+        let Some(c) = self.files_mut(spot) else { return };
         c.tree = None;
         c.trouble = None;
         c.dirty = true;
-        for d in self.docs.iter_mut().filter(|d| d.file.is_some()) {
+        if let Place::Server(s) = &mut c.place {
+            *s = None;
+            let _ = fs::remove_file(c.home.join(ADDRESS_FILE));
+            if let Some(k) = &c.keys {
+                k.delete();
+            }
+        }
+        for d in self.docs.iter_mut().filter(|d| d.file.as_ref().is_some_and(|l| l.spot() == spot)) {
             d.file = None;
             d.dirty = true;
         }
         self.due = Some(0.0);
     }
 
-    pub(crate) fn toggle_icloud(&mut self, folder: &str) {
-        if let Some(c) = &mut self.icloud
+    pub(crate) fn toggle_files(&mut self, folder: &str) {
+        if let Some(c) = self.files_mut(Spot::of(folder))
             && let Some(d) = &mut c.tree
         {
             d.toggle(folder);
@@ -887,7 +1214,7 @@ impl<B: Body> Library<B> {
     /// Читает файл из дерева. Покажет его, только если пользователь дождётся на том же документе.
     pub(crate) fn fetch_file(&mut self, path: &str) {
         let doc = self.doc().id.clone();
-        let Some(c) = &mut self.icloud else { return };
+        let Some(c) = self.files_mut(Spot::of(path)) else { return };
         c.wanted = Some((path.to_owned(), doc));
         if let Some(d) = &mut c.tree {
             d.reveal(path);
@@ -897,17 +1224,18 @@ impl<B: Body> Library<B> {
             return;
         }
         c.opening.push(path.to_owned());
-        let (file, path) = (c.file(path), path.to_owned());
+        let (at, path) = (c.place.clone(), path.to_owned());
         let ext = extension(&path);
         let foreign = B::FOREIGN.filter(|f| f.ext == ext);
         let simple = B::copy_format(&ext).is_some();
         c.work(move || {
             let got = match foreign {
-                Some(f) => convert(&file, f, B::EXT).and_then(|b| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(b)? })),
-                None if simple => read(&file)
-                    .map_err(|e| said(&e))
-                    .and_then(|(_, b)| Ok(Found { stamp: Stamp::default(), docs: pack(B::import_copy(&ext, b)?) })),
-                None => open::<B>(&file),
+                Some(f) => at.on_disk(&path, |file| convert(file, f, B::EXT)).and_then(|b| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(b)? })),
+                None if simple => at
+                    .read(&path)
+                    .map_err(|e| e.text())
+                    .and_then(|(_, b, _)| Ok(Found { stamp: Stamp::default(), docs: pack(B::import_copy(&ext, b)?) })),
+                None => open::<B>(&at, &path),
             };
             Event::Opened { path, copy: foreign.is_some() || simple, got }
         });
@@ -916,7 +1244,7 @@ impl<B: Body> Library<B> {
     pub(crate) fn is_wanted_file(&self, a: &Arrival) -> bool {
         match a {
             Arrival::Opened { path, .. } => {
-                let wanted = self.icloud.as_ref().and_then(|c| c.wanted.as_ref());
+                let wanted = self.files(Spot::of(path)).and_then(|c| c.wanted.as_ref());
                 wanted.is_some_and(|(p, doc)| p == path && *doc == self.doc().id)
             }
             Arrival::Changed { doc, .. } => *doc == self.doc().id,
@@ -926,7 +1254,8 @@ impl<B: Body> Library<B> {
     /// Файл документа на диске: его показывает Finder.
     pub(crate) fn place_of(&self, id: &str) -> Option<PathBuf> {
         let l = self.docs.iter().find(|d| d.id == id)?.file.as_ref()?;
-        Some(self.icloud.as_ref()?.file(&l.path))
+        let Place::Disk(base) = &self.files(l.spot())?.place else { return None };
+        Some(base.join(&l.path))
     }
 
     pub(crate) fn has_file_clash(&self) -> bool {
@@ -957,10 +1286,10 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn is_file_unsent(&self) -> bool {
-        self.icloud.is_some()
-            && self.docs.iter().any(|d| {
+        self.docs.iter().any(|d| {
                 d.file.as_ref().is_some_and(|l| {
-                    l.clean != Some(d.seen)
+                    self.files(l.spot()).is_some()
+                        && l.clean != Some(d.seen)
                         && l.fails == 0
                         && l.held.is_none()
                         && l.refused.as_ref().is_none_or(|(seen, _)| *seen != d.seen)
@@ -978,16 +1307,18 @@ impl<B: Body> Library<B> {
     pub(crate) fn file_status(&self) -> Option<Status> {
         let d = self.doc();
         let l = d.file.as_ref()?;
+        let spot = l.spot();
+        let pick = |icloud, server| if spot == Spot::Icloud { icloud } else { server };
         let calm = |text: &str| Some(Status { text: text.into(), bad: false, more: false });
         let act = |text: &str| Some(Status { text: text.into(), bad: true, more: true });
         let ahead = l.clean != Some(d.seen);
         match &l.trouble {
             _ if l.held.is_some() => act(tr!("Choose which changes to keep")),
-            _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act(tr!("Change isn’t in iCloud")),
-            Some(Trouble::Missing | Trouble::NoPlace) => act(tr!("Not found in iCloud")),
+            _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act(pick(tr!("Change isn’t in iCloud"), tr!("Change isn’t on the server"))),
+            Some(Trouble::Missing | Trouble::NoPlace) => act(pick(tr!("Not found in iCloud"), tr!("Not found on the server"))),
             Some(Trouble::Disk(_)) => act(tr!("Can’t reach the file")),
-            None if ahead => calm(tr!("Saving to iCloud…")),
-            None => calm(tr!("Saved in iCloud")),
+            None if ahead => calm(pick(tr!("Saving to iCloud…"), tr!("Saving to the server…"))),
+            None => calm(pick(tr!("Saved in iCloud"), tr!("Saved on the server"))),
         }
     }
 
@@ -999,18 +1330,20 @@ impl<B: Body> Library<B> {
             l.asking = true;
             return;
         }
+        let spot = l.spot();
+        let pick = |icloud, server| if spot == Spot::Icloud { icloud } else { server };
         let kept = tr!("Your version is safe on this Mac.");
         if let Some((_, why)) = l.refused.as_ref().filter(|(r, _)| *r == seen) {
-            let title = tr!("This change can’t be saved to iCloud");
+            let title = pick(tr!("This change can’t be saved to iCloud"), tr!("This change can’t be saved to the server"));
             let lines = vec![why.clone(), format!("{kept} {}", tr!("Undo the change, or export the document as a new file."))];
             self.notice = Some(Notice { title: title.into(), lines });
             return;
         }
         let (title, line) = match &l.trouble {
             Some(Trouble::Missing) => {
-                (tr!("Not found in iCloud"), tr!("The file “{}” was moved, renamed or deleted.", stem(&l.path)))
+                (pick(tr!("Not found in iCloud"), tr!("Not found on the server")), tr!("The file “{}” was moved, renamed or deleted.", stem(&l.path)))
             }
-            Some(Trouble::NoPlace) => (tr!("Not found in iCloud"), tr!("The sheet “{}” is no longer in the file.", l.place)),
+            Some(Trouble::NoPlace) => (pick(tr!("Not found in iCloud"), tr!("Not found on the server")), tr!("The sheet “{}” is no longer in the file.", l.place)),
             Some(Trouble::Disk(why)) => (tr!("Can’t reach the file"), why.clone()),
             None => return,
         };

@@ -14,7 +14,7 @@ use rune::rune_json::{self, Value, json};
 use rune::{TextEdit, Tx, WakeKey, WindowPlacement};
 
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
-use crate::icloud::{FileLink, Icloud, extension};
+use crate::icloud::{FileLink, Icloud, Joining, extension};
 use crate::ooxml::Losses;
 use crate::tr;
 use crate::updates::Updates;
@@ -223,6 +223,9 @@ pub struct Library<B: Body> {
     /// `None` там же, где нет папки: без неё негде хранить и связь с Google.
     pub(crate) google: Option<Google<B::Cloud>>,
     pub(crate) icloud: Option<Icloud>,
+    /// Сервер WebDAV: с файлами на нём работает тот же код, что и с iCloud.
+    pub(crate) server: Option<Icloud>,
+    pub(crate) joining: Joining,
     /// `None`, пока Google не подключили.
     pub(crate) drive: Option<Drive>,
     pub(crate) drive_dirty: bool,
@@ -306,6 +309,8 @@ impl<B: Body> Library<B> {
             folder: None,
             google: None,
             icloud: None,
+            server: None,
+            joining: Joining::default(),
             drive: None,
             drive_dirty: false,
             asking: None,
@@ -396,6 +401,18 @@ impl<B: Body> Library<B> {
         if let Err(e) = write_state(folder, &names) {
             self.problem = Some(tr!("Can’t save: {}", e));
         }
+    }
+
+    /// Поверх документа открыто окошко: клавиши, нажатые в нём, документу не предназначены.
+    pub fn has_dialog(&self) -> bool {
+        self.settings
+            || self.joining.shown
+            || self.asking.is_some()
+            || self.confirm_delete.is_some()
+            || self.notice.is_some()
+            || self.updates.as_ref().is_some_and(|u| u.shown)
+            || self.has_file_clash()
+            || self.clash().is_some()
     }
 
     pub fn doc(&self) -> &Doc<B> {
@@ -603,7 +620,7 @@ impl<B: Body> Library<B> {
                 None => fs::remove_file(path),
             };
         }
-        if let Some(c) = &mut self.icloud {
+        for c in [&mut self.icloud, &mut self.server].into_iter().flatten() {
             c.keep();
         }
         let failure = tr!("Can’t save");

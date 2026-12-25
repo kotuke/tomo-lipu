@@ -8,7 +8,7 @@
 
 **Documents, spreadsheets and notes for the Mac.**<br>
 Three small native apps for Word, Excel and Markdown files,
-on your Mac, in iCloud Drive and in Google Drive.
+on your Mac, in iCloud Drive, in Google Drive and on WebDAV servers.
 
 [![Latest release](https://img.shields.io/github/v/release/kotuke/tomo-lipu?label=release&color=4b6bfb)](https://github.com/kotuke/tomo-lipu/releases/latest)
 ![macOS 13 or later on Apple silicon](https://img.shields.io/badge/macOS%2013%2B-Apple%20silicon-black?logo=apple)
@@ -30,9 +30,9 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 
 | App | Opens and saves | Opens as a copy | Works with |
 | --- | --- | --- | --- |
-| **Nimi** | `.docx` | `.pages` from iCloud Drive | iCloud Drive, Google Docs |
-| **Leko** | `.xlsx` | `.csv`, `.numbers` from iCloud Drive | iCloud Drive, Google Sheets |
-| **Pona** | `.md`, `.markdown`, `.mdown`, `.txt` | – | iCloud Drive |
+| **Nimi** | `.docx` | `.pages` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Docs |
+| **Leko** | `.xlsx` | `.csv`, `.numbers` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Sheets |
+| **Pona** | `.md`, `.markdown`, `.mdown`, `.txt` | – | iCloud Drive, WebDAV |
 
 Pages and Numbers files are converted by Apple's own apps, so Pages or Numbers
 must be installed. A CSV file can't hold formatting or formulas, so Leko opens it
@@ -49,13 +49,17 @@ files aren't supported.
 - **iCloud Drive.** Your folders appear in the sidebar. Edits go into the same
   file, and its original version stays in
   `~/Library/Application Support/<app>/Originals`.
+- **Any WebDAV server.** Connect Nextcloud or another server in Settings with its
+  address and an app password, and its folders appear in the sidebar. Edits go into the
+  same file. If someone else has changed it, the app asks which version to keep. The
+  password stays in the Keychain, and addresses without encryption are refused.
 - **Google Docs and Google Sheets.** Choose files in Google's own window, and
   they appear in the sidebar. The apps can't see the rest of your Drive. Edits
   sync both ways, and those made offline are sent later. If the same place was
   changed here and in Google, the app asks which version to keep.
   Sign-in is [limited to test users](#google) for now.
 - **Leaves the rest of the file alone.** In Word and Excel files opened from
-  iCloud Drive, only what you edited changes. If an edit would damage something
+  iCloud Drive or a server, only what you edited changes. If an edit would damage something
   the app doesn't show, such as a picture or a footnote, it isn't saved and the
   app tells you why.
 
@@ -156,7 +160,8 @@ Its project needs the Drive, Docs, Sheets and Picker APIs turned on.
 `fake-google` is a stand-in for Google that runs on your Mac; `SHELF_GOOGLE_PORT`
 sets its port in the apps. `LEKO_LIBRARY`, `NIMI_LIBRARY` and `PONA_LIBRARY` replace
 the documents folder, `SHELF_ICLOUD` the iCloud folder and `SHELF_UPDATE_PORT` the
-update server.
+update server. With `SHELF_KEYS=memory` the server password is kept in memory instead of
+the Keychain.
 
 `python3 scripts/readme-images.py` draws the pictures in `docs/images` from the real
 windows with sample documents. It needs Pillow and ffmpeg. Quit the apps first, and run

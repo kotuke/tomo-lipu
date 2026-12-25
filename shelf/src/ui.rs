@@ -6,6 +6,7 @@ use rune::tok::TextStyle;
 use rune::{Align, Color, Cx, El, Icon, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::dates;
+use crate::icloud::Spot;
 use crate::google::drive::{Drive, Item, ROOT};
 use crate::google::{ApiError, Side as GoogleSide, Status, Wish};
 use crate::icons as ic;
@@ -79,6 +80,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(delete_dialog(s))
         .children(clash_dialog(s))
         .children(google_dialog(s))
+        .children(server_dialog(s))
         .children(notice_dialog(s))
         .children(updates_dialog(s))
         .children(s.library().dropping.then(|| drop_frame(S::theme())))
@@ -267,7 +269,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
                 .caret(theme.accent, theme.accent.alpha(0.25))
                 .on_edit(|s: &mut S| &mut s.library_mut().search),
         );
-    let connected = lib.drive().is_some() || lib.icloud_tree().is_some();
+    let connected = lib.drive().is_some() || lib.icloud_tree().is_some() || lib.server_tree().is_some();
     let list = if connected && lib.search.text.trim().is_empty() { tree(s) } else { found_list(s, now) };
     let foot = row().w_full().h(36.0).px(16.0).gap(7.0).items_center();
     let foot = match &lib.problem {
@@ -275,7 +277,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
             text(p.clone()).font(font(12.0, 500.0)).color(red()).grow(1.0).min_w(0.0).truncate(),
         ),
         None => match lib.status() {
-            Some(st) => cloud_status::<S>(st, if lib.doc().file.is_some() { &ic::APPLE } else { &ic::GOOGLE }, foot),
+            Some(st) => cloud_status::<S>(st, cloud_mark(lib.doc()), foot),
             None => foot
                 .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
                 .child(text(tr!("On This Mac")).font(font(12.0, 400.0)).color(muted())),
@@ -297,7 +299,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
 
 /// Облачный диск, чьё дерево видно в панели.
 struct Source<'a, S> {
-    name: &'static str,
+    name: &'a str,
     drive: &'a Drive,
     /// Файлы, которые сейчас открываются.
     opening: &'a [String],
@@ -327,31 +329,45 @@ fn google<S: Shell>(s: &S) -> Option<Source<'_, S>> {
     })
 }
 
-fn icloud<S: Shell>(s: &S) -> Option<Source<'_, S>> {
+fn files<S: Shell>(s: &S, spot: Spot) -> Option<Source<'_, S>> {
     let lib = s.library();
     let mut shelved: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, d) in lib.docs.iter().enumerate() {
-        if let Some(l) = &d.file {
+        if let Some(l) = d.file.as_ref().filter(|l| l.spot() == spot) {
             shelved.entry(&l.path).or_default().push(i);
         }
     }
+    let (place, drive, mark) = match spot {
+        Spot::Icloud => (&lib.icloud, lib.icloud_tree(), &ic::FILE_APPLE),
+        Spot::Server => (&lib.server, lib.server_tree(), &ic::FILE_CLOUD),
+    };
+    let (place, drive) = (place.as_ref()?, drive?);
     Some(Source {
-        name: crate::icloud::NAME,
-        drive: lib.icloud_tree()?,
-        opening: &lib.icloud.as_ref()?.opening,
-        mark: &ic::FILE_APPLE,
+        name: place.name(),
+        drive,
+        opening: &place.opening,
+        mark,
         shelved,
-        open: S::open_icloud_file,
-        toggle: |s, id| s.library_mut().toggle_icloud(id),
+        open: S::open_placed_file,
+        toggle: |s, id| s.library_mut().toggle_files(id),
     })
 }
 
-/// Значок файла говорит и о том, где файл лежит: в Google, в iCloud или только на этом Mac.
+/// Значок файла говорит и о том, где файл лежит: в Google, в iCloud, на сервере или только на этом Mac.
 fn mark<B: Body>(d: &Doc<B>) -> &'static Icon {
     match (&d.link, &d.file) {
         (Some(_), _) => &ic::FILE_GOOGLE,
+        (_, Some(l)) if l.spot() == Spot::Server => &ic::FILE_CLOUD,
         (_, Some(_)) => &ic::FILE_APPLE,
         _ => &ic::FILE_TEXT,
+    }
+}
+
+fn cloud_mark<B: Body>(d: &Doc<B>) -> &'static Icon {
+    match &d.file {
+        Some(l) if l.spot() == Spot::Server => &ic::CLOUD,
+        Some(_) => &ic::APPLE,
+        None => &ic::GOOGLE,
     }
 }
 
@@ -363,14 +379,15 @@ fn found_list<S: Shell>(s: &S, now: i64) -> El {
     let mut list = col().w_full().gap(2.0).px(8.0);
     let mut none = true;
     // Пока облаков нет, все документы лежат здесь, и говорить об этом у каждого незачем.
-    let marked = google(s).is_some() || icloud(s).is_some();
+    let sources = [google(s), files(s, Spot::Icloud), files(s, Spot::Server)];
+    let marked = sources.iter().any(Option::is_some);
     for i in lib.found() {
         let d = &lib.docs[i];
         none = false;
         list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), marked, now));
     }
     let q = lib.search.text.trim().to_lowercase();
-    for source in [google(s), icloud(s)].into_iter().flatten() {
+    for source in sources.into_iter().flatten() {
         for f in source.drive.found(&q).filter(|f| !source.shelved.contains_key(f.id.as_str())).take(SHOWN) {
             none = false;
             list = list.child(remote_item(&source, f));
@@ -427,10 +444,11 @@ fn tree<S: Shell>(s: &S) -> El {
         rows.push(section(tr!("On This Mac")));
         rows.extend((0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
     }
-    if let Some(source) = icloud(s) {
-        rows.push(icloud_section::<S>());
-        let missing = lib.icloud_trouble().is_some();
-        roots(s, &source, missing, &mut rows);
+    for spot in Spot::ALL {
+        if let Some(source) = files(s, spot) {
+            rows.push(files_section::<S>(source.name, spot));
+            roots(s, &source, lib.files_trouble(spot).is_some(), &mut rows);
+        }
     }
     if let Some(source) = google(s) {
         rows.push(section(source.name));
@@ -504,22 +522,27 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
     }
 }
 
-/// У Google о входе говорит строка внизу, а у iCloud своего аккаунта в окне нет: меню у заголовка.
-fn icloud_section<S: Shell>() -> El {
-    section(crate::icloud::NAME)
-        .key("icloud")
+/// У Google о входе говорит строка внизу, а у iCloud и сервера своего аккаунта в окне нет: меню у
+/// заголовка.
+fn files_section<S: Shell>(name: &str, spot: Spot) -> El {
+    let (key, label, menu) = match spot {
+        Spot::Icloud => ("icloud", tr!("iCloud options"), S::icloud_menu as Press<S>),
+        Spot::Server => ("server", tr!("Server options"), S::server_menu as Press<S>),
+    };
+    section(name)
+        .key(key)
         .items_center()
         .radius(6.0)
         .hover(hover())
         .role("button")
-        .label(tr!("iCloud options"))
-        .on_press(S::icloud_menu)
+        .label(label)
+        .on_press(menu)
         .child(el().grow(1.0))
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
 }
 
-fn section(name: &'static str) -> El {
-    row().w_full().px(10.0).pt(10.0).pb(3.0).child(text(name).font(font(11.0, 600.0)).color(muted()))
+fn section(name: &str) -> El {
+    row().w_full().px(10.0).pt(10.0).pb(3.0).child(text(name).font(font(11.0, 600.0)).color(muted()).min_w(0.0).truncate())
 }
 
 fn chevron(open: bool) -> El {
@@ -830,7 +853,7 @@ fn modal<S: 'static>(key: &'static str, width: f32, title: String, dismiss: fn(&
         .modal(true, dismiss)
         .child(text(title).font(font(14.0, 600.0)).w_full().wrap_anywhere())
         .children(body)
-        .child(row().w_full().pt(8.0).gap(8.0).justify_end().children(buttons));
+        .child(row().key("buttons").w_full().pt(8.0).gap(8.0).justify_end().children(buttons));
     el().key("scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
@@ -843,8 +866,11 @@ fn delete_dialog<S: Shell>(s: &S) -> Option<El> {
     let doc = &lib.docs[lib.position(lib.confirm_delete.as_ref()?)?];
     let line = if doc.link.is_some() {
         tr!("Only the copy on this Mac is removed, together with any changes that haven’t reached Google. The file in Google stays.").to_owned()
-    } else if doc.file.is_some() {
-        tr!("Only {}’s own copy is removed. The file in iCloud stays.", S::title())
+    } else if let Some(l) = &doc.file {
+        match l.spot() {
+            Spot::Icloud => tr!("Only {}’s own copy is removed. The file in iCloud stays.", S::title()),
+            Spot::Server => tr!("Only {}’s own copy is removed. The file on the server stays.", S::title()),
+        }
     } else {
         tr!("The {} file stays there until you empty it.", S::NOUN.to_lowercase())
     };
@@ -866,7 +892,10 @@ fn delete_dialog<S: Shell>(s: &S) -> Option<El> {
 fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
     let lib = s.library();
     let in_file = lib.has_file_clash();
-    let mut lines = vec![if in_file {
+    let on_server = lib.doc().file.as_ref().is_some_and(|l| l.spot() == Spot::Server);
+    let mut lines = vec![if on_server {
+        tr!("The document was changed here and on the server. Which version should stay?").to_owned()
+    } else if in_file {
         tr!("The document was changed here and in iCloud. Which version should stay?").to_owned()
     } else {
         tr!("The same place was changed here and in Google. Which version should stay?").to_owned()
@@ -882,7 +911,7 @@ fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
         lines,
         |s: &mut S| s.library_mut().postpone(),
         vec![
-            dialog_button::<S>("use-theirs", if in_file { "Use iCloud’s" } else { "Use Google’s" }, Color::srgb(0xEDEDF0), ink(), |s, tx| {
+            dialog_button::<S>("use-theirs", if on_server { "Use the Server’s" } else if in_file { "Use iCloud’s" } else { "Use Google’s" }, Color::srgb(0xEDEDF0), ink(), |s, tx| {
                 s.answer(GoogleSide::Google, tx);
             }),
             dialog_button::<S>("keep-mine", "Keep Mine", S::theme().accent, white(), |s, tx| {
@@ -1000,10 +1029,20 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
         let on = lib.icloud_tree().is_some();
         let row = settings_row(Some(&ic::APPLE), "iCloud", on.then(|| (tr!("Connected"), muted())));
         body = body.child(row.child(if on {
-            small_button::<S>("settings-icloud", tr!("Disconnect"), |s, _| s.library_mut().disconnect_icloud())
+            small_button::<S>("settings-icloud", tr!("Disconnect"), |s, _| s.library_mut().disconnect(Spot::Icloud))
         } else {
             small_button::<S>("settings-icloud", tr!("Connect"), S::connect_icloud)
         }));
+    }
+    if let Some(server) = &lib.server {
+        let on = lib.server_tree().is_some();
+        let trouble = on && lib.files_trouble(Spot::Server).is_some();
+        let about = if trouble { (tr!("Can’t open the server"), red()) } else { (server.name(), muted()) };
+        let row = settings_row(Some(&ic::CLOUD), tr!("WebDAV server"), on.then_some(about));
+        let first = if on { tr!("Change…") } else { tr!("Connect…") };
+        let row = row.child(small_button::<S>("settings-server", first, S::connect_server));
+        let off = || small_button::<S>("settings-server-off", tr!("Disconnect"), |s, _| s.library_mut().disconnect(Spot::Server));
+        body = body.child(row.children(on.then(off)));
     }
     if lib.has_google() {
         let again = lib.drive().is_some_and(|d| d.trouble == Some(ApiError::SignIn));
@@ -1038,6 +1077,57 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
     let policy = lib.has_google().then(privacy_link::<S>);
     let foot = policy.into_iter().chain([el().grow(1.0), done]).collect();
     Some(modal("settings-dialog", 440.0, tr!("Settings").to_owned(), close, vec![body], foot))
+}
+
+/// Адрес и пароль сервера. Остаётся на экране, пока сервер не ответит: ошибку проще исправить на месте.
+fn server_dialog<S: Shell>(s: &S) -> Option<El> {
+    let f = &s.library().joining;
+    if !f.shown {
+        return None;
+    }
+    type Pick<S> = fn(&mut S) -> &mut rune::TextEdit;
+    let accent = S::theme().accent;
+    let field = |key: &'static str, name: &'static str, hint: &'static str, edit: &rune::TextEdit, pick: Pick<S>| {
+        let input = text_input(edit, font(13.0, 400.0)).key(key).single_line().grow(1.0).min_w(0.0).label(name);
+        let input = input
+            .placeholder(hint, muted())
+            .caret(accent, accent.alpha(0.25))
+            .on_edit(pick)
+            .on_input_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                let enter = ev.key == rune::Key::Enter;
+                if enter {
+                    S::join_server(s, tx);
+                }
+                enter
+            });
+        let input = if key == "server-password" { input.secure() } else { input };
+        let line = row().w_full().h(30.0).px(9.0).items_center().radius(7.0).fill(white()).border(1.0, hairline()).child(input);
+        col().w_full().pt(4.0).gap(4.0).child(text(name).font(font(12.0, 500.0)).color(muted())).child(line)
+    };
+    let about = tr!("Works with any WebDAV server, for example Nextcloud. If the server offers app passwords, use one here.");
+    let mut body = vec![
+        text(about).font(font(13.0, 400.0)).color(muted()).w_full().wrap_anywhere(),
+        field(crate::shell::SERVER_FIELD, tr!("Server address"), "https://cloud.example.com/dav/", &f.address, |s| &mut s.library_mut().joining.address),
+        field("server-user", tr!("Name"), "", &f.user, |s| &mut s.library_mut().joining.user),
+        field("server-password", tr!("Password"), "", &f.password, |s| &mut s.library_mut().joining.password),
+    ];
+    let said = match &f.error {
+        Some(why) => Some((why.as_str(), red())),
+        None => f.busy.then_some((tr!("Connecting…"), muted())),
+    };
+    body.extend(said.map(|(t, ink)| text(t).key("server-said").font(font(12.0, 500.0)).color(ink).w_full().wrap_anywhere()));
+    let close = |s: &mut S| s.library_mut().leave_server();
+    Some(modal(
+        "server-dialog",
+        380.0,
+        tr!("Connect to a Server").to_owned(),
+        close,
+        body,
+        vec![
+            dialog_button::<S>("cancel-server", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().leave_server()),
+            dialog_button::<S>("join-server", "Connect", accent, white(), S::join_server),
+        ],
+    ))
 }
 
 /// Высота строки настроек.

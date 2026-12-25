@@ -242,6 +242,17 @@ fn keyboard_moves_scroll_the_grid_and_clear_cells() {
 }
 
 #[test]
+fn keys_do_not_reach_the_sheet_under_a_dialog() {
+    let mut ui = Ui::new();
+    ui.click("A1");
+    let before = ui.shown("A1");
+    ui.click_key("settings");
+    ui.type_text("x");
+    ui.key(Key::Enter);
+    assert_eq!(ui.shown("A1"), before);
+}
+
+#[test]
 fn sheets_switch_search_and_appear() {
     let mut ui = Ui::new();
     ui.click_key("doc-mortgage-calculator");
@@ -468,4 +479,20 @@ fn everything_works_in_russian() {
         ui.click_key("item-Move to Trash…");
         ui.settle();
     });
+}
+
+#[test]
+fn return_in_the_password_field_connects_to_the_server() {
+    let dir = std::env::temp_dir().join(format!("leko-server-{}", std::process::id()));
+    let mut ui = Ui::new();
+    ui.0.state.library = shelf::Library::open(dir.clone(), || crate::samples::all(0)).with_server("Test");
+    ui.settle();
+    ui.click_key("settings");
+    ui.click_key("settings-server");
+    ui.click_key("server-password");
+    ui.type_text("x");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert!(ui.0.find("server-said").is_some(), "без адреса подключаться некуда, и окошко об этом говорит");
+    let _ = std::fs::remove_dir_all(dir);
 }
