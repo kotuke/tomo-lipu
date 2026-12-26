@@ -7,7 +7,7 @@ use rune::rune_json::{Value as Json, json};
 use shelf::commands::{Args, Command, Commands, FIND, Kind, Lit, Param};
 
 use crate::formula::{COLS, Pos, ROWS, Range, Value};
-use crate::sheet::{HAlign, Sheet, Style};
+use crate::sheet::{HAlign, Sheet};
 use crate::state::Book;
 use crate::store::{load_style, save_style};
 
@@ -19,7 +19,7 @@ const RANGE: &str = "Cells such as B2, B2:D10, whole columns B:C or rows 2:5.";
 static ALL: [Command; 6] = [
     Command {
         name: "read",
-        about: "Read the filled cells of the sheet. A cell is its input; when that differs from what is shown, both are given, and `format` if it is set. Large sheets come in parts: `next` is the row to continue from.",
+        about: "Read the filled cells of the sheet. A plain cell is just its input. Others also have `shown` if that differs, the number `format` and looks such as `bold` and `fill`. Large sheets come in parts: `next` is the row to continue from.",
         params: &[Param::may("range", Kind::Text, "Cells such as B2:D10, B:C or 2:5. The whole sheet if omitted.")],
         edits: false,
     },
@@ -88,19 +88,23 @@ fn range(s: &str) -> Result<Range, String> {
     }
 }
 
-/// Числовой формат под тем же именем, что в файле и в команде `format`. `None` у обычного.
-fn number_name(st: Style) -> Option<Json> {
-    save_style(Style { format: st.format, ..Style::default() }).get("format").cloned()
-}
-
 fn cell(sheet: &Sheet, p: Pos) -> Json {
     let (input, shown) = (sheet.input(p), sheet.display(p));
-    let format = number_name(sheet.style(p));
-    if input == shown && format.is_none() {
+    // Оформление нужно, чтобы новые ячейки сделать такими же, как соседние.
+    let looks = save_style(sheet.style(p));
+    let named = |(k, v): &(String, Json)| {
+        // Цвет называем так же, как его ждёт команда `format`.
+        let v = v.as_str().filter(|_| k == "color" || k == "fill").map_or(v.clone(), |hex| format!("#{hex}").into());
+        (k.clone(), v)
+    };
+    let looks: Vec<_> = looks.as_object().into_iter().flat_map(|o| o.iter()).map(named).collect();
+    if input == shown && looks.is_empty() {
         return input.into();
     }
-    let mut out = vec![("input".to_owned(), Json::from(input)), ("shown".to_owned(), shown.into())];
-    out.extend(format.map(|f| ("format".to_owned(), f)));
+    let differs = input != shown;
+    let mut out = vec![("input".to_owned(), Json::from(input))];
+    out.extend(differs.then(|| ("shown".to_owned(), shown.into())));
+    out.extend(looks);
     Json::Object(out.into_iter().collect())
 }
 
@@ -320,6 +324,10 @@ mod tests {
         assert_eq!(read.get("used").unwrap(), &json!("A1:B5"));
         let cells = read.get("cells").unwrap();
         assert_eq!(cells.get("A2").unwrap(), &json!("Paper"));
+        b.sheet.restyle(Range::new(Pos::new(0, 0), Pos::new(0, 0)), |st| (st.bold, st.fill) = (true, Some(0xE3F1E7)));
+        let head = ask(&mut b, "read", json!({ "range": "A1" })).unwrap();
+        let head = head.get("cells").unwrap().get("A1").unwrap();
+        assert_eq!((head.get("bold"), head.get("fill").and_then(Json::as_str)), (Some(&true.into()), Some("#e3f1e7")));
         assert_eq!(cells.get("B3").unwrap(), &json!({ "input": "$20", "shown": "$20.00", "format": "currency" }));
         assert_eq!(cells.get("B5").unwrap().get("shown").unwrap(), &json!("120"));
         assert!(cells.get("A1").is_none());
