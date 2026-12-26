@@ -118,7 +118,7 @@ impl<B: Body> Library<B> {
             }
             if put_back {
                 let line = tr!(
-                    "{} can’t show tables, images and other special items, so they can only be removed in {}.",
+                    "{} can’t show complex tables, images and other special items, so they can only be removed in {}.",
                     title(g.app()),
                     d.body.product().unwrap_or(Cl::<B>::PRODUCT)
                 );

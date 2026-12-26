@@ -25,13 +25,16 @@ fn p(style: &str, text: &str) -> String {
 }
 
 fn item(num: u8, level: u8, text: &str) -> String {
-    format!(
-        r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
-    )
+    format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#)
 }
 
 fn marked(t: &Text) -> Vec<(&str, Mark)> {
-    t.edit.marks().iter().map(|m| (&t.edit.text[m.start..m.end], m.mark.clone())).collect()
+    t.edit
+        .marks()
+        .iter()
+        .filter(|m| Face::of_mark(&m.mark).is_none_or(|f| f.color.is_some()))
+        .map(|m| (&t.edit.text[m.start..m.end], m.mark.clone()))
+        .collect()
 }
 
 fn assert_round_trip(t: &Text) {
@@ -69,9 +72,10 @@ fn styles_are_known_by_their_names_in_any_language() {
         r#"<w:style w:styleId="warn"><w:name w:val="Warning"/><w:rPr><w:b/><w:color w:val="C00000"/></w:rPr></w:style>"#,
         r#"<w:style w:styleId="x"><w:name w:val="X"/><w:basedOn w:val="y"/></w:style><w:style w:styleId="y"><w:name w:val="Y"/><w:basedOn w:val="x"/></w:style>"#,
     );
-    let body = [("1", "A"), ("mine", "B"), ("lvl", "C"), ("q", "D"), ("warn", "E"), ("x", "F"), ("Heading2", "G"), ("Title", "H"), ("a", "I")]
-        .map(|(s, t)| p(s, t))
-        .concat();
+    let body =
+        [("1", "A"), ("mine", "B"), ("lvl", "C"), ("q", "D"), ("warn", "E"), ("x", "F"), ("Heading2", "G"), ("Title", "H"), ("a", "I")]
+            .map(|(s, t)| p(s, t))
+            .concat();
     let (t, notes) = open(&body, styles, "");
     use Block::*;
     assert_eq!(t.edit.blocks(), [Heading(1), Heading(1), Heading(3), Quote, Paragraph, Paragraph, Heading(2), Heading(1), Paragraph]);
@@ -108,10 +112,23 @@ fn lists_keep_levels_and_changed_numbers_are_reported() {
     .concat();
     let (t, notes) = open(&body, styles, numbering);
     use Block::*;
-    assert_eq!(t.edit.blocks(), [
-        Numbered(0), Numbered(1), Numbered(0), Paragraph, Numbered(0), Paragraph, Numbered(0),
-        Bullet(3), Bullet(1), Bullet(2), Paragraph, Paragraph,
-    ]);
+    assert_eq!(
+        t.edit.blocks(),
+        [
+            Numbered(0),
+            Numbered(1),
+            Numbered(0),
+            Paragraph,
+            Numbered(0),
+            Paragraph,
+            Numbered(0),
+            Bullet(3),
+            Bullet(1),
+            Bullet(2),
+            Paragraph,
+            Paragraph,
+        ]
+    );
     assert_eq!(notes, ["1 list number changed."]);
 }
 
@@ -128,12 +145,16 @@ fn runs_links_and_fields_are_read() {
     let (t, notes) = open(body, "", "");
     assert_eq!(t.edit.text, "a bold\tx\ny\u{2011}\nlinkfiletoc\nfieldafter");
     assert_eq!(t.edit.soft_breaks(), [1]);
-    assert_eq!(marked(&t), [
-        ("bold", Mark::Bold),
-        ("link", Mark::Link("https://a.example/?a=1&b=2#top".into())),
-        ("field", Mark::Code),
-        ("field", Mark::Link("https://b.example".into())),
-    ]);
+    assert_eq!(
+        marked(&t),
+        [
+            ("bold", Mark::Bold),
+            ("link", Mark::Link("https://a.example/?a=1&b=2#top".into())),
+            ("field", Mark::Code),
+            ("field", Mark::Link("https://b.example".into())),
+        ]
+    );
+    assert_eq!(face::face_at(&t.edit, t.edit.text.find("field").unwrap()).font.as_deref(), Some("Menlo"));
     assert_eq!(notes, ["1 link became plain text."]);
 }
 
@@ -156,15 +177,17 @@ fn text_of_unsupported_things_stays_and_the_rest_is_reported() {
         r("new"),
     );
     let (t, notes) = open(&body, "", "");
-    assert_eq!(t.edit.text, "a + | b +\n | c +\ninnew\nE=m\n\n");
-    assert_eq!(t.edit.blocks()[4..], [Block::Rule, Block::Rule]);
-    assert_eq!(notes, [
-        "1 table became lines of text.",
-        "2 tracked changes were accepted.",
-        "1 image or object was left out.",
-        "1 footnote was left out.",
-        "1 equation became plain text.",
-    ]);
+    assert_eq!(t.plain(), "a\n+\nb\n+\n\nc\n+\ninnew\nE=m\n\n");
+    assert_eq!(t.edit.blocks()[3..], [Block::Rule, Block::Rule]);
+    assert_eq!(
+        notes,
+        [
+            "2 tracked changes were accepted.",
+            "1 image or object was left out.",
+            "1 footnote was left out.",
+            "1 equation became plain text.",
+        ]
+    );
 }
 
 #[test]
@@ -176,4 +199,22 @@ fn broken_documents_are_refused() {
     for cut in (0..good.len()).step_by(97) {
         let _ = read(good[..cut].to_vec());
     }
+}
+
+#[test]
+fn theme_and_style_chain_determine_the_font_and_alignment() {
+    let parts = [
+        Part {path:"word/document.xml",content_type:"d",xml:format!(r#"<w:document xmlns:w="w"><w:body>{}</w:body></w:document>"#,p("sub","Hello"))},
+        Part {path:"word/styles.xml",content_type:"s",xml: r#"<w:styles xmlns:w="w"><w:style w:styleId="base" w:default="1" w:type="paragraph"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Old" w:asciiTheme="minorHAnsi"/><w:sz w:val="23"/></w:rPr></w:style><w:style w:styleId="sub"><w:name w:val="Example"/><w:basedOn w:val="base"/><w:pPr><w:jc w:val="both"/></w:pPr><w:rPr><w:rFonts w:asciiTheme="majorAscii"/></w:rPr></w:style></w:styles>"#.into()},
+        Part {path:"word/theme/theme1.xml",content_type:"t",xml:r#"<a:theme xmlns:a="a"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Custom Heading"/></a:majorFont><a:minorFont><a:latin typeface="Custom Body"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#.into()},
+    ];
+    let rels = format!(
+        r#"<Relationship Id="s" Type="{RELS}/styles" Target="styles.xml"/><Relationship Id="t" Type="{RELS}/theme" Target="theme/theme1.xml"/>"#
+    );
+    let text = read(ooxml::build(&parts, &rels).unwrap()).unwrap().remove(0).body;
+    let base = text.styles.of(Block::Paragraph);
+    assert_eq!(base.font, "Custom Body");
+    assert_eq!(base.size, 23);
+    assert_eq!(face::face_at(&text.edit, 0).font.as_deref(), Some("Custom Heading"));
+    assert_eq!(face::paragraphs(&text.edit)[0].align, Align::Justify);
 }

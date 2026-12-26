@@ -7,11 +7,12 @@ use rune::{Block, Mark, MarkRange, TextEdit};
 use shelf::Imported;
 use shelf::ooxml::Losses;
 
-use crate::text::Text;
+use crate::face::{Align, Face, with_face};
+use crate::table::{ANCHOR, Cell, Table, Tables, anchor};
+use crate::text::{Styles, Text, Type};
 
 pub const LEVELS: usize = rune::MAX_LIST_LEVEL as usize + 1;
-const MONOSPACED: [&str; 8] =
-    ["courier", "courier new", "consolas", "menlo", "monaco", "sf mono", "cascadia code", "cascadia mono"];
+const MONOSPACED: [&str; 8] = ["courier", "courier new", "consolas", "menlo", "monaco", "sf mono", "cascadia code", "cascadia mono"];
 
 pub fn is_monospaced(font: &str) -> bool {
     MONOSPACED.contains(&font.trim_matches(['\'', '"', ' ']).to_lowercase().as_str())
@@ -31,6 +32,9 @@ pub struct Look {
     pub hidden: Option<bool>,
     /// Внутренний `None` это цвет «авто».
     pub color: Option<Option<u32>>,
+    pub font: Option<String>,
+    /// В половинах пункта.
+    pub size: Option<u16>,
 }
 
 impl Look {
@@ -44,24 +48,47 @@ impl Look {
             code: self.code.or(under.code),
             hidden: self.hidden.or(under.hidden),
             color: self.color.or(under.color),
+            font: self.font.or_else(|| under.font.clone()),
+            size: self.size.or(under.size),
         }
     }
 
-    pub fn marks(&self, link: Option<&str>) -> Vec<Mark> {
+    /// Чем шрифт и размер отличаются от обычных для абзаца такого вида.
+    pub fn face(&self, block: Block, styles: &Styles) -> Face {
+        let base = styles.of(block);
+        let is_mono = self.is_code(base);
+        let usual = if is_mono { &styles.of(Block::Code).font } else { &base.font };
+        Face {
+            color: self.color.flatten(),
+            font: self.font.clone().filter(|f| !f.eq_ignore_ascii_case(usual)),
+            size: self.size.filter(|s| *s != base.size),
+            align: Align::Start,
+        }
+    }
+
+    /// Моноширинный шрифт посреди обычного текста выделяет код.
+    fn is_code(&self, base: &Type) -> bool {
+        let other = |f: &String| is_monospaced(f) && !f.eq_ignore_ascii_case(&base.font);
+        self.code.unwrap_or_else(|| self.font.as_ref().is_some_and(other))
+    }
+
+    pub fn marks(&self, link: Option<&str>, block: Block, styles: &Styles) -> Vec<Mark> {
         let on = |f: Option<bool>| f == Some(true);
+        let mut face = self.face(block, styles);
         let mut out = Vec::new();
         out.extend(on(self.bold).then_some(Mark::Bold));
         out.extend(on(self.italic).then_some(Mark::Italic));
         out.extend(on(self.strike).then_some(Mark::Strike));
-        out.extend(on(self.code).then_some(Mark::Code));
+        out.extend(self.is_code(styles.of(block)).then_some(Mark::Code));
         match link {
             // Подчёркивание и цвет ссылки рисует само приложение.
-            Some(url) => out.push(Mark::Link(url.into())),
-            None => {
-                out.extend(on(self.underline).then_some(Mark::Underline));
-                out.extend(self.color.flatten().map(|c| Mark::Color(format!("#{c:06x}"))));
+            Some(url) => {
+                out.push(Mark::Link(url.into()));
+                face.color = None;
             }
+            None => out.extend(on(self.underline).then_some(Mark::Underline)),
         }
+        out.extend(face.mark());
         out
     }
 }
@@ -138,22 +165,45 @@ pub struct Draft {
     pub blocks: Vec<Block>,
     pub soft: Vec<u32>,
     pub marks: Vec<MarkRange>,
+    pub tables: Tables,
+    pub styles: Styles,
+    /// Вид знака, которым кончается последний абзац.
+    pub(crate) end: Face,
+    /// Последняя строка занята таблицей.
+    pub(crate) after_table: bool,
     /// Наш счёт пунктов: после обычного абзаца он начинается с 1.
     pub ours: [u32; LEVELS],
 }
 
 impl Draft {
-    pub fn push(&mut self, block: Block, pieces: Vec<Piece>) {
+    /// Новая строка. Прежний абзац кончается переводом строки, и вид абзаца держит он.
+    fn line(&mut self, block: Block) {
         if !self.blocks.is_empty() {
+            let at = self.text.len();
             self.text.push('\n');
+            let code = self.blocks.last() == Some(&Block::Code);
+            if let Some(m) = self.end.mark().filter(|_| !code && !self.after_table) {
+                self.marks.push(MarkRange::new(at..at + 1, m));
+            }
         }
+        self.after_table = false;
         self.blocks.push(block);
+    }
+
+    /// Абзац. `end` это вид его последнего знака: от него выравнивание всего абзаца.
+    pub fn push(&mut self, block: Block, end: Face, pieces: Vec<Piece>) {
+        self.line(block);
+        self.end = Face { color: None, ..end };
+        let align = self.end.align;
         for (text, marks) in pieces {
+            let marks = match align {
+                Align::Start => marks,
+                _ => with_face(&marks, &Face { align, ..Face::of_marks(&marks) }),
+            };
             for (i, line) in text.split('\n').enumerate() {
                 if i > 0 {
-                    self.text.push('\n');
-                    self.soft.push(self.blocks.len() as u32);
-                    self.blocks.push(block);
+                    self.line(block);
+                    self.soft.push(self.blocks.len() as u32 - 1);
                 }
                 let from = self.text.len();
                 self.text += line;
@@ -166,18 +216,25 @@ impl Draft {
     }
 
     /// Абзац вместе с номером, который был у него в файле.
-    pub fn paragraph(&mut self, block: Block, number: Option<u32>, mut pieces: Vec<Piece>) {
-        // Начертание заголовков и цитат приложение задаёт само. Остаётся то, чем выделены отдельные слова.
+    pub fn paragraph(&mut self, block: Block, number: Option<u32>, end: Face, mut pieces: Vec<Piece>) {
+        // Начертание и цвет заголовков и цитат приложение задаёт само. Остаётся то, чем выделены отдельные слова.
         if matches!(block, Block::Heading(_) | Block::Quote | Block::Code) {
-            let own = |m: &Mark| !matches!(m, Mark::Link(_));
-            let common: Vec<Mark> = {
-                let mut all = pieces.iter().filter(|(t, _)| !t.trim().is_empty()).map(|(_, m)| m);
-                let first = all.next().cloned().unwrap_or_default();
-                let rest: Vec<&Vec<Mark>> = all.collect();
-                first.into_iter().filter(|m| own(m) && rest.iter().all(|r| r.contains(m))).collect()
+            let plain = |marks: &[Mark]| {
+                let face = Face::of_marks(marks);
+                let own = marks.iter().filter(|m| !matches!(m, Mark::Link(_)) && m.color_hex().is_none()).cloned();
+                (own.collect::<Vec<_>>(), face.color)
             };
+            let mut all = pieces.iter().filter(|(t, _)| !t.trim().is_empty()).map(|(_, m)| plain(m));
+            let (mut common, mut color) = all.next().unwrap_or_default();
+            for (marks, other) in all {
+                common.retain(|m| marks.contains(m));
+                color = color.filter(|c| other == Some(*c));
+            }
             for (_, marks) in &mut pieces {
                 marks.retain(|m| !common.contains(m));
+                if color.is_some() {
+                    *marks = with_face(marks, &Face { color: None, ..Face::of_marks(marks) });
+                }
             }
         }
         if let Some(at) = block.list_level().map(usize::from) {
@@ -189,28 +246,52 @@ impl Draft {
         } else {
             self.ours = [0; LEVELS];
         }
-        self.push(block, pieces);
+        self.push(block, end, pieces);
     }
 
-    /// Строка таблицы становится абзацем, ячейки разделяет черта.
-    pub fn row(&mut self, cells: Vec<Vec<Piece>>) {
-        let mut out: Vec<Piece> = Vec::new();
-        for (i, cell) in cells.into_iter().enumerate() {
-            if i > 0 {
-                out.push((" | ".into(), Vec::new()));
-            }
-            out.extend(cell.into_iter().map(|(t, m)| (t.replace('\n', " "), m)));
+    pub fn table(&mut self, t: Table) {
+        self.line(Block::Paragraph);
+        self.ours = [0; LEVELS];
+        let id = self.tables.add(t);
+        self.marks.push(anchor(self.text.len(), id));
+        self.text += ANCHOR;
+        self.end = Face::default();
+        self.after_table = true;
+    }
+
+    /// Таблица внутри ячейки: строка становится абзацем, ячейки разделяет черта.
+    pub fn nested(&mut self, t: &Table) -> Vec<String> {
+        self.lost.add("table inside a table became lines of text.", "tables inside tables became lines of text.", 1);
+        let cells = |row: &Vec<Cell>| {
+            let cells = row.iter().filter(|c| !c.is_covered()).map(|c| c.edit.text.replace('\n', " "));
+            cells.collect::<Vec<_>>().join(" | ")
+        };
+        let lines: Vec<String> = t.rows.iter().map(cells).collect();
+        for line in &lines {
+            self.push(Block::Paragraph, Face::default(), vec![(line.clone(), Vec::new())]);
         }
-        self.paragraph(Block::Paragraph, None, out);
+        lines
     }
 
-    pub fn table(&mut self) {
-        self.lost.add("table became lines of text.", "tables became lines of text.", 1);
+    /// Начинает ячейку: её абзацы собираются отдельно, а замечания остаются общими.
+    pub fn cell(&mut self) -> Self {
+        let inner = Self { lost: std::mem::take(&mut self.lost), styles: self.styles.clone(), ..Self::default() };
+        std::mem::replace(self, inner)
+    }
+
+    /// Заканчивает ячейку и возвращается к `outer`.
+    pub fn end_cell(&mut self, mut outer: Self) -> Cell {
+        outer.lost = std::mem::take(&mut self.lost);
+        let inner = std::mem::replace(self, outer);
+        let face = inner.end.clone();
+        Cell { face, ..Cell::new(inner.edit()) }
     }
 
     /// Пустой абзац в конце есть у каждого файла: на нём держится оформление последнего раздела.
     pub fn trimmed(mut self) -> Self {
-        while self.blocks.len() > 1 && self.text.ends_with('\n') && self.blocks.last() == Some(&Block::Paragraph) {
+        let blank = |d: &Self| d.text.ends_with('\n') && d.blocks.last() == Some(&Block::Paragraph);
+        // За таблицей он нужен: без него писать дальше было бы негде.
+        while self.blocks.len() > 1 && blank(&self) && !self.text.ends_with(&format!("{ANCHOR}\n")) {
             self.text.pop();
             self.blocks.pop();
             self.soft.retain(|l| (*l as usize) < self.blocks.len());
@@ -218,12 +299,25 @@ impl Draft {
         self
     }
 
-    pub fn finish(self) -> Vec<Imported<Text>> {
+    pub fn edit(self) -> TextEdit {
         let mut edit = Text::new(TextEdit::new(self.text)).edit;
         edit.set_blocks(self.blocks);
         edit.set_marks(self.marks);
         edit.set_soft_breaks(self.soft);
         edit.clear_history();
-        vec![Imported { name: None, place: String::new(), body: Text { edit, lit: Default::default() }, notes: self.lost }]
+        edit
+    }
+
+    pub fn body(mut self) -> Text {
+        if self.after_table {
+            self.push(Block::Paragraph, Face::default(), Vec::new());
+        }
+        let (tables, styles) = (std::mem::take(&mut self.tables), std::mem::take(&mut self.styles));
+        Text { tables, styles, ..Text::new(self.edit()) }
+    }
+
+    pub fn finish(mut self) -> Vec<Imported<Text>> {
+        let notes = std::mem::take(&mut self.lost);
+        vec![Imported { name: None, place: String::new(), body: self.body(), notes }]
     }
 }

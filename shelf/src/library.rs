@@ -115,6 +115,10 @@ pub trait Body: Default + 'static {
     fn is_outdated(&self) -> bool {
         false
     }
+    /// Приводит открытый документ в порядок после правки в поле ввода. `true`, если вид изменился.
+    fn mend(&mut self) -> bool {
+        false
+    }
     /// Место `place` этого документа отдельно. Прежние версии открывали каждый лист книги своим
     /// документом, и с целой книгой такой документ сравнивают по его листу.
     fn part(self, _place: &str) -> Self {
@@ -699,7 +703,8 @@ impl<B: Body> Library<B> {
     /// Замечает правки и сохраняет их, когда работа приостановилась. `t` это время окна в секундах.
     pub fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
         let now = tx.unix_ms();
-        let changed = self.notice(t, now);
+        let mended = self.docs.get_mut(self.current).is_some_and(|d| d.body.mend());
+        let changed = self.notice(t, now) | mended;
         let synced = self.sync(t, tx) | self.watch(t, tx);
         let saved = self.due.is_some_and(|due| t >= due) && self.flush(t);
         if let Some(due) = self.due {

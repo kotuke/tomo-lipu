@@ -276,6 +276,10 @@ impl Body for Any {
         each!(self, b => b.synced(shape));
     }
 
+    fn mend(&mut self) -> bool {
+        each!(self, b => b.mend())
+    }
+
     fn is_outdated(&self) -> bool {
         each!(self, b => b.is_outdated())
     }

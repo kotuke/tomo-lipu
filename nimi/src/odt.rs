@@ -1,12 +1,14 @@
 //! Чтение текстов OpenDocument (`.odt`): так сохраняют LibreOffice и OpenOffice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rune::Block;
 use shelf::ooxml::{Child, Node, Package, hex_color};
 use shelf::{Imported, tr};
 
-use crate::draft::{Draft, Look, Numbers, Piece, block_of_style, is_monospaced, safe_url, text_color};
+use crate::draft::{Draft, Look, Numbers, Piece, block_of_style, safe_url, text_color};
+use crate::face::{Align, Face};
+use crate::table::{MOST, PAGE_WIDTH, Table};
 use crate::text::Text;
 
 struct Style {
@@ -16,14 +18,41 @@ struct Style {
     outline: Option<u8>,
     border: bool,
     look: Look,
+    scale: Option<f32>,
+    align: Option<Align>,
 }
 
 /// Уровень списка: точка или счёт с числа.
 type Level = Option<u32>;
 
+fn points(length: &str) -> Option<f32> {
+    let units = [("pt", 1.0), ("in", 72.0), ("cm", 72.0 / 2.54), ("mm", 72.0 / 25.4), ("pc", 12.0), ("px", 0.75)];
+    let n = units.iter().find_map(|(unit, factor)| Some(length.strip_suffix(unit)?.trim().parse::<f32>().ok()? * factor))?;
+    (n > 0.0 && n < 100_000.0).then_some(n)
+}
+
+fn half(n: f32) -> Option<u16> {
+    let n = n.round() as u16;
+    (1..=3276).contains(&n).then_some(n)
+}
+
+fn repeats(n: &Node, key: &str) -> Result<usize, String> {
+    let count = n.attr(key).map_or(1, |s| s.parse().unwrap_or(usize::MAX));
+    (1..=MOST).contains(&count).then_some(count).ok_or_else(large)
+}
+
+fn large() -> String {
+    tr!("The file is too large.").to_owned()
+}
+
+#[derive(Default)]
 struct Reader {
     /// По семейству и имени: у абзацев и букв имена свои.
-    styles: HashMap<(bool, String), Style>,
+    styles: BTreeMap<(bool, String), Style>,
+    columns: HashMap<String, (Option<f32>, Option<f32>)>,
+    cells: HashMap<String, (Option<u32>, bool)>,
+    depth: usize,
+    copied: usize,
     lists: HashMap<String, Vec<(u8, Level)>>,
     numbers: Numbers<String>,
     draft: Draft,
@@ -38,11 +67,12 @@ pub fn read(mut pkg: Package) -> Result<Vec<Imported<Text>>, String> {
     let bad = || tr!("The file isn’t an OpenDocument text.").to_owned();
     let root = pkg.part("content.xml")?.ok_or_else(bad)?;
     let body = root.find(&["body", "text"]).ok_or_else(bad)?;
-    let mut r = Reader { styles: HashMap::new(), lists: HashMap::new(), numbers: Numbers::default(), draft: Draft::default(), list: 0 };
+    let mut r = Reader::default();
     let common = pkg.part("styles.xml")?;
+    let mut fonts = HashMap::new();
     for part in common.iter().chain([&root]) {
-        let fonts: HashMap<&str, &str> =
-            part.child("font-face-decls").iter().flat_map(|f| f.nodes()).filter_map(|f| Some((f.attr("name")?, f.attr("font-family")?))).collect();
+        let faces = part.child("font-face-decls").into_iter().flat_map(|f| f.nodes());
+        fonts.extend(faces.filter_map(|f| Some((f.attr("name")?, f.attr("font-family")?))));
         for group in ["styles", "automatic-styles"] {
             for s in part.child(group).iter().flat_map(|g| g.nodes()) {
                 r.style(s, &fonts);
@@ -54,7 +84,15 @@ pub fn read(mut pkg: Package) -> Result<Vec<Imported<Text>>, String> {
             r.draft.lost.add("header or footer was left out.", "headers or footers were left out.", full);
         }
     }
-    r.blocks(body, &mut Vec::new());
+    let base = r.look(false, Some("Standard"), Look::default());
+    r.draft.styles.set(Block::Paragraph, base.font, base.size);
+    for ((letters, key), style) in &r.styles {
+        if !letters && let Some(b) = block_of_style(&style.name) {
+            let look = r.look(false, Some(key), Look::default());
+            r.draft.styles.set(b, look.font, look.size);
+        }
+    }
+    r.blocks(body, &mut Vec::new())?;
     Ok(r.draft.trimmed().finish())
 }
 
@@ -89,7 +127,11 @@ fn readable(name: &str) -> String {
 
 impl Reader {
     fn style(&mut self, s: &Node, fonts: &HashMap<&str, &str>) {
-        let Some(name) = s.attr("name") else { return };
+        let name = match s.attr("name") {
+            Some(n) => n,
+            None if s.name == "default-style" => "",
+            None => return,
+        };
         if matches!(s.name.as_str(), "list-style" | "outline-style") {
             let levels = s.nodes().filter_map(|l| {
                 let level = l.attr_as::<u8>("level")?.checked_sub(1)?;
@@ -108,18 +150,43 @@ impl Reader {
         let letters = match s.attr("family") {
             Some("text") => true,
             Some("paragraph") => false,
+            Some("table-column") => {
+                if let Some(p) = s.child("table-column-properties") {
+                    let width = p.attr("column-width").and_then(points);
+                    let share = p
+                        .attr("rel-column-width")
+                        .and_then(|v| v.strip_suffix('*')?.parse::<f32>().ok())
+                        .filter(|s| *s > 0.0 && s.is_finite());
+                    self.columns.insert(name.into(), (width, share));
+                }
+                return;
+            }
+            Some("table-cell") => {
+                if let Some(p) = s.child("table-cell-properties") {
+                    let fill = p.attr("background-color").and_then(|s| hex_color(s.trim_start_matches('#')));
+                    let lined = ["border", "border-top", "border-bottom", "border-left", "border-right"]
+                        .iter()
+                        .any(|k| p.attr(k).is_some_and(|s| s != "none"));
+                    self.cells.insert(name.into(), (fill, lined));
+                }
+                return;
+            }
             _ => return,
         };
         let t = s.child("text-properties");
         let get = |key: &str| t.and_then(|t| t.attr(key));
-        let font = get("font-name").and_then(|f| fonts.get(f).copied()).or_else(|| get("font-family"));
+        let font = get("font-name").and_then(|f| fonts.get(f).copied()).or_else(|| get("font-family")).or_else(|| get("font-name"));
+        let font =
+            font.and_then(|f| f.split(',').next()).map(|f| f.trim_matches([' ', '\'', '"'])).filter(|f| !f.is_empty() && f.len() <= 256);
         let line = |key: &str| get(key).map(|v| v != "none");
         let look = Look {
             bold: get("font-weight").map(|w| w == "bold" || w.parse::<u32>().is_ok_and(|w| w >= 600)),
             italic: get("font-style").map(|v| v != "normal"),
             underline: line("text-underline-style"),
             strike: line("text-line-through-style").or_else(|| line("text-line-through-type")),
-            code: font.map(is_monospaced),
+            code: None,
+            font: font.map(Into::into),
+            size: get("font-size").and_then(points).and_then(|n| half(n * 2.0)),
             hidden: get("display").map(|v| v == "none"),
             color: get("color").map(|c| hex_color(c.trim_start_matches('#')).and_then(text_color)),
         };
@@ -131,6 +198,12 @@ impl Reader {
             list: s.attr("list-style-name").filter(|l| !l.is_empty()).map(Into::into),
             outline: s.attr_as("default-outline-level"),
             border: edge("border-bottom") || edge("border-top"),
+            scale: get("font-size").and_then(|s| s.strip_suffix('%')?.parse::<f32>().ok()).map(|n| n / 100.0),
+            align: p.and_then(|p| match p.attr("text-align")? {
+                "start" => Some(Align::Start),
+                "end" => Some(Align::End),
+                name => Align::parse(name),
+            }),
             look,
         };
         self.styles.insert((letters, name.to_owned()), style);
@@ -141,37 +214,41 @@ impl Reader {
         std::iter::successors(first, move |s| self.styles.get(&(letters, s.parent.clone()?))).take(20)
     }
 
-    /// Базовый стиль абзаца это и есть обычный текст: его вид задаёт приложение.
-    fn look(&self, letters: bool, name: Option<&str>) -> Look {
-        let own = self.chain(letters, name).filter(|s| letters || s.parent.is_some());
-        own.fold(Look::default(), |look, s| look.over(&s.look))
+    fn look(&self, letters: bool, name: Option<&str>, mut base: Look) -> Look {
+        let styles: Vec<_> = self.chain(letters, name).chain(self.styles.get(&(letters, String::new()))).collect();
+        for s in styles.into_iter().rev() {
+            if let Some(scale) = s.scale {
+                let size = base.size.unwrap_or(self.draft.styles.of(Block::Paragraph).size);
+                base.size = half(f32::from(size) * scale);
+            }
+            base = s.look.clone().over(&base);
+        }
+        base
     }
 
     /// Абзацы, списки и таблицы. `lists` это открытые списки снаружи внутрь: имя стиля и номер списка.
-    fn blocks(&mut self, n: &Node, lists: &mut Vec<(Option<String>, String)>) {
-        n.nodes().for_each(|c| self.element(c, lists));
+    fn blocks(&mut self, n: &Node, lists: &mut Vec<(Option<String>, String)>) -> Result<(), String> {
+        n.nodes().try_for_each(|c| self.element(c, lists))
     }
 
-    fn element(&mut self, c: &Node, lists: &mut Vec<(Option<String>, String)>) {
+    fn element(&mut self, c: &Node, lists: &mut Vec<(Option<String>, String)>) -> Result<(), String> {
         match c.name.as_str() {
             "h" | "p" => self.paragraph(c, None),
-            "list" => self.items(c, lists),
-            "table" => {
-                self.draft.table();
-                self.rows(c);
-            }
+            "list" => self.items(c, lists)?,
+            "table" => self.table(c)?,
             "tracked-changes" => {
                 let n = c.nodes().count();
                 self.draft.lost.add("tracked change was accepted.", "tracked changes were accepted.", n);
             }
             "section" | "index-body" | "index-title" | "table-of-content" | "illustration-index" | "table-index" | "object-index"
-            | "user-index" | "alphabetical-index" | "bibliography" => self.blocks(c, lists),
+            | "user-index" | "alphabetical-index" | "bibliography" => self.blocks(c, lists)?,
             "frame" | "custom-shape" | "rect" | "line" | "g" | "control" => self.object(c),
             _ => {}
         }
+        Ok(())
     }
 
-    fn items(&mut self, list: &Node, lists: &mut Vec<(Option<String>, String)>) {
+    fn items(&mut self, list: &Node, lists: &mut Vec<(Option<String>, String)>) -> Result<(), String> {
         let style = list.attr("style-name").map(ToOwned::to_owned).or_else(|| lists.last().and_then(|l| l.0.clone()));
         let id = match lists.first() {
             Some((_, id)) => id.clone(),
@@ -195,12 +272,13 @@ impl Reader {
                         let place = std::mem::take(&mut first).then(|| (lists.last().cloned().unwrap_or_default(), depth));
                         self.paragraph(c, place);
                     }
-                    "list" => self.items(c, lists),
-                    _ => self.element(c, lists),
+                    "list" => self.items(c, lists)?,
+                    _ => self.element(c, lists)?,
                 }
             }
         }
         lists.pop();
+        Ok(())
     }
 
     fn paragraph(&mut self, p: &Node, place: Option<((Option<String>, String), u8)>) {
@@ -226,55 +304,86 @@ impl Reader {
         } else {
             named.unwrap_or(Block::Paragraph)
         };
-        let look = self.look(false, name);
+        let look = self.look(false, name, Look::default());
+        let mut end = look.face(block, &self.draft.styles);
+        end.align = self.chain(false, name).chain(self.styles.get(&(false, String::new()))).find_map(|s| s.align).unwrap_or_default();
         let mut out = Vec::new();
         let mut spaced = true;
-        self.inline(p, &look, None, &mut out, &mut spaced);
+        self.inline(p, block, &look, None, &mut out, &mut spaced);
         let bordered = self.chain(false, name).any(|s| s.border);
         if bordered && out.iter().all(|(t, _)| t.trim().is_empty()) {
-            return self.draft.paragraph(Block::Rule, None, Vec::new());
+            return self.draft.paragraph(Block::Rule, None, Face::default(), Vec::new());
         }
-        self.draft.paragraph(block, number, out);
+        self.draft.paragraph(block, number, end, out);
     }
 
-    fn rows(&mut self, t: &Node) {
-        for r in t.nodes() {
-            match r.name.as_str() {
-                "table-row" => {
-                    let cells = r.nodes().filter(|c| c.name == "table-cell").map(|c| {
-                        let mut out = Vec::new();
-                        self.cell(c, &mut out);
-                        out
-                    });
-                    let cells = cells.collect();
-                    self.draft.row(cells);
-                }
-                "table-header-rows" | "table-rows" | "table-row-group" => self.rows(r),
-                _ => {}
-            }
+    fn table(&mut self, t: &Node) -> Result<(), String> {
+        if self.depth >= 20 {
+            return Err(large());
         }
-    }
-
-    fn cell(&mut self, n: &Node, out: &mut Vec<Piece>) {
-        for c in n.nodes() {
-            match c.name.as_str() {
-                "p" | "h" => {
-                    if !out.is_empty() {
-                        out.push((" ".into(), Vec::new()));
-                    }
-                    let look = self.look(false, c.attr("style-name"));
-                    self.inline(c, &look, None, out, &mut true);
+        self.depth += 1;
+        let mut parts = Vec::new();
+        table_parts(t, &mut parts);
+        let mut columns = Vec::new();
+        let mut rows = Vec::new();
+        let mut lined = false;
+        let mut count = 0;
+        for part in parts {
+            if part.name == "table-column" {
+                let n = repeats(part, "number-columns-repeated")?;
+                if columns.len() + n > MOST {
+                    return Err(large());
                 }
-                "list" | "list-item" | "list-header" | "section" | "table" | "table-row" | "table-cell" | "table-header-rows" => {
-                    self.cell(c, out);
-                }
-                _ => {}
+                let width = self.columns.get(part.attr("style-name").unwrap_or_default()).copied().unwrap_or_default();
+                columns.extend(std::iter::repeat_n(width, n));
+                continue;
             }
+            let copies = repeats(part, "number-rows-repeated")?;
+            if rows.len() + copies > MOST {
+                return Err(large());
+            }
+            let mut row = Vec::new();
+            // Закрытые места восстановит Table::checked из размеров видимых ячеек.
+            for c in part.all("table-cell") {
+                let n = repeats(c, "number-columns-repeated")?;
+                count += n * copies;
+                if count > MOST {
+                    return Err(large());
+                }
+                let outer = self.draft.cell();
+                self.blocks(c, &mut Vec::new())?;
+                let mut cell = self.draft.end_cell(outer);
+                let name = c.attr("style-name").or_else(|| part.attr("default-cell-style-name")).unwrap_or_default();
+                if let Some(&(fill, border)) = self.cells.get(name) {
+                    cell.fill = fill.filter(|f| *f != 0xFF_FFFF);
+                    lined |= border;
+                }
+                cell.span = (repeats(c, "number-rows-spanned")?, repeats(c, "number-columns-spanned")?);
+                // Лимит на распаковку повторов: одна строка может хранить целую книгу.
+                let bytes = cell.edit.text.len() + std::mem::size_of_val(cell.edit.marks());
+                self.copied += (n * copies - 1) * bytes;
+                if self.copied > 128 << 20 {
+                    return Err(large());
+                }
+                row.extend(std::iter::repeat_n(cell, n));
+            }
+            rows.extend(std::iter::repeat_n(row, copies));
         }
+        self.depth -= 1;
+        let total: f32 = columns.iter().filter_map(|c| c.1).sum();
+        let widths =
+            columns.into_iter().map(|(width, share)| width.unwrap_or_else(|| share.map_or(0.0, |s| PAGE_WIDTH * (s / total)))).collect();
+        let table = Table::checked(widths, rows, lined).ok_or_else(large)?;
+        if self.depth > 0 {
+            self.draft.nested(&table);
+        } else {
+            self.draft.table(table);
+        }
+        Ok(())
     }
 
     /// `spaced` помнит, что перед текстом уже стоит пробел: подряд идущие пробелы в XML это один.
-    fn inline(&mut self, n: &Node, look: &Look, link: Option<&str>, out: &mut Vec<Piece>, spaced: &mut bool) {
+    fn inline(&mut self, n: &Node, block: Block, look: &Look, link: Option<&str>, out: &mut Vec<Piece>, spaced: &mut bool) {
         for c in &n.children {
             let c = match c {
                 Child::Text(t) => {
@@ -286,15 +395,15 @@ impl Reader {
                         }
                         *spaced = blank;
                     }
-                    self.put(text, look, link, out);
+                    self.put(block, text, look, link, out);
                     continue;
                 }
                 Child::Node(c) => c,
             };
             match c.name.as_str() {
                 "span" => {
-                    let own = self.look(true, c.attr("style-name")).over(look);
-                    self.inline(c, &own, link, out, spaced);
+                    let own = self.look(true, c.attr("style-name"), look.clone());
+                    self.inline(c, block, &own, link, out, spaced);
                 }
                 "a" => {
                     let href = c.attr("href").unwrap_or_default();
@@ -302,33 +411,33 @@ impl Reader {
                     if url.is_none() && !href.starts_with('#') {
                         self.draft.lost.add("link became plain text.", "links became plain text.", 1);
                     }
-                    self.inline(c, look, url.as_deref().or(link), out, spaced);
+                    self.inline(c, block, look, url.as_deref().or(link), out, spaced);
                 }
                 "s" => {
                     let n = c.attr_as::<usize>("c").unwrap_or(1).min(1000);
-                    self.put(" ".repeat(n), look, link, out);
+                    self.put(block, " ".repeat(n), look, link, out);
                     *spaced = false;
                 }
                 "tab" => {
-                    self.put("\t".into(), look, link, out);
+                    self.put(block, "\t".into(), look, link, out);
                     *spaced = false;
                 }
                 "line-break" => {
-                    self.put("\n".into(), look, link, out);
+                    self.put(block, "\n".into(), look, link, out);
                     *spaced = true;
                 }
                 "note" => self.draft.lost.add("footnote was left out.", "footnotes were left out.", 1),
                 "annotation" => self.draft.lost.add("comment was left out.", "comments were left out.", 1),
                 "frame" | "custom-shape" | "rect" | "line" | "g" | "control" => self.object(c),
                 "annotation-end" | "ruby-text" | "soft-page-break" | "change" | "change-start" | "change-end" => {}
-                _ => self.inline(c, look, link, out, spaced),
+                _ => self.inline(c, block, look, link, out, spaced),
             }
         }
     }
 
-    fn put(&self, text: String, look: &Look, link: Option<&str>, out: &mut Vec<Piece>) {
+    fn put(&self, block: Block, text: String, look: &Look, link: Option<&str>, out: &mut Vec<Piece>) {
         if !text.is_empty() && look.hidden != Some(true) {
-            out.push((text, look.marks(link)));
+            out.push((text, look.marks(link, block, &self.draft.styles)));
         }
     }
 
@@ -337,6 +446,18 @@ impl Reader {
             self.draft.lost.add("text box was left out.", "text boxes were left out.", 1);
         } else {
             self.draft.lost.add("image or object was left out.", "images or objects were left out.", 1);
+        }
+    }
+}
+
+fn table_parts<'a>(t: &'a Node, out: &mut Vec<&'a Node>) {
+    for n in t.nodes() {
+        match n.name.as_str() {
+            "table-column" | "table-row" => out.push(n),
+            "table-header-columns" | "table-columns" | "table-column-group" | "table-header-rows" | "table-rows" | "table-row-group" => {
+                table_parts(n, out)
+            }
+            _ => {}
         }
     }
 }

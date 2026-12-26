@@ -1,7 +1,7 @@
 //! Документ в Google Docs: чтение, слияние с чужими правками и запись только изменённого.
 //!
-//! Документ это последовательность частей: слов, концов абзацев и особых элементов. Таблицы,
-//! картинки и сноски здесь видны как метки. Удалить или переставить их отсюда нельзя.
+//! Документ это последовательность слов, концов абзацев, таблиц и особых элементов. Картинки,
+//! сноски и сложные таблицы видны как метки: удалить или переставить их отсюда нельзя.
 
 use std::ops::Range;
 
@@ -11,13 +11,26 @@ use shelf::diff::align;
 use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, escape};
 use shelf::tr;
 
-use crate::text::{Text, block_name, parse_block};
+use crate::draft::Draft;
+use crate::face::{self, Align, Face};
+use crate::table::{self, Cell, Table, Tables};
+use crate::text::{Styles, Text, block_name, parse_block};
+
+#[path = "docs_tables.rs"]
+mod grids;
 
 /// Перенос строки внутри абзаца.
 const SOFT: &str = "\u{B}";
 const MONO: &str = "Roboto Mono";
 const MONO_FONTS: [&str; 9] = [
-    MONO, "Courier New", "Consolas", "Source Code Pro", "Inconsolata", "Ubuntu Mono", "Space Mono", "JetBrains Mono",
+    MONO,
+    "Courier New",
+    "Consolas",
+    "Source Code Pro",
+    "Inconsolata",
+    "Ubuntu Mono",
+    "Space Mono",
+    "JetBrains Mono",
     "Fira Code",
 ];
 /// Так Google сам красит ссылки.
@@ -32,6 +45,10 @@ struct Look {
     code: bool,
     link: Option<String>,
     color: Option<String>,
+    font: Option<String>,
+    size: Option<u16>,
+    /// Только у конца абзаца.
+    align: Align,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +56,7 @@ enum Kind {
     /// Слово или отдельный знак.
     Word(String),
     End(Block),
+    Table(Box<Table>),
     /// Элемент внутри абзаца: картинка, сноска, формула.
     Object(Item),
     /// Элемент между абзацами: таблица, оглавление, разрыв раздела.
@@ -68,6 +86,7 @@ impl Unit {
         match &self.kind {
             Kind::Word(s) => s.encode_utf16().count(),
             Kind::End(_) => 1,
+            Kind::Table(t) => grids::len(t),
             Kind::Object(i) | Kind::Lock(i) => i.len,
         }
     }
@@ -80,6 +99,10 @@ impl Unit {
         matches!(self.kind, Kind::Lock(_))
     }
 
+    fn is_table(&self) -> bool {
+        matches!(self.kind, Kind::Table(_))
+    }
+
     fn is_pinned(&self) -> bool {
         matches!(self.kind, Kind::Object(_) | Kind::Lock(_))
     }
@@ -89,7 +112,7 @@ impl Unit {
 fn same(a: &Unit, b: &Unit) -> bool {
     match (&a.kind, &b.kind) {
         (Kind::Word(a), Kind::Word(b)) => a == b,
-        (Kind::End(_), Kind::End(_)) => true,
+        (Kind::End(_), Kind::End(_)) | (Kind::Table(_), Kind::Table(_)) => true,
         (Kind::Object(a), Kind::Object(b)) | (Kind::Lock(a), Kind::Lock(b)) => a.id == b.id,
         _ => false,
     }
@@ -101,6 +124,7 @@ pub struct Paper {
     revision: String,
     /// Индекс первой части: перед ней Google держит разрыв раздела.
     start: usize,
+    styles: Styles,
     units: Vec<Unit>,
 }
 
@@ -116,7 +140,10 @@ fn words(s: &str) -> Vec<&str> {
     let mut flags = 0;
     for (i, c) in s.char_indices() {
         let joined = last.is_some_and(|l| {
-            glued(c) && l != '\u{B}' || l == '\u{200D}' || l.is_alphanumeric() && c.is_alphanumeric() || flag(l) && flag(c) && flags % 2 == 1
+            glued(c) && l != '\u{B}'
+                || l == '\u{200D}'
+                || l.is_alphanumeric() && c.is_alphanumeric()
+                || flag(l) && flag(c) && flags % 2 == 1
         });
         if !joined && i > start {
             out.push(&s[start..i]);
@@ -159,7 +186,7 @@ fn tidy(units: Vec<Unit>) -> Vec<Unit> {
             }
             kind => {
                 flush(&mut run, &look, &mut out);
-                out.push(Unit::new(kind));
+                out.push(Unit { kind, look: u.look });
             }
         }
     }
@@ -177,8 +204,13 @@ fn tidy(units: Vec<Unit>) -> Vec<Unit> {
     let mut code = false;
     for u in out.iter_mut().rev() {
         match u.kind {
-            Kind::End(b) => code = b == Block::Code,
-            Kind::Lock(_) => code = false,
+            Kind::End(b) => {
+                code = b == Block::Code;
+                if code {
+                    u.look.align = Align::Start;
+                }
+            }
+            Kind::Lock(_) | Kind::Table(_) => code = false,
             _ if code => u.look = Look::default(),
             _ => {}
         }
@@ -189,7 +221,42 @@ fn tidy(units: Vec<Unit>) -> Vec<Unit> {
 const OBJECT: &str = "object:";
 const LOCK: &str = "lock:";
 
-fn of_text(edit: &TextEdit) -> Vec<Unit> {
+fn of_text(body: &Text) -> Vec<Unit> {
+    of_edit(&body.edit, Some(&body.tables))
+}
+
+/// Именованные стили в Google принадлежат файлу. При загрузке местного документа переносим
+/// отличающийся шрифт абзаца как явное оформление, а не меняем общий стиль в Google.
+fn rebase(units: &mut [Unit], source: &Styles, target: &Styles) {
+    let mut block = Block::Paragraph;
+    for u in units.iter_mut().rev() {
+        match &mut u.kind {
+            Kind::End(b) => block = *b,
+            Kind::Word(w) if w != SOFT && block != Block::Code => {
+                let (a, b) = (source.of(block), target.of(block));
+                let l = &mut u.look;
+                if !l.code && l.font.is_none() && a.font != b.font {
+                    l.font = Some(a.font.clone());
+                }
+                if l.size.is_none() && a.size != b.size {
+                    l.size = Some(a.size);
+                }
+                l.font.take_if(|f| f.eq_ignore_ascii_case(&b.font));
+                l.size.take_if(|s| *s == b.size);
+            }
+            Kind::Table(t) => {
+                for c in t.cells_mut() {
+                    let mut inner = of_edit(&c.edit, None);
+                    rebase(&mut inner, source, target);
+                    c.edit = to_text(&inner, target).edit;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn of_edit(edit: &TextEdit, tables: Option<&Tables>) -> Vec<Unit> {
     let text = &edit.text;
     let marks = edit.marks();
     let mut cuts: Vec<usize> = marks.iter().flat_map(|m| [m.start, m.end]).collect();
@@ -199,6 +266,12 @@ fn of_text(edit: &TextEdit) -> Vec<Unit> {
     cuts.dedup();
     let blocks = edit.blocks();
     let soft = edit.soft_breaks();
+    let mut alignment = vec![Align::Start; blocks.len()];
+    for p in face::paragraphs(edit) {
+        alignment[p.lines].fill(p.align);
+    }
+    let end =
+        |line: usize| Unit { kind: Kind::End(blocks[line]), look: Look { align: alignment[line], ..Look::default() } };
     let mut out: Vec<Unit> = Vec::new();
     let mut line = 0;
     // Метка таблицы занимает строку одна: её перевод строки у Google не существует.
@@ -217,11 +290,11 @@ fn of_text(edit: &TextEdit) -> Vec<Unit> {
         if part == "\n" {
             line += 1;
             if !std::mem::take(&mut after_lock) {
-                out.push(Unit::new(if soft.contains(&(line as u32)) {
-                    Kind::Word(SOFT.into())
+                out.push(if soft.contains(&(line as u32)) {
+                    Unit::new(Kind::Word(SOFT.into()))
                 } else {
-                    Kind::End(blocks[line - 1])
-                }));
+                    end(line - 1)
+                });
             }
             continue;
         }
@@ -229,6 +302,13 @@ fn of_text(edit: &TextEdit) -> Vec<Unit> {
         if let Some(m) = active.iter().find(|m| m.mark.pill_id().is_some()) {
             // Метка без границ внутри: её режут только чужие пометки.
             if m.start != a {
+                continue;
+            }
+            if let Some(id) = table::id_of(&m.mark) {
+                if let Some(t) = tables.and_then(|all| all.get(id)) {
+                    out.push(Unit::new(Kind::Table(Box::new(t.clone()))));
+                    after_lock = true;
+                }
                 continue;
             }
             let id = m.mark.pill_id().unwrap_or_default();
@@ -254,37 +334,35 @@ fn of_text(edit: &TextEdit) -> Vec<Unit> {
                 Mark::Strike => look.strike = true,
                 Mark::Code => look.code = true,
                 Mark::Link(url) => look.link = Some(url.clone()),
-                Mark::Color(hex) => look.color = Some(hex.to_lowercase()),
+                Mark::Color(_) => {
+                    if let Some(f) = Face::of_mark(&m.mark) {
+                        look.color = f.color.map(|c| format!("#{c:06x}"));
+                        look.font = f.font;
+                        look.size = f.size;
+                    }
+                }
                 _ => {}
             }
         }
         out.push(Unit { kind: Kind::Word(part.to_owned()), look });
     }
-    if !after_lock || out.last().is_none_or(Unit::is_lock) {
-        out.push(Unit::new(Kind::End(if after_lock { Block::Paragraph } else { blocks[line] })));
+    if !after_lock {
+        out.push(end(line));
+    } else {
+        out.push(Unit::new(Kind::End(Block::Paragraph)));
     }
     tidy(out)
 }
 
-fn to_text(units: &[Unit]) -> Text {
-    let mut text = String::new();
-    let mut marks: Vec<MarkRange> = Vec::new();
-    let mut blocks = Vec::new();
-    let mut soft = Vec::new();
-    let mut line = 0_u32;
+fn to_text(units: &[Unit], styles: &Styles) -> Text {
+    let mut draft = Draft { styles: styles.clone(), ..Draft::default() };
+    let mut pieces = Vec::new();
     let mut pills = 0;
-    for (i, u) in units.iter().enumerate() {
-        let start = text.len();
-        let mut found: Vec<Mark> = Vec::new();
+    for u in units {
+        let l = &u.look;
         match &u.kind {
-            Kind::Word(w) if w == SOFT => {
-                line += 1;
-                soft.push(line);
-                text.push('\n');
-            }
+            Kind::Word(w) if w == SOFT => pieces.push(("\n".into(), Vec::new())),
             Kind::Word(w) => {
-                text += w;
-                let l = &u.look;
                 let flags = [
                     (l.bold, Mark::Bold),
                     (l.italic, Mark::Italic),
@@ -292,47 +370,40 @@ fn to_text(units: &[Unit]) -> Text {
                     (l.strike, Mark::Strike),
                     (l.code, Mark::Code),
                 ];
-                found.extend(flags.into_iter().filter(|(on, _)| *on).map(|(_, m)| m));
+                let mut found: Vec<Mark> = flags.into_iter().filter(|(on, _)| *on).map(|(_, m)| m).collect();
                 found.extend(l.link.clone().map(Mark::Link));
-                found.extend(l.color.clone().map(Mark::Color));
+                found.extend(
+                    Face {
+                        color: l.color.as_deref().and_then(|c| shelf::ooxml::hex_color(c.trim_start_matches('#'))),
+                        font: l.font.clone(),
+                        size: l.size,
+                        align: Align::Start,
+                    }
+                    .mark(),
+                );
+                pieces.push((w.clone(), found));
             }
             Kind::Object(item) | Kind::Lock(item) => {
                 pills += 1;
-                text += &item.label;
-                // Номер в конце не даёт двум одинаковым меткам подряд слиться в одну.
                 let prefix = if u.is_lock() { LOCK } else { OBJECT };
-                marks.push(MarkRange::new(start..text.len(), Mark::Pill(format!("{prefix}{}#{pills}", item.id))));
+                pieces.push((item.label.clone(), vec![Mark::Pill(format!("{prefix}{}#{pills}", item.id))]));
+                if u.is_lock() {
+                    draft.push(Block::Paragraph, Face::default(), std::mem::take(&mut pieces));
+                }
             }
-            Kind::End(_) => {}
-        }
-        for m in found {
-            match marks.iter_mut().rev().take(12).find(|r| r.end == start && r.mark == m) {
-                Some(r) => r.end = text.len(),
-                None => marks.push(MarkRange::new(start..text.len(), m)),
-            }
-        }
-        if let Kind::End(_) | Kind::Lock(_) = u.kind {
-            let block = if let Kind::End(b) = u.kind { b } else { Block::Paragraph };
-            blocks.resize(line as usize + 1, block);
-            if i + 1 < units.len() {
-                text.push('\n');
-                line += 1;
+            Kind::Table(t) => draft.table((**t).clone()),
+            Kind::End(block) => {
+                draft.push(*block, Face { align: l.align, ..Face::default() }, std::mem::take(&mut pieces))
             }
         }
     }
-    blocks.resize(line as usize + 1, Block::Paragraph);
-    let mut edit = Text::new(TextEdit::new(text)).edit;
-    edit.set_blocks(blocks);
-    edit.set_marks(marks);
-    edit.set_soft_breaks(soft);
-    edit.clear_history();
-    Text { edit, lit: Default::default() }
+    draft.body()
 }
 
 /// Ставит новые части в документ. Курсор остаётся у того же места в тексте.
-fn put(body: &mut Text, units: &[Unit]) {
+fn put(body: &mut Text, units: &[Unit], styles: &Styles) {
     let old = &body.edit;
-    let mut new = to_text(units);
+    let mut new = to_text(units, styles);
     let (a, b) = (old.text.as_str(), new.edit.text.as_str());
     let head: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
     let rest = a.len().min(b.len()) - head;
@@ -371,10 +442,22 @@ fn string(v: &Json, path: &str) -> String {
     at(v, path).and_then(Json::as_str).unwrap_or_default().to_owned()
 }
 
+fn font_size(style: &Json) -> Option<u16> {
+    at(style, "fontSize.magnitude").and_then(Json::as_f64).map(|n| (n * 2.0).round() as u16).filter(|n| *n > 0)
+}
+
+fn font_name(style: &Json) -> Option<String> {
+    at(style, "weightedFontFamily.fontFamily")
+        .and_then(Json::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
 fn read_look(style: &Json) -> Look {
     let on = |key: &str| at(style, key).and_then(Json::as_bool).unwrap_or(false);
     let color = at(style, "foregroundColor.color.rgbColor").map(|rgb| {
-        let part = |key: &str| (rgb.get(key).and_then(Json::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let part =
+            |key: &str| (rgb.get(key).and_then(Json::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
         format!("#{:02x}{:02x}{:02x}", part("red"), part("green"), part("blue"))
     });
     Look {
@@ -382,7 +465,10 @@ fn read_look(style: &Json) -> Look {
         italic: on("italic"),
         underline: on("underline"),
         strike: on("strikethrough"),
-        code: MONO_FONTS.contains(&string(style, "weightedFontFamily.fontFamily").as_str()),
+        font: font_name(style),
+        size: font_size(style),
+        code: false,
+        align: Align::Start,
         // Ссылки на заголовки и закладки того же документа здесь остаются обычным текстом.
         link: at(style, "link.url").and_then(Json::as_str).map(str::to_owned),
         color,
@@ -414,13 +500,15 @@ fn read_object(kind: &str, v: &Json) -> (String, String) {
 fn read_block(p: &Json, lists: Option<&Json>, empty: bool) -> Block {
     if let Some(bullet) = p.get("bullet") {
         let level = int(bullet, "nestingLevel");
-        let levels = lists.and_then(|l| at(l.get(&string(bullet, "listId"))?, "listProperties.nestingLevels")?.as_array());
+        let levels =
+            lists.and_then(|l| at(l.get(&string(bullet, "listId"))?, "listProperties.nestingLevels")?.as_array());
         let glyph = levels.and_then(|l| l.get(level)?.get("glyphType")?.as_str());
         let numbered = glyph.is_some_and(|g| !matches!(g, "NONE" | "GLYPH_TYPE_UNSPECIFIED"));
         let level = level.min(u8::MAX.into()) as u8;
         return if numbered { Block::Numbered(level) } else { Block::Bullet(level) }.normalize();
     }
-    let border = |side: &str| at(p, &format!("paragraphStyle.{side}.width.magnitude")).and_then(Json::as_f64) > Some(0.0);
+    let border =
+        |side: &str| at(p, &format!("paragraphStyle.{side}.width.magnitude")).and_then(Json::as_f64) > Some(0.0);
     match string(p, "paragraphStyle.namedStyleType").as_str() {
         "TITLE" => Block::Heading(1),
         "HEADING_1" => Block::Heading(2),
@@ -435,7 +523,76 @@ fn read_block(p: &Json, lists: Option<&Json>, empty: bool) -> Block {
     }
 }
 
+fn read_paragraph(p: &Json, lists: Option<&Json>, styles: &Styles, units: &mut Vec<Unit>) {
+    let from = units.len();
+    for e in list(p, "elements") {
+        let len = int(e, "endIndex").saturating_sub(int(e, "startIndex"));
+        if let Some(run) = e.get("textRun") {
+            let content = string(run, "content");
+            let content = content.strip_suffix('\n').unwrap_or(&content);
+            if content.is_empty() {
+                continue;
+            }
+            // Предложенную правку принимают или отклоняют в Google: здесь её не трогаем.
+            let suggested = ["suggestedInsertionIds", "suggestedDeletionIds"];
+            if let Some(ids) = suggested.iter().find_map(|k| run.get(k)) {
+                let id = format!("suggestion:{ids}").replace('#', "");
+                let label = tr!("Suggestion: {}", content.replace(['\n', '\u{B}'], " "));
+                let len = content.encode_utf16().count();
+                units.push(Unit::new(Kind::Object(Item { id, label, len })));
+                continue;
+            }
+            let empty = Json::Null;
+            let look = read_look(run.get("textStyle").unwrap_or(&empty));
+            units.push(Unit { kind: Kind::Word(content.to_owned()), look });
+        } else if let Some((kind, v)) =
+            e.as_object().unwrap_or_default().iter().find(|(k, _)| k != "startIndex" && k != "endIndex")
+        {
+            let (id, label) = read_object(kind, v);
+            units.push(Unit::new(Kind::Object(Item { id: id.replace('#', ""), label, len })));
+        }
+    }
+    let block = read_block(p, lists, units.len() == from);
+
+    let base = styles.of(block);
+    for u in &mut units[from..] {
+        let l = &mut u.look;
+        l.font.take_if(|f| f.eq_ignore_ascii_case(&base.font));
+        l.size.take_if(|s| *s == base.size);
+        l.code = l.font.as_deref().is_some_and(|f| MONO_FONTS.contains(&f));
+        l.font.take_if(|f| f == MONO);
+    }
+    let align = match string(p, "paragraphStyle.alignment").as_str() {
+        "CENTER" => Align::Center,
+        "END" => Align::End,
+        "JUSTIFIED" => Align::Justify,
+        _ => Align::Start,
+    };
+    units.push(Unit { kind: Kind::End(block), look: Look { align, ..Look::default() } });
+}
+
 fn read_tab(tab: &Json, revision: &str) -> Paper {
+    let mut styles = Styles::default();
+    for s in list(tab, "documentTab.namedStyles.styles") {
+        let block = match string(s, "namedStyleType").as_str() {
+            "NORMAL_TEXT" => Block::Paragraph,
+            "TITLE" => Block::Heading(1),
+            name => {
+                let Some(level) =
+                    name.strip_prefix("HEADING_").and_then(|l| l.parse::<u8>().ok()).filter(|l| (1..=5).contains(l))
+                else {
+                    continue;
+                };
+                Block::Heading(level + 1)
+            }
+        };
+        if let Some(t) = s.get("textStyle") {
+            styles.set(block, font_name(t), font_size(t));
+            if block == Block::Paragraph {
+                styles.set(Block::Quote, font_name(t), font_size(t));
+            }
+        }
+    }
     let lists = at(tab, "documentTab.lists");
     let mut units = Vec::new();
     let mut start = 1;
@@ -447,6 +604,10 @@ fn read_tab(tab: &Json, revision: &str) -> Paper {
                 continue;
             }
             let (id, label) = if let Some(t) = element.get("table") {
+                if let Some(table) = grids::read(t, len, lists, &styles) {
+                    units.push(Unit::new(Kind::Table(Box::new(table))));
+                    continue;
+                }
                 ("table", tr!("Table {} × {}", int(t, "rows"), int(t, "columns")))
             } else if element.get("tableOfContents").is_some() {
                 ("contents", tr!("Table of contents").into())
@@ -458,38 +619,16 @@ fn read_tab(tab: &Json, revision: &str) -> Paper {
             units.push(Unit::new(Kind::Lock(Item { id: id.into(), label, len })));
             continue;
         };
-        let from = units.len();
-        for e in list(p, "elements") {
-            let len = int(e, "endIndex").saturating_sub(int(e, "startIndex"));
-            if let Some(run) = e.get("textRun") {
-                let content = string(run, "content");
-                let content = content.strip_suffix('\n').unwrap_or(&content);
-                if content.is_empty() {
-                    continue;
-                }
-                // Предложенную правку принимают или отклоняют в Google: здесь её не трогаем.
-                let suggested = ["suggestedInsertionIds", "suggestedDeletionIds"];
-                if let Some(ids) = suggested.iter().find_map(|k| run.get(k)) {
-                    let id = format!("suggestion:{ids}").replace('#', "");
-                    let label = tr!("Suggestion: {}", content.replace(['\n', '\u{B}'], " "));
-                    let len = content.encode_utf16().count();
-                    units.push(Unit::new(Kind::Object(Item { id, label, len })));
-                    continue;
-                }
-                let empty = Json::Null;
-                let look = read_look(run.get("textStyle").unwrap_or(&empty));
-                units.push(Unit { kind: Kind::Word(content.to_owned()), look });
-            } else if let Some((kind, v)) =
-                e.as_object().unwrap_or_default().iter().find(|(k, _)| k != "startIndex" && k != "endIndex")
-            {
-                let (id, label) = read_object(kind, v);
-                units.push(Unit::new(Kind::Object(Item { id: id.replace('#', ""), label, len })));
-            }
-        }
-        let block = read_block(p, lists, units.len() == from);
-        units.push(Unit::new(Kind::End(block)));
+        read_paragraph(p, lists, &styles, &mut units);
     }
-    Paper { revision: revision.to_owned(), start, units: tidy(units) }
+    // У заключительного пустого абзаца нет знака для выравнивания в TextEdit.
+    if let Some((last, before)) = units.split_last_mut()
+        && last.is_end()
+        && before.last().is_none_or(|u| u.is_end() || u.is_lock() || u.is_table())
+    {
+        last.look.align = Align::Start;
+    }
+    Paper { revision: revision.to_owned(), start, styles, units: tidy(units) }
 }
 
 /// Все вкладки, включая вложенные.
@@ -524,7 +663,7 @@ fn pairs(a: &[Unit], b: &[Unit]) -> Vec<Option<usize>> {
 fn settle(units: Vec<Unit>) -> Vec<Unit> {
     let mut out: Vec<Unit> = Vec::with_capacity(units.len() + 1);
     for u in units {
-        if u.is_lock() && out.last().is_some_and(|p| !p.is_end()) {
+        if (u.is_lock() || u.is_table()) && out.last().is_none_or(|p| !p.is_end()) {
             out.push(Unit::new(Kind::End(Block::Paragraph)));
         }
         out.push(u);
@@ -549,6 +688,9 @@ fn merge_unit(base: &Unit, ours: &Unit, theirs: &Unit) -> Unit {
         code: pick(&b.code, &o.code, &t.code),
         link: pick(&b.link, &o.link, &t.link),
         color: pick(&b.color, &o.color, &t.color),
+        font: pick(&b.font, &o.font, &t.font),
+        size: pick(&b.size, &o.size, &t.size),
+        align: pick(&b.align, &o.align, &t.align),
     };
     let kind = match (&base.kind, &ours.kind) {
         (Kind::End(b), Kind::End(o)) if b != o => ours.kind.clone(),
@@ -571,22 +713,28 @@ fn inserted(base: &[Unit], new: &[Unit], pairs: &[Option<usize>]) -> Vec<Range<u
 
 /// Сводит правки обеих сторон. Если одно место переписали оба, остаются оба варианта: текст
 /// важнее аккуратности, лишнее человек удалит сам.
-fn merge(base: &[Unit], ours: &[Unit], theirs: &[Unit]) -> Vec<Unit> {
+fn merge(base: &[Unit], ours: &[Unit], theirs: &[Unit], side: Option<Side>) -> Result<Vec<Unit>, Vec<String>> {
     let (l, r) = (pairs(base, ours), pairs(base, theirs));
     let (li, ri) = (inserted(base, ours, &l), inserted(base, theirs, &r));
     let mut out = Vec::with_capacity(theirs.len());
     for i in 0..=base.len() {
         let (mine, other) = (&ours[li[i].clone()], &theirs[ri[i].clone()]);
-        out.extend_from_slice(other);
         // Одинаковая вставка с обеих сторон это наша же правка, ответ на которую потерялся.
-        if mine != other {
+        if mine.len() == other.len() && mine.iter().zip(other).all(|(a, b)| a == b || grids::shell(a, b)) {
+            out.extend_from_slice(mine);
+        } else {
+            out.extend_from_slice(other);
             out.extend_from_slice(mine);
         }
-        if let (Some(b), Some(Some(x)), Some(Some(y))) = (base.get(i), l.get(i), r.get(i)) {
-            out.push(merge_unit(b, &ours[*x], &theirs[*y]));
+        let Some(b) = base.get(i) else { break };
+        let (mine, other) = (l[i].map(|j| &ours[j]), r[i].map(|j| &theirs[j]));
+        if let Kind::Table(t) = &b.kind {
+            out.extend(grids::combine(t, mine, other, side)?);
+        } else if let (Some(x), Some(y)) = (mine, other) {
+            out.push(merge_unit(b, x, y));
         }
     }
-    settle(out)
+    Ok(settle(out))
 }
 
 /// Приводит здешнюю версию к тому, что примет Google: возвращает на место особые элементы, которые
@@ -625,6 +773,11 @@ fn repair(base: &[Unit], new: &[Unit]) -> Vec<Unit> {
         }
         from = out.len();
     }
+    for u in &mut out {
+        if let Kind::Table(t) = &mut u.kind {
+            grids::clean(t);
+        }
+    }
     settle(out)
 }
 
@@ -639,10 +792,11 @@ fn is_refused(c: char) -> bool {
 /// совпадения между ними по кускам. Концы абзацев перед таблицами совпадают обязательно: их не удалить.
 fn strict_pairs(base: &[Unit], new: &[Unit]) -> Vec<Option<usize>> {
     let mut out = Vec::with_capacity(base.len());
+    let stop = |u: &Unit| u.is_pinned() || u.is_table();
     let (mut i, mut j) = (0, 0);
     loop {
-        let a = base[i..].iter().position(Unit::is_pinned).map_or(base.len(), |n| i + n);
-        let b = new[j..].iter().position(Unit::is_pinned).map_or(new.len(), |n| j + n);
+        let a = base[i..].iter().position(stop).map_or(base.len(), |n| i + n);
+        let b = new[j..].iter().position(stop).map_or(new.len(), |n| j + n);
         out.extend(pairs(&base[i..a], &new[j..b]).into_iter().map(|p| p.map(|p| p + j)));
         if a == base.len() || b == new.len() {
             out.resize(base.len(), None);
@@ -682,9 +836,7 @@ fn block_style(b: Block) -> Json {
     };
     let mut out = vec![("namedStyleType".to_owned(), Json::from(name))];
     let pt = |n: i64| json!({ "magnitude": n, "unit": "PT" });
-    let border = |color: &str, width: i64, padding: i64| {
-        json!({ "color": rgb(color), "width": pt(width), "padding": pt(padding), "dashStyle": "SOLID" })
-    };
+    let border = |color: &str, width: i64, padding: i64| json!({ "color": rgb(color), "width": pt(width), "padding": pt(padding), "dashStyle": "SOLID" });
     match b {
         Block::Quote => {
             out.push(("borderLeft".into(), border("#9cc4f2", 3, 12)));
@@ -722,8 +874,13 @@ fn look_fields(old: &Look, new: &Look, again: bool) -> (Fields, Fields) {
     if new.link.is_none() {
         flag("underline", old.underline || relinked, new.underline);
     }
-    if old.code != new.code || again && new.code {
-        rest.push(("weightedFontFamily", new.code.then(|| json!({ "fontFamily": MONO }))));
+    let family = |l: &Look| l.font.clone().or_else(|| l.code.then(|| MONO.to_owned()));
+    let font = family(new);
+    if family(old) != font || again && font.is_some() {
+        rest.push(("weightedFontFamily", font.map(|f| json!({ "fontFamily": f }))));
+    }
+    if old.size != new.size || again && new.size.is_some() {
+        rest.push(("fontSize", new.size.map(|s| json!({"magnitude": f64::from(s) / 2.0, "unit": "PT"}))));
     }
     let fades = new.link.is_none() || old.link.is_some() && old.color.is_some();
     if old.color != new.color && (new.color.is_some() || fades)
@@ -767,17 +924,26 @@ struct Para {
     units: Range<usize>,
     was: Option<Block>,
     block: Block,
+    align: Align,
+    previous: Option<Align>,
 }
 
 /// Правки, которые превращают `base` в `new`.
-fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
-    let found = strict_pairs(base, new);
+fn plan(base: &[Unit], new: &mut [Unit], start: usize, tab: &str) -> Option<Vec<Json>> {
+    let mut plan = Plan { tab, requests: Vec::new() };
+    let mut prepared;
+    let (base, found) = if base.iter().chain(new.iter()).any(Unit::is_table) {
+        prepared = base.to_vec();
+        let found = grids::prepare(&mut plan, &mut prepared, new, start)?;
+        (prepared.as_slice(), found)
+    } else {
+        (base, strict_pairs(base, new))
+    };
     let mut from: Vec<Option<usize>> = vec![None; new.len()];
     for (i, j) in found.iter().enumerate().filter_map(|(i, j)| Some((i, (*j)?))) {
         from[j] = Some(i);
     }
     let origin = from;
-    let mut plan = Plan { tab, requests: Vec::new() };
 
     // Текст: с конца к началу, чтобы прежние индексы оставались верны.
     let old_at = positions(base, start);
@@ -803,9 +969,25 @@ fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
             plan.add("deleteContentRange", old_at[i]..old_at[to_i], Vec::new());
         }
         if j < to_j {
-            let text = new[j..to_j].iter().map(|u| if let Kind::Word(w) = &u.kind { w.as_str() } else { "\n" }).collect();
-            plan.insert(old_at[i], text);
-            fresh.push(j..to_j);
+            let mut end = to_j;
+            // insertTable сам создаёт перевод строки перед таблицей.
+            while end > j {
+                let table = new[j..end].iter().rposition(Unit::is_table).map(|k| j + k);
+                let first = table.map_or(j, |k| k + 1);
+                if first < end {
+                    let text = new[first..end]
+                        .iter()
+                        .map(|u| if let Kind::Word(w) = &u.kind { w.as_str() } else { "\n" })
+                        .collect();
+                    plan.insert(old_at[i], text);
+                    fresh.push(first..end);
+                }
+                let Some(k) = table else { break };
+                if let Kind::Table(t) = &new[k].kind {
+                    grids::insert(&mut plan, t, old_at[i]);
+                }
+                end = k - 1;
+            }
         }
         // Совпавшие части пропускаем.
         while i > 0 && j > 0 && origin[j - 1] == Some(i - 1) {
@@ -820,10 +1002,10 @@ fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
     for (j, u) in new.iter().enumerate() {
         match u.kind {
             Kind::End(block) => {
-                paras.push(Para { units: first..j + 1, was: None, block });
+                paras.push(Para { units: first..j + 1, was: None, block, align: u.look.align, previous: None });
                 first = j + 1;
             }
-            Kind::Lock(_) => first = j + 1,
+            Kind::Lock(_) | Kind::Table(_) => first = j + 1,
             _ => {}
         }
     }
@@ -833,9 +1015,10 @@ fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
         if let Some(o) = origin[p.units.end - 1]
             && let Kind::End(b) = base[o].kind
         {
-            inherited = (!merged[o]).then_some(b);
+            inherited = (!merged[o]).then_some((b, base[o].look.align));
         }
-        p.was = inherited;
+        p.was = inherited.map(|v| v.0);
+        p.previous = inherited.map(|v| v.1);
     }
 
     // Стили абзацев. Соседние с одинаковой правкой идут одним запросом.
@@ -871,9 +1054,26 @@ fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
         plan.add("createParagraphBullets", range.start..range.end + tabs, vec![("bulletPreset", preset.into())]);
     }
 
+    // Простое выравнивание не меняет ни отступы списка, ни именованный стиль.
+    for p in &paras {
+        if p.previous != Some(p.align) || p.was != Some(p.block) && p.align != Align::Start {
+            let alignment = match p.align {
+                Align::Start => "START",
+                Align::Center => "CENTER",
+                Align::End => "END",
+                Align::Justify => "JUSTIFIED",
+            };
+            plan.add(
+                "updateParagraphStyle",
+                at[p.units.start]..at[p.units.end],
+                vec![("paragraphStyle", json!({"alignment":alignment})), ("fields", "alignment".into())],
+            );
+        }
+    }
+
     // Оформление текста. Вставленный перенял его у соседей, поэтому сначала всё сбрасываем.
-    const ALL: [&str; 7] =
-        ["bold", "italic", "underline", "strikethrough", "foregroundColor", "weightedFontFamily", "link"];
+    const ALL: [&str; 8] =
+        ["bold", "italic", "underline", "strikethrough", "foregroundColor", "weightedFontFamily", "fontSize", "link"];
     for r in fresh.into_iter().rev().filter(|r| new[r.clone()].iter().any(|u| !u.is_end())) {
         plan.style(at[r.start]..at[r.end], &ALL.map(|f| (f, None)).to_vec());
     }
@@ -921,7 +1121,7 @@ fn plan(base: &[Unit], new: &[Unit], start: usize, tab: &str) -> Vec<Json> {
             plan.style(r, &fields);
         }
     }
-    plan.requests
+    Some(plan.requests)
 }
 
 impl Cloud<Text> for Paper {
@@ -932,7 +1132,17 @@ impl Cloud<Text> for Paper {
         let mut out: Vec<Json> = Vec::new();
         let mut run: Option<(String, &Look)> = None;
         let look = |l: &Look| {
-            json!([l.bold, l.italic, l.underline, l.strike, l.code, l.link.clone(), l.color.clone()])
+            json!([
+                l.bold,
+                l.italic,
+                l.underline,
+                l.strike,
+                l.code,
+                l.link.clone(),
+                l.color.clone(),
+                l.font.clone(),
+                l.size.map(i64::from)
+            ])
         };
         let word = |(text, l): (String, &Look)| {
             if *l == Look::default() { Json::from(text) } else { json!([text, look(l)]) }
@@ -948,13 +1158,14 @@ impl Cloud<Text> for Paper {
             let item = |i: &Item| json!([i.id.clone(), i.label.clone(), i.len as i64]);
             match &u.kind {
                 Kind::Word(w) => run = Some((w.clone(), &u.look)),
-                Kind::End(b) => out.push(json!({ "end": block_name(*b) })),
+                Kind::End(b) => out.push(json!({ "end": [block_name(*b), u.look.align.name()] })),
+                Kind::Table(t) => out.push(json!({ "table": t.save() })),
                 Kind::Object(i) => out.push(json!({ "object": item(i) })),
                 Kind::Lock(i) => out.push(json!({ "lock": item(i) })),
             }
         }
         out.extend(run.map(word));
-        json!({ "revision": self.revision.clone(), "start": self.start as i64, "units": out })
+        json!({ "revision": self.revision.clone(), "start": self.start as i64, "styles":self.styles.save(), "units": out })
     }
 
     fn load(v: &Json) -> Option<Self> {
@@ -963,7 +1174,9 @@ impl Cloud<Text> for Paper {
             if let Some(text) = u.as_str() {
                 units.push(Unit::new(Kind::Word(text.to_owned())));
             } else if let Some([text, look]) = u.as_array() {
-                let [bold, italic, underline, strike, code, link, color] = look.as_array()? else { return None };
+                let [bold, italic, underline, strike, code, link, color, extra @ ..] = look.as_array()? else {
+                    return None;
+                };
                 let look = Look {
                     bold: bold.as_bool()?,
                     italic: italic.as_bool()?,
@@ -972,6 +1185,9 @@ impl Cloud<Text> for Paper {
                     code: code.as_bool()?,
                     link: link.as_str().map(str::to_owned),
                     color: color.as_str().map(str::to_owned),
+                    font: extra.first().and_then(Json::as_str).map(str::to_owned),
+                    size: extra.get(1).and_then(Json::as_u64).and_then(|n| n.try_into().ok()),
+                    align: Align::Start,
                 };
                 units.push(Unit { kind: Kind::Word(text.as_str()?.to_owned()), look });
             } else {
@@ -981,7 +1197,15 @@ impl Cloud<Text> for Paper {
                     let len = len.as_f64()? as usize;
                     Some(Item { id: id.as_str()?.to_owned(), label: label.as_str()?.to_owned(), len })
                 };
+                if kind == "end"
+                    && let Some([b, a]) = v.as_array()
+                {
+                    let look = Look { align: Align::parse(a.as_str()?)?, ..Look::default() };
+                    units.push(Unit { kind: Kind::End(parse_block(b.as_str()?)?), look });
+                    continue;
+                }
                 units.push(Unit::new(match kind.as_str() {
+                    "table" => Kind::Table(Box::new(Table::load(v)?)),
                     "end" => Kind::End(parse_block(v.as_str()?)?),
                     "object" => Kind::Object(item()?),
                     "lock" => Kind::Lock(item()?),
@@ -989,7 +1213,12 @@ impl Cloud<Text> for Paper {
                 }));
             }
         }
-        Some(Self { revision: v.get("revision")?.as_str()?.to_owned(), start: int(v, "start"), units: tidy(units) })
+        Some(Self {
+            revision: v.get("revision")?.as_str()?.to_owned(),
+            start: int(v, "start"),
+            styles: v.get("styles").and_then(Styles::load).unwrap_or_default(),
+            units: tidy(units),
+        })
     }
 
     fn url(file: &str, tab: &str) -> String {
@@ -997,7 +1226,8 @@ impl Cloud<Text> for Paper {
     }
 
     fn create(api: &Api, title: &str) -> Result<String, ApiError> {
-        let made = api.post(&format!("{}/v1/documents?fields=documentId", api.hosts.docs), &json!({ "title": title }))?;
+        let made =
+            api.post(&format!("{}/v1/documents?fields=documentId", api.hosts.docs), &json!({ "title": title }))?;
         Ok(string(&made, "documentId"))
     }
 
@@ -1011,7 +1241,8 @@ impl Cloud<Text> for Paper {
             .map(|t| {
                 let state = read_tab(t, &revision);
                 let pinned = state.units.iter().any(Unit::is_pinned);
-                let note = tr!("Tables, images and other special items appear as labels. Change them in Google Docs.");
+                let note =
+                    tr!("Complex tables, images and other special items appear as labels. Change them in Google Docs.");
                 Tab {
                     id: string(t, "tabProperties.tabId"),
                     title: string(t, "tabProperties.title"),
@@ -1033,50 +1264,79 @@ impl Cloud<Text> for Paper {
     }
 
     fn push(&self, api: &Api, file: &str, requests: Vec<Json>) -> Result<(), ApiError> {
+        // Пустой пакет — локальный отказ в edits. До сети он не доходит.
+        if requests.is_empty() {
+            return Err(ApiError::Refused(
+                tr!("Change this table’s structure in Google Docs to keep its formatting.").into(),
+            ));
+        }
         let mut body = vec![("requests".to_owned(), Json::Array(requests))];
-        // Чужие правки, сделанные за время отправки, Google сведёт с нашими сам.
+        // Смена структуры таблицы по устаревшим индексам могла бы затереть чужие ячейки.
         if !self.revision.is_empty() {
-            body.push(("writeControl".into(), json!({ "targetRevisionId": self.revision.clone() })));
+            body.push(("writeControl".into(), json!({ "requiredRevisionId": self.revision.clone() })));
         }
         let url = format!("{}/v1/documents/{}:batchUpdate?fields=documentId", api.hosts.docs, escape(file));
         api.post(&url, &Json::Object(body)).map(|_| ())
     }
 
     fn body(&self) -> Text {
-        to_text(&self.units)
+        to_text(&self.units, &self.styles)
     }
 
     fn is_busy(body: &Text) -> bool {
         body.edit.is_composing()
+            || body
+                .active_cell()
+                .and_then(|(id, at)| body.tables.get(id)?.cell(at))
+                .is_some_and(|c| c.edit.is_composing())
     }
 
-    fn merge(&self, remote: &Self, body: &mut Text, _: Option<Side>) -> Result<(), Vec<String>> {
-        if self.units == remote.units {
+    fn merge(&self, remote: &Self, body: &mut Text, side: Option<Side>) -> Result<(), Vec<String>> {
+        if self.units == remote.units && self.styles == remote.styles && !body.old {
             return Ok(());
         }
-        let ours = of_text(&body.edit);
-        let merged = of_text(&to_text(&merge(&self.units, &ours, &remote.units)).edit);
+        let ours = of_text(body);
+        // Прежний редактор не видел шрифтов и содержимого таблиц. Пока человек ничего
+        // не менял, берём актуальный документ целиком. При одновременной правке старой
+        // копии и оригинала не угадываем, к какому из новых фрагментов относится правка.
+        if body.old && self.units != remote.units {
+            if repair(&self.units, &ours) == self.units || side == Some(Side::Google) {
+                put(body, &remote.units, &remote.styles);
+                return Ok(());
+            }
+            if side.is_none() {
+                return Err(vec![Self::PRODUCT.to_owned()]);
+            }
+        }
+        let merged = merge(&self.units, &ours, &remote.units, side)?;
         // Без изменений документ не трогаем: вместе с ним пропала бы история отмены.
-        if merged != ours {
-            put(body, &merged);
+        if merged != ours || body.old || self.styles != remote.styles {
+            put(body, &merged, &remote.styles);
         }
         Ok(())
     }
 
     fn edits(&self, tab: &str, body: &mut Text, put_back: &mut bool) -> Option<Edits<Self>> {
-        let ours = of_text(&body.edit);
-        let whole = repair(&self.units, &ours);
-        let shown = to_text(&whole).edit;
+        let mut ours = of_text(body);
+        if body.styles != self.styles {
+            rebase(&mut ours, &body.styles, &self.styles);
+        }
+        let mut whole = repair(&self.units, &ours);
+        let shown = to_text(&whole, &self.styles);
         // Текст сравниваем отдельно: метка таблицы могла оказаться в одной строке с соседним абзацем.
-        if shown.text != body.edit.text || of_text(&shown) != ours {
+        if body.styles != self.styles || shown.edit.text != body.edit.text || of_text(&shown) != ours {
             let pinned = |units: &[Unit]| units.iter().filter(|u| u.is_pinned()).count();
             *put_back = pinned(&whole) > pinned(&ours);
-            put(body, &whole);
+            put(body, &whole, &self.styles);
         }
         if whole == self.units {
             return None;
         }
-        let requests = plan(&self.units, &whole, self.start, tab);
+        let Some(requests) = plan(&self.units, &mut whole, self.start, tab) else {
+            // None означало бы, что версия уже синхронизирована. Оставляем правки в редакторе
+            // и сообщаем об отказе тем же путём, что и при отказе Google.
+            return Some(Edits { requests: Vec::new(), after: self.clone(), shape: None });
+        };
         let after = Self { units: whole, ..self.clone() };
         (!requests.is_empty()).then_some(Edits { requests, after, shape: None })
     }
@@ -1104,7 +1364,9 @@ mod tests {
         }
 
         fn pull(&mut self) -> bool {
-            let Some(state) = Paper::pull(&self.api, &self.file, "t.0", &self.base).unwrap().state else { return false };
+            let Some(state) = Paper::pull(&self.api, &self.file, "t.0", &self.base).unwrap().state else {
+                return false;
+            };
             self.base.merge(&state, &mut self.text, None).unwrap();
             self.base = state;
             true
@@ -1114,7 +1376,7 @@ mod tests {
             let Some(e) = self.base.edits("t.0", &mut self.text, &mut false) else { return Vec::new() };
             let sent = e.requests.clone();
             if let Err(e) = self.base.push(&self.api, &self.file, e.requests) {
-                panic!("{e:?}\nбыло: {:?}\nстало: {:?}", self.base.units, of_text(&self.text.edit));
+                panic!("{e:?}\nбыло: {:?}\nстало: {:?}", self.base.units, of_text(&self.text));
             }
             self.base = e.after;
             sent
@@ -1176,7 +1438,11 @@ mod tests {
         let (_google, mut s) = sample();
         shelf::lang::in_russian(|| {
             assert!(s.pull());
-            assert!(s.text.edit.text.contains("Изображение Paint") && s.text.edit.text.contains("\nТаблица 2 × 3\n"), "{}", s.text.edit.text);
+            assert!(
+                s.text.edit.text.contains("Изображение Paint") && s.text.edit.text.contains("\nТаблица 2 × 3\n"),
+                "{}",
+                s.text.edit.text
+            );
             assert_eq!(s.push(), Vec::<Json>::new());
         });
         assert!(s.pull() && s.text.edit.text.contains("Image Paint"));
@@ -1275,17 +1541,288 @@ mod tests {
             let file = Paper::create(&api, &d.title).unwrap();
             let mut s = Sync::open(google.port, &file);
             s.text = Text::load(&d.save()).unwrap();
-            let want = of_text(&s.text.edit);
+            let want = of_text(&s.text);
             assert!(s.push().len() < 200);
             s.round();
-            assert_eq!(of_text(&s.text.edit), want, "{}", d.title);
+            assert_eq!(of_text(&s.text), want, "{}", d.title);
             assert_eq!(Sync::open(google.port, &file).base.units, want, "{}", d.title);
         }
     }
 
     #[test]
+    fn fonts_sizes_and_alignment_round_trip_without_resetting_lists() {
+        let (google, mut s) = sample();
+        s.select("walls");
+        face::change(&mut s.text.edit, |f| {
+            f.font = Some("Georgia".into());
+            f.color = Some(0x3377cc);
+            f.size = Some(27);
+        });
+        face::set_align(&mut s.text.edit, Align::Justify);
+        let sent = s.push();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(string(&sent[0], "updateParagraphStyle.fields"), "alignment");
+        assert_eq!(at(&sent[1], "updateTextStyle.textStyle.fontSize.magnitude").and_then(Json::as_f64), Some(13.5));
+        s.round();
+        let remote = Sync::open(google.port, "brief");
+        assert_eq!(remote.base.units, s.base.units);
+        assert_eq!(Paper::load(&parse_owned(&s.base.save().to_string()).unwrap()), Some(s.base.clone()));
+        s.select("walls");
+        face::change(&mut s.text.edit, |f| *f = Face::default());
+        face::set_align(&mut s.text.edit, Align::Start);
+        s.round();
+    }
+
+    fn with_table(s: &mut Sync) {
+        s.select("Next steps");
+        let mut t = table::of_plain(&[vec!["one 💡".into(), "two".into()], vec!["три\nчетыре".into(), String::new()]]);
+        t.lined = false;
+        t.widths = vec![95.5, 200.0];
+        t.rows[0][0].fill = Some(0x99ffcc);
+        t.rows[1][1].face = Face { font: Some("Georgia".into()), size: Some(25), align: Align::End, ..Face::default() };
+        let e = &mut t.rows[0][1].edit;
+        e.set_selection(0, 3);
+        face::set_align(e, Align::Center);
+        face::change(e, |f| {
+            f.font = Some("Georgia".into());
+            f.size = Some(30)
+        });
+        e.toggle_mark(Mark::Bold);
+        s.text.insert_table(t);
+        let made = s.push();
+        assert!(made.iter().any(|r| r.get("insertTable").is_some()));
+        assert!(!made.iter().any(|r| r.get("insertText").is_some()));
+        s.round();
+    }
+
+    #[test]
+    fn tables_insert_edit_resize_delete_and_save() {
+        let (google, mut s) = sample();
+        with_table(&mut s);
+        assert_eq!(s.text.anchors().len(), 1);
+        assert_eq!(Paper::load(&parse_owned(&s.base.save().to_string()).unwrap()), Some(s.base.clone()));
+        // Эти свойства существуют только в Google. В редакторе им нет соответствия.
+        change(&google, |f| {
+            let Some(Thing::Cell(style)) = f.items.iter_mut().find(|i| matches!(i, Thing::Cell(_))) else { panic!() };
+            style.insert("paddingLeft".into(), json!({"magnitude":17,"unit":"PT"}));
+            style.insert("borderLeft".into(), json!({"color":{"color":{"rgbColor":{"red":0.5}}}}));
+        });
+        let mut s = Sync::open(google.port, "brief");
+        let id = s.text.anchors()[0].1;
+        let t = s.text.tables.get(id).unwrap();
+        assert_eq!(t.rows[0][0].edit.text, "one 💡");
+        assert_eq!(t.rows[0][0].fill, Some(0x99ffcc));
+        assert_eq!(t.rows[1][1].face.size, Some(25));
+        assert_eq!(t.widths, [95.5, 200.]);
+        let id = s
+            .text
+            .change_table(id, |t| {
+                t.rows[1][0].edit.set_caret(0);
+                t.rows[1][0].edit.insert("five ");
+            })
+            .unwrap();
+        let sent = s.push();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(string(&sent[0], "insertText.text"), "five ");
+        s.round();
+        let id = s
+            .text
+            .change_table(id, |t| {
+                t.insert_column(1, 0);
+                t.insert_row(1, 0);
+            })
+            .unwrap();
+        let sent = s.push();
+        assert!(sent.iter().any(|r| r.get("insertTableRow").is_some()));
+        assert!(sent.iter().any(|r| r.get("insertTableColumn").is_some()));
+        assert!(!sent.iter().any(|r| r.get("deleteContentRange").is_some() || r.get("insertTable").is_some()));
+        s.round();
+        let id = s
+            .text
+            .change_table(id, |t| {
+                t.remove_rows(1..2);
+                t.remove_columns(1..2);
+            })
+            .unwrap();
+        let sent = s.push();
+        assert!(sent.iter().any(|r| r.get("deleteTableRow").is_some()));
+        assert!(sent.iter().any(|r| r.get("deleteTableColumn").is_some()));
+        s.round();
+        change(&google, |f| {
+            let Some(Thing::Cell(style)) = f.items.iter().find(|i| matches!(i, Thing::Cell(_))) else { panic!() };
+            assert_eq!(int(&style["paddingLeft"], "magnitude"), 17);
+            assert_eq!(at(&style["borderLeft"], "color.color.rgbColor.red").and_then(Json::as_f64), Some(0.5));
+        });
+        s.text.remove_table(id);
+        s.round();
+        assert!(Sync::open(google.port, "brief").text.anchors().is_empty());
+    }
+
+    #[test]
+    fn simultaneous_edits_in_different_cells_are_combined() {
+        let (google, mut a) = sample();
+        with_table(&mut a);
+        let mut b = Sync::open(google.port, "brief");
+        a.text.change_table(a.text.anchors()[0].1, |t| t.rows[0][0].edit.insert("first "));
+        b.text.change_table(b.text.anchors()[0].1, |t| t.rows[0][1].edit.insert("second "));
+        a.round();
+        b.round();
+        a.round();
+        let text = a.text.plain();
+        assert!(text.contains("first ") && text.contains("second "), "{text}");
+        assert_eq!(a.base, b.base);
+        a.text.change_table(a.text.anchors()[0].1, |t| t.insert_row(1, 0));
+        b.text.change_table(b.text.anchors()[0].1, |t| t.rows[0][1].edit.insert("third "));
+        b.round();
+        assert!(a.base.merge(&b.base, &mut a.text, None).is_err());
+        a.base.merge(&b.base, &mut a.text, Some(Side::Google)).unwrap();
+        assert_eq!(a.text.plain(), b.text.plain());
+    }
+
+    #[test]
+    fn tables_at_the_start_and_next_to_each_other() {
+        let google = fake_google::start(0);
+        let file = Paper::create(&Api::local(google.port), "Tables").unwrap();
+        let mut s = Sync::open(google.port, &file);
+        let mut d = Draft::default();
+        let mut t = Table::new(2, 2);
+        t.rows[0][0].span = (1, 2);
+        t.rows[0][1].span = (0, 0);
+        t.rows[0][0].edit.insert("combined");
+        d.table(t);
+        d.table(table::of_plain(&[vec!["next".into()]]));
+        s.text = d.body();
+        s.push();
+        s.round();
+        let mut remote = Sync::open(google.port, &file);
+        assert_eq!(remote.text.anchors().len(), 2);
+        remote.text.change_table(remote.text.anchors()[0].1, |t| t.rows[1][1].edit.insert("last"));
+        remote.round();
+        s.round();
+        assert!(s.text.plain().contains("last"));
+    }
+
+    #[test]
+    fn editing_a_cell_between_insert_and_fill_cannot_be_overwritten() {
+        let google = fake_google::start(0);
+        let file = Paper::create(&Api::local(google.port), "Tables").unwrap();
+        let mut s = Sync::open(google.port, &file);
+        s.text.insert_table(table::of_plain(&[vec!["first".into(), String::new()]]));
+        s.push();
+        s.pull();
+        let pending = s.base.edits("t.0", &mut s.text, &mut false).unwrap();
+        let mut b = Sync::open(google.port, &file);
+        b.text.change_table(b.text.anchors()[0].1, |t| t.rows[0][1].edit.insert("second"));
+        b.round();
+        assert!(matches!(s.base.push(&s.api, &file, pending.requests), Err(ApiError::Refused(_))));
+        s.round();
+        b.round();
+        assert_eq!(s.base, b.base);
+        assert!(b.text.plain().contains("first\nsecond"));
+    }
+
+    #[test]
+    fn an_ambiguous_or_merged_resize_fails_locally_without_touching_the_document() {
+        let google = fake_google::start(0);
+        let file = Paper::create(&Api::local(google.port), "Tables").unwrap();
+        for merged in [false, true] {
+            let mut s = Sync::open(google.port, &file);
+            let mut t = Table::new(2, 2);
+            if merged {
+                t.rows[0][0].span = (1, 2);
+                t.rows[0][1].span = (0, 0);
+            }
+            s.text.insert_table(t);
+            s.push();
+            s.round();
+            // После перезапуска одинаковые пустые строки без идентификаторов неразличимы.
+            s.text = Text::load(&s.text.save()).unwrap();
+            let id = s.text.anchors()[0].1;
+            s.text.change_table(id, |t| t.insert_row(1, 0));
+            let e = s.base.edits("t.0", &mut s.text, &mut false).unwrap();
+            assert!(e.requests.is_empty());
+            assert!(matches!(s.base.push(&s.api, &file, e.requests), Err(ApiError::Refused(_))));
+            assert_eq!(s.base, Sync::open(google.port, &file).base);
+            assert_eq!(s.text.tables.get(s.text.anchors()[0].1).unwrap().rows.len(), 3);
+            s.text.remove_table(s.text.anchors()[0].1);
+            s.round();
+        }
+    }
+
+    #[test]
+    fn named_styles_do_not_turn_into_explicit_overrides() {
+        let style = json!({"weightedFontFamily":{"fontFamily":"Georgia"},"fontSize":{"unit":"PT","magnitude":13.5}});
+        let p = json!({"paragraphStyle":{"alignment":"CENTER"}, "elements":[{"textRun":{"content":"body\n", "textStyle":style.clone()}}]});
+        let tab = json!({"documentTab":{
+            "namedStyles":{"styles":[{"namedStyleType":"NORMAL_TEXT", "textStyle":style}]},
+            "body":{"content":[{"paragraph":p}]}
+        }});
+        let paper = read_tab(&tab, "r1");
+        let mut body = paper.body();
+        assert_eq!(body.styles.of(Block::Paragraph).font, "Georgia");
+        assert_eq!(body.styles.of(Block::Paragraph).size, 27);
+        assert_eq!(face::face_at(&body.edit, 0), Face { align: Align::Center, ..Face::default() });
+        assert!(paper.edits("t.0", &mut body, &mut false).is_none());
+        // В другом документе обычный шрифт иной: на этот раз его нужно записать явно.
+        let google = fake_google::start(0);
+        let file = Paper::create(&Api::local(google.port), "Fonts").unwrap();
+        let mut s = Sync::open(google.port, &file);
+        s.text = body;
+        s.round();
+        let remote = Sync::open(google.port, &file);
+        let face = face::face_at(&remote.text.edit, 0);
+        assert_eq!(face.font.as_deref(), Some("Georgia"));
+        assert_eq!(face.size, Some(27));
+        assert_eq!(face.align, Align::Center);
+    }
+
+    #[test]
+    fn previous_save_with_a_table_label_cannot_overwrite_new_cells() {
+        let base = Paper::load(&json!({"revision":"r1", "start":1, "units":[
+            ["one",[true,false,false,false,false,null,null]], {"end":"paragraph"},
+            {"lock":["table","Table 1 × 1",9]}, {"end":"paragraph"}
+        ]}))
+        .unwrap();
+        let mut remote = base.clone();
+        remote.units[2] = Unit::new(Kind::Table(Box::new(table::of_plain(&[vec!["cell".into()]]))));
+        remote.units[0].look.font = Some("Georgia".into());
+        let mut body = base.body();
+        body.old = true;
+        base.merge(&remote, &mut body, None).unwrap();
+        assert!(!body.old);
+        assert!(body.plain().contains("cell"));
+        assert!(remote.edits("t.0", &mut body, &mut false).is_none());
+        let mut changed = base.body();
+        changed.old = true;
+        changed.edit.set_caret(0);
+        changed.edit.insert("edited ");
+        assert!(base.merge(&remote, &mut changed, None).is_err());
+        assert!(changed.plain().starts_with("edited "));
+        base.merge(&remote, &mut changed, Some(Side::Mine)).unwrap();
+        assert!(changed.plain().starts_with("edited ") && changed.plain().contains("cell"));
+    }
+
+    #[test]
+    fn lost_response_after_insert_table_does_not_duplicate_the_table() {
+        let google = fake_google::start(0);
+        let file = Paper::create(&Api::local(google.port), "Tables").unwrap();
+        let mut s = Sync::open(google.port, &file);
+        s.text.insert_table(table::of_plain(&[vec!["text".into()]]));
+        let old = s.base.clone();
+        s.push();
+        s.base = old;
+        s.round();
+        let remote = Sync::open(google.port, &file);
+        assert_eq!(remote.text.anchors().len(), 1);
+        assert_eq!(remote.text.plain().matches("text").count(), 1);
+    }
+
+    #[test]
     fn composed_characters_stay_whole() {
-        assert_eq!(words("да-нет e\u{301}x 👩‍👩‍👧👍🏽 🇫🇮🇸🇪"), ["да", "-", "нет", " ", "e\u{301}", "x", " ", "👩‍👩‍👧", "👍🏽", " ", "🇫🇮", "🇸🇪"]);
+        assert_eq!(
+            words("да-нет e\u{301}x 👩‍👩‍👧👍🏽 🇫🇮🇸🇪"),
+            ["да", "-", "нет", " ", "e\u{301}", "x", " ", "👩‍👩‍👧", "👍🏽", " ", "🇫🇮", "🇸🇪"]
+        );
     }
 
     /// Двое правят документ наугад, и каждая отправка проходит строгую проверку сервера.
@@ -1322,7 +1859,9 @@ mod tests {
                             5 => e.toggle_mark(Mark::Bold),
                             6 => e.set_color(Some("#c9342b")),
                             7 => e.set_link(Some("https://a.example")),
-                            8 => e.toggle_block([Block::Quote, Block::Code, Block::Heading(1 + next(6) as u8)][next(3)]),
+                            8 => {
+                                e.toggle_block([Block::Quote, Block::Code, Block::Heading(1 + next(6) as u8)][next(3)])
+                            }
                             9 => e.toggle_block([Block::Bullet(0), Block::Numbered(1), Block::Bullet(2)][next(3)]),
                             10 => e.insert(""),
                             _ => e.undo(),
