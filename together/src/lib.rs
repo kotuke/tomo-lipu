@@ -165,6 +165,10 @@ impl Shell for App {
     const NOUN: &'static str = "Document";
     const NEW_DOC: &'static str = "New Document";
 
+    fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        matches!(&**self.library.doc(), Any::Sheet(_)) && leko::key(self, ev, tx)
+    }
+
     fn theme() -> Theme {
         let c = Color::srgb(0x333333);
         Theme { accent: c, selected: c, pressed: c, pressed_ink: c }
@@ -203,10 +207,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
 }
 
-fn key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    matches!(&**s.library.doc(), Any::Sheet(_)) && leko::key(s, ev, tx)
-}
-
 fn app() -> App {
     let docs = vec![
         Doc::new("sheet", "Sheet", 0, Any::Sheet(leko::Book::default())),
@@ -220,7 +220,7 @@ struct Ui(Runtime<App>);
 
 impl Ui {
     fn new() -> Self {
-        let mut ui = Self(shelf::window(app, view, Some(key)).headless_runtime((1180.0, 696.0), Env::default()));
+        let mut ui = Self(shelf::window(app, view).headless_runtime((1180.0, 696.0), Env::default()));
         ui.settle();
         ui
     }

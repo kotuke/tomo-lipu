@@ -1,7 +1,7 @@
 //! Leko: таблицы на Rust и Rune.
 
 use leko::{Book, Editor, Host, samples};
-use rune::{Color, Tx};
+use rune::{Color, KeyEvent, Tx};
 use shelf::ui::Theme;
 use shelf::{Library, Shell, library_folder};
 
@@ -52,6 +52,10 @@ impl Shell for App {
     const NOUN: &'static str = "Sheet";
     const NEW_DOC: &'static str = "New Sheet";
 
+    fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        leko::key(self, ev, tx)
+    }
+
     fn theme() -> Theme {
         Theme {
             accent: Color::srgb(0x3F9B56),
@@ -87,7 +91,7 @@ impl Shell for App {
 }
 
 fn window() -> rune::App<App> {
-    shelf::window(App::default, leko::view, Some(leko::key))
+    shelf::window(App::default, leko::view)
 }
 
 fn main() {

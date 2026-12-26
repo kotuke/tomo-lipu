@@ -77,7 +77,7 @@ impl Shell for App {
 }
 
 fn window() -> rune::App<App> {
-    shelf::window(App::default, nimi::view, None)
+    shelf::window(App::default, nimi::view)
 }
 
 fn main() {
