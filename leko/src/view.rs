@@ -47,15 +47,16 @@ pub(crate) fn cell_font(bold: bool, italic: bool) -> TextStyle {
 }
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
+    let compact = ui::toolbar_width(s, cx) < 600.0;
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
     let main = col()
         .key("sheet-editor")
-        .child(toolbar(s, cx))
+        .child(toolbar(s, cx, compact))
         .children(find::bar(s))
         .child(formula_bar::<H>(s.sight()))
         .child(grid(s))
         .child(tabs::<H>(s.sight()));
-    ui::frame(s, cx, main, menu(s))
+    ui::frame(s, cx, main, menu(s, compact))
 }
 
 fn icon_button<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action<H>) -> El {
@@ -68,15 +69,32 @@ fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
 
 // --- Панель инструментов и строка формул ----------------------------------------------------------
 
-fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
+fn toolbar<H: Host>(s: &H, cx: &Cx<H>, compact: bool) -> El {
     let bar = ui::toolbar(s, cx);
     let corner = s.corner();
     let s = s.sight();
     let st = s.sheet().style(s.anchor);
+    let bar = bar.child(dropdown("menu-format", "Number Format", st.format.name(), open_menu::<H>(Menu::Format))).child(gap());
+    let bar = if compact { bar } else { style_buttons::<H>(bar, s, false).child(gap()) };
+    bar.child(icon_button("menu-cells", "Cell Layout", &ic::BORDER_ALL, false, |s: &mut H, tx| {
+        s.desk().commit(tx);
+        s.desk().menu = Some(Menu::Cells);
+    }))
+    .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
+    .child(icon_button("menu-lines", "Rows and Columns", &ic::TABLE_PLUS, false, |s: &mut H, _| s.desk().menu = Some(Menu::Lines)))
+    .child(icon_button("menu-data", "Sort and Filter", &ic::FILTER, !s.sheet().layout().hidden.is_empty(), |s: &mut H, tx| {
+        s.desk().commit(tx);
+        s.desk().menu = Some(Menu::Data);
+    }))
+    .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
+    .children(corner)
+}
+
+/// В узком окне те же кнопки доступны в меню оформления ячеек.
+fn style_buttons<H: Host>(bar: El, s: Sight, compact: bool) -> El {
+    let st = s.sheet().style(s.anchor);
     let align = s.sheet().align(s.anchor);
-    bar.child(dropdown("menu-format", "Number Format", st.format.name(), open_menu::<H>(Menu::Format)))
-        .child(gap())
-        .child(icon_button("bold", "Bold", &ic::BOLD, st.bold, |s: &mut H, tx| s.desk().toggle_bold(tx)))
+    bar.child(icon_button("bold", "Bold", &ic::BOLD, st.bold, |s: &mut H, tx| s.desk().toggle_bold(tx)))
         .child(icon_button("italic", "Italic", &ic::ITALIC, st.italic, |s: &mut H, tx| s.desk().toggle_italic(tx)))
         .child(swatch_button("menu-color", "Text Color", &ic::LETTER_A, st.color.map_or(ink(), Color::srgb), open_menu::<H>(Menu::Color)))
         .child(swatch_button(
@@ -86,7 +104,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
             Color::srgb(st.fill.unwrap_or(0xE4E4E7)),
             open_menu::<H>(Menu::Fill),
         ))
-        .child(gap())
+        .children((!compact).then(gap))
         .child(icon_button("align-left", "Align Left", &ic::ALIGN_LEFT, align == HAlign::Left, |s: &mut H, tx| {
             s.desk().set_align(HAlign::Left, tx);
         }))
@@ -96,19 +114,6 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
         .child(icon_button("align-right", "Align Right", &ic::ALIGN_RIGHT, align == HAlign::Right, |s: &mut H, tx| {
             s.desk().set_align(HAlign::Right, tx);
         }))
-        .child(gap())
-        .child(icon_button("menu-cells", "Cell Layout", &ic::BORDER_ALL, false, |s: &mut H, tx| {
-            s.desk().commit(tx);
-            s.desk().menu = Some(Menu::Cells);
-        }))
-        .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
-        .child(icon_button("menu-lines", "Rows and Columns", &ic::TABLE_PLUS, false, |s: &mut H, _| s.desk().menu = Some(Menu::Lines)))
-        .child(icon_button("menu-data", "Sort and Filter", &ic::FILTER, !s.sheet().layout().hidden.is_empty(), |s: &mut H, tx| {
-            s.desk().commit(tx);
-            s.desk().menu = Some(Menu::Data);
-        }))
-        .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
-        .children(corner)
 }
 
 fn formula_bar<H: Host>(s: Sight) -> El {
@@ -810,7 +815,7 @@ fn cells_menu<H: Host>(s: &mut H, at: PointerPress, tx: &mut Tx) {
 
 // --- Меню -----------------------------------------------------------------------------------------
 
-fn menu<H: Host>(s: &H) -> Option<El> {
+fn menu<H: Host>(s: &H, compact: bool) -> Option<El> {
     let sight = s.sight();
     let menu = sight.menu?;
     let st = sight.sheet().style(sight.anchor);
@@ -851,6 +856,10 @@ fn menu<H: Host>(s: &H) -> Option<El> {
         }
         Menu::Cells => {
             list = cell_items::<H>(sight);
+            if compact {
+                let tools = style_buttons::<H>(row().w_full().justify_center(), sight, true);
+                list = col().child(tools).child(ui::menu_line()).child(list.w_full());
+            }
             "menu-cells"
         }
         Menu::Data => {
@@ -888,7 +897,9 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             "menu-more"
         }
     };
-    Some(ui::menu(list, anchor, |s: &mut H| s.desk().menu = None))
+    let anchor = if compact && matches!(menu, Menu::Color | Menu::Fill) { "menu-cells" } else { anchor };
+    let panel = ui::menu(list, anchor, |s: &mut H| s.desk().menu = None);
+    Some(if compact && menu == Menu::Cells { panel.w(216.0) } else { panel })
 }
 
 fn menu_item<H: Host>(name: &str, on: bool, dot: Option<Color>, f: impl Fn(&mut H, &mut Tx) + 'static) -> El {

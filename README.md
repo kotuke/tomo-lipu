@@ -103,6 +103,7 @@ put its address in. Rename a sheet, and the formulas follow.
 `⌃Page Up` and `⌃Page Down` move between sheets.
 
 Use **Cell Layout** to wrap text, draw borders, align text vertically or merge cells.
+In a narrow window the same menu also holds the buttons for bold and italic text, colors and alignment.
 Merging won’t discard values. Drag the lower edge of a row number to set its height,
 or double-click it to fit wrapped text again. **Rows and Columns** can freeze the
 first row, the first column, or everything above and to the left of the active cell.
