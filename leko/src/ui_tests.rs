@@ -42,7 +42,7 @@ impl Ui {
     fn at(&self, cell: &str) -> (f32, f32) {
         let p = Pos::parse(cell).unwrap();
         let d = self.0.state.library.doc();
-        (LEFT + d.col_x(p.col) + d.widths[p.col] / 2.0, TOP + (p.row as f32 + 0.5) * ROW)
+        (LEFT + d.col_x(p.col) + d.widths()[p.col] / 2.0, TOP + (p.row as f32 + 0.5) * ROW)
     }
 
     fn press(&mut self, (x, y): (f32, f32)) {
@@ -60,6 +60,13 @@ impl Ui {
 
     fn click_key(&mut self, key: &str) {
         let at = self.0.find(key).unwrap_or_else(|| panic!("нет элемента {key}"));
+        self.press(at);
+        self.settle();
+    }
+
+    fn double_click(&mut self, key: &str) {
+        let at = self.0.find(key).unwrap();
+        self.press(at);
         self.press(at);
         self.settle();
     }
@@ -278,7 +285,7 @@ fn a_column_edge_drag_resizes_it() {
     let x = LEFT + 132.0 - 3.0;
     let y = TOP - HEADER / 2.0;
     ui.drag((x, y), (x + 40.0, y));
-    assert_eq!(ui.0.state.library.doc().widths[0], 172.0);
+    assert_eq!(ui.0.state.library.doc().widths()[0], 172.0);
     assert_eq!(ui.selection(), "C2:C10", "изменение ширины не трогает выделение");
 }
 
@@ -457,21 +464,21 @@ fn everything_works_in_russian() {
             ui.click_key(menu);
             ui.key(Key::Escape);
         }
-        ui.click("A20");
+        ui.click("A17");
         ui.type_text("1 234,5 ₽");
         ui.key(Key::Enter);
-        ui.type_text("=IF(A20>0,5;A20*1,5;0)");
+        ui.type_text("=IF(A17>0,5;A17*1,5;0)");
         ui.key(Key::Enter);
-        assert_eq!((ui.input("A20"), ui.input("A21")), ("1234.5₽".into(), "=IF(A20>0.5,A20*1.5,0)".into()));
-        assert_eq!((ui.shown("A20"), ui.shown("A21")), ("1\u{A0}234,50\u{A0}₽".into(), "1851,75".into()));
-        ui.click("A21");
-        assert_eq!(ui.0.state.sight().field.text, "=IF(A20>0,5;A20*1,5;0)");
+        assert_eq!((ui.input("A17"), ui.input("A18")), ("1234.5₽".into(), "=IF(A17>0.5,A17*1.5,0)".into()));
+        assert_eq!((ui.shown("A17"), ui.shown("A18")), ("1\u{A0}234,50\u{A0}₽".into(), "1851,75".into()));
+        ui.click("A18");
+        assert_eq!(ui.0.state.sight().field.text, "=IF(A17>0,5;A17*1,5;0)");
         // Открыть и закрыть правку, ничего не меняя: в книге всё остаётся как было.
         ui.key(Key::Enter);
         ui.key(Key::Enter);
-        assert_eq!(ui.input("A21"), "=IF(A20>0.5,A20*1.5,0)");
+        assert_eq!(ui.input("A18"), "=IF(A17>0.5,A17*1.5,0)");
         ui.paste("2,5\t10.04.2027");
-        assert_eq!((ui.input("A22"), ui.shown("B22")), ("2.5".into(), "10.04.2027".into()));
+        assert_eq!((ui.input("A19"), ui.shown("B19")), ("2.5".into(), "10.04.2027".into()));
         ui.click_key("settings");
         ui.settle();
         assert!(ui.0.find("language-ru").is_some());
@@ -498,4 +505,59 @@ fn return_in_the_password_field_connects_to_the_server() {
     ui.settle();
     assert!(ui.0.find("server-said").is_some(), "без адреса подключаться некуда, и окошко об этом говорит");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Листы: у каждого свои ячейки и своё место, а формула берёт ссылку щелчком с другого листа.
+#[test]
+fn sheets_switch_and_formulas_point_across_them() {
+    let mut ui = Ui::new();
+    ui.0.update(shelf::Shell::new_doc);
+    ui.settle();
+    let tab = |ui: &Ui, i: usize| format!("sheet-{}", ui.0.state.library.doc().sheet.pages()[i].id);
+    ui.click("B2");
+    ui.type_text("40");
+    ui.key(Key::Enter);
+    ui.click_key("add-sheet");
+    ui.settle();
+    ui.type_text("1");
+    ui.key(Key::Enter);
+    // Скобка открыта, поэтому и щелчок по листу, и выделение на нём вписывают ссылку.
+    ui.type_text("=A1+SUM(");
+    ui.settle();
+    let first = tab(&ui, 0);
+    ui.click_key(&first);
+    ui.settle();
+    assert_eq!((ui.0.state.library.doc().sheet.here(), ui.0.state.sight().field.text.as_str()), (0, "=A1+SUM("));
+    ui.click("B2");
+    assert_eq!(ui.0.state.sight().field.text, "=A1+SUM(Sheet1!B2");
+    let (from, to) = (ui.at("B2"), ui.at("C3"));
+    ui.drag(from, to);
+    ui.type_text(")");
+    assert_eq!(ui.0.state.sight().field.text, "=A1+SUM(Sheet1!B2:C3)");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!((ui.0.state.library.doc().sheet.here(), ui.input("A2"), ui.shown("A2")), (1, "=A1+SUM(Sheet1!B2:C3)".into(), "41".into()));
+    // Выделение возвращается вместе с листом.
+    ui.click_key(&first);
+    ui.settle();
+    assert_eq!(ui.0.state.sight().selection().to_string(), "B3");
+    // Двойной щелчок переименовывает, и формулы переписываются сами.
+    ui.double_click(&first);
+    ui.type_text("Rent");
+    ui.key(Key::Enter);
+    ui.settle();
+    let names = |ui: &Ui| ui.0.state.library.doc().sheet.pages().iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&ui), ["Rent", "Sheet2"]);
+    assert_eq!(ui.0.state.library.doc().sheet.pages()[1].input(Pos::new(1, 0)), "=A1+SUM(Rent!B2:C3)");
+    // Занятое имя не проходит молча.
+    ui.double_click(&first);
+    ui.type_text("sheet2");
+    ui.key(Key::Enter);
+    assert!(ui.0.state.library.notice.take().unwrap().lines[0].contains("already"));
+    ui.settle();
+    ui.cmd('z');
+    ui.cmd('z');
+    ui.cmd('z');
+    assert_eq!(names(&ui), ["Sheet1", "Sheet2"]);
+    assert_eq!(ui.0.state.library.doc().sheet.here(), 1, "отмена показывает лист, где что-то изменилось");
 }

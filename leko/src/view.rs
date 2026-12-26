@@ -1,9 +1,9 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
-use shelf::{commands, icons as ic, tr};
+use shelf::{Notice, commands, icons as ic, tr};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, Cx, El, Icon, KeyEvent, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, Phase, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
@@ -46,7 +46,7 @@ fn cell_font(bold: bool, italic: bool) -> TextStyle {
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("sheet-editor").child(toolbar(s, cx)).child(formula_bar::<H>(s.sight())).child(grid::<H>(s.sight()));
+    let main = col().key("sheet-editor").child(toolbar(s, cx)).child(formula_bar::<H>(s.sight())).child(grid::<H>(s.sight())).child(tabs::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -116,7 +116,7 @@ fn formula_bar<H: Host>(s: Sight) -> El {
             .caret(accent(), accent().alpha(0.25))
             .on_edit(|s: &mut H| &mut s.desk().editor.field)
             .on_input_key(field_key::<H>)
-            .on_focus_change(|s: &mut H, on, _| if on { s.desk().edit_bar() } else { s.desk().store() })
+            .on_focus_change(|s: &mut H, on, _| if on { s.desk().edit_bar() } else { s.desk().left(Place::Bar) })
     };
     row()
         .w_full()
@@ -166,6 +166,8 @@ fn grid<H: Host>(s: Sight) -> El {
         .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), row_number::<H>);
     let rows = col()
         .key("rows")
+        // Щелчок, который вписывает ссылку в формулу, не должен заканчивать её правку.
+        .preserve_focus_on_press(points(s.editor))
         .w(width - GUTTER)
         .on_drag(|s: &mut H, d, tx| s.desk().drag_cells(d, tx))
         .growth(rune::GrowthSpec::default())
@@ -200,7 +202,7 @@ fn header<H: Host>(s: Sight, width: f32) -> El {
             .on_drag(move |s: &mut H, d, _| s.desk().resize_col(c, d));
         line = line.child(
             el().key(format!("col-{}", col_name(c)))
-                .w(s.book.widths[c])
+                .w(s.book.widths()[c])
                 .h(HEADER)
                 .center()
                 .fill(if on { head_on() } else { head() })
@@ -247,10 +249,14 @@ fn grid_row<H: Host>(s: &H, r: usize) -> El {
     if let Some(f) = s.filling.filter(|f| (f.lo.row..=f.hi.row).contains(&r)) {
         line = line.child(outline(s, f, r, accent().alpha(0.6), 1.0));
     }
+    let pointed = s.pointed.as_ref().filter(|p| p.page == s.sheet().here_id() && (p.range.lo.row..=p.range.hi.row).contains(&r));
+    if let Some(p) = pointed {
+        line = line.child(outline(s, p.range, r, accent().alpha(0.6), 1.5));
+    }
     if r == sel.hi.row && s.editing.is_none() && sel.hi != Pos::new(ROWS - 1, COLS - 1) {
         line = line.child(fill_handle::<H>(s, sel));
     }
-    if let Some(e) = s.editing.filter(|e| e.place == Place::Cell && e.pos.row == r) {
+    if let Some(e) = s.editing.filter(|e| e.place == Place::Cell && e.pos.row == r && e.page == s.sheet().here_id()) {
         line = line.child(cell_editor::<H>(s, e.pos));
     }
     line
@@ -260,7 +266,7 @@ fn cell(s: Sight, p: Pos, sel: Range) -> El {
     let sheet = s.sheet();
     let st = sheet.style(p);
     let mut e = row()
-        .w(s.book.widths[p.col])
+        .w(s.book.widths()[p.col])
         .h(ROW)
         .px(8.0)
         .items_center()
@@ -269,7 +275,7 @@ fn cell(s: Sight, p: Pos, sel: Range) -> El {
         e = e.fill(Color::srgb(fill));
     }
     // Места идут по строкам и столбцам.
-    if commands::lit(s.book).binary_search_by_key(&(p.row, p.col), |q| (q.row, q.col)).is_ok() {
+    if commands::lit(s.book).binary_search(&(s.sheet().here_id(), p)).is_ok() {
         e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui::edited()));
     }
     if sel.contains(p) && !sel.is_single() {
@@ -281,7 +287,7 @@ fn cell(s: Sight, p: Pos, sel: Range) -> El {
     }
     // Правка из строки формул видна в ячейке сразу, ещё до ввода.
     let shown = match s.editing {
-        Some(ed) if ed.pos == p => s.field.text.clone(),
+        Some(ed) if ed.pos == p && ed.page == sheet.here_id() => s.field.text.clone(),
         _ => sheet.display(p),
     };
     if shown.is_empty() {
@@ -302,7 +308,7 @@ fn cell(s: Sight, p: Pos, sel: Range) -> El {
 /// Часть рамки диапазона, которая приходится на строку `r`.
 fn outline(s: Sight, range: Range, r: usize, color: Color, w: f32) -> El {
     let x = s.book.col_x(range.lo.col);
-    let width = s.book.col_x(range.hi.col) + s.book.widths[range.hi.col] - x;
+    let width = s.book.col_x(range.hi.col) + s.book.widths()[range.hi.col] - x;
     let side = |on: bool| if on { w } else { 0.0 };
     // На 1 pt левее, чтобы рамка легла поверх линии сетки, а не рядом с ней.
     el().absolute(x - 1.0, 0.0)
@@ -311,7 +317,7 @@ fn outline(s: Sight, range: Range, r: usize, color: Color, w: f32) -> El {
 }
 
 fn fill_handle<H: Host>(s: Sight, sel: Range) -> El {
-    let x = s.book.col_x(sel.hi.col) + s.book.widths[sel.hi.col];
+    let x = s.book.col_x(sel.hi.col) + s.book.widths()[sel.hi.col];
     el().key("fill-handle")
         .absolute(x - 6.0, ROW - 6.0)
         .size(10.0, 10.0)
@@ -324,7 +330,7 @@ fn fill_handle<H: Host>(s: Sight, sel: Range) -> El {
 fn cell_editor<H: Host>(s: Sight, p: Pos) -> El {
     let st = s.sheet().style(p);
     // Поле растёт вместе с текстом, чтобы длинная формула не пряталась в узком столбце.
-    let width = s.book.widths[p.col].max(s.field.text.chars().count() as f32 * 8.0 + 24.0).min(420.0);
+    let width = s.book.widths()[p.col].max(s.field.text.chars().count() as f32 * 8.0 + 24.0).min(420.0);
     row()
         .absolute(s.book.col_x(p.col) - 1.0, 0.0)
         .size(width + 1.0, ROW)
@@ -343,7 +349,7 @@ fn cell_editor<H: Host>(s: Sight, p: Pos) -> El {
                 .caret(accent(), accent().alpha(0.25))
                 .on_edit(|s: &mut H| &mut s.desk().editor.field)
                 .on_input_key(field_key::<H>)
-                .on_focus_change(|s: &mut H, on, _| if !on { s.desk().store() }),
+                .on_focus_change(|s: &mut H, on, _| if !on { s.desk().left(Place::Cell) }),
         )
 }
 
@@ -357,6 +363,97 @@ fn stats(s: Sight) -> Option<El> {
         _ => (show(sum.sum), show(sum.average)),
     };
     Some(ui::pill([("Sum", total), ("Average", average), ("Count", sum.count.to_string())]))
+}
+
+// --- Листы ----------------------------------------------------------------------------------------
+
+/// Вкладки листов под сеткой.
+fn tabs<H: Host>(s: Sight) -> El {
+    let picking = points(s.editor);
+    let pages = s.sheet().pages();
+    let tab = |(i, p): (usize, &crate::sheet::Page)| {
+        let on = i == s.sheet().here();
+        if s.naming == Some(p.id) {
+            let field = text_input(&s.name, font(13.0, 500.0))
+                .key(NAME_FIELD)
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .label(tr!("Sheet name"))
+                .caret(accent(), accent().alpha(0.25))
+                .on_edit(|s: &mut H| &mut s.desk().editor.name)
+                .on_input_key(name_key::<H>)
+                .on_focus_change(|s: &mut H, on, _| if !on { name_page(s) });
+            let width = (s.name.text.chars().count() as f32 * 8.0 + 28.0).clamp(64.0, 240.0);
+            return row().key(format!("naming-{}", p.id)).w(width).h(26.0).px(8.0).items_center().radius(6.0).border(1.0, accent()).child(field);
+        }
+        row()
+            .key(format!("sheet-{}", p.id))
+            .h(26.0)
+            .max_w(220.0)
+            .px(10.0)
+            .items_center()
+            .radius(6.0)
+            .fill(if on { H::theme().pressed } else { ui::CLEAR })
+            .hover(if on { H::theme().pressed } else { ui::hover() })
+            .preserve_focus_on_press(picking)
+            .role("tab")
+            .checked(on)
+            .label(p.name.clone())
+            .on_drag(move |s: &mut H, d, tx| {
+                if d.phase == Phase::Down {
+                    if d.clicks >= 2 { s.desk().start_naming(i, tx) } else { s.desk().open_page(i, tx) }
+                }
+            })
+            .on_secondary_press(move |s: &mut H, at, tx| page_menu(s, i, at, tx))
+            .child(text(p.name.clone()).font(font(13.0, if on { 600.0 } else { 400.0 })).color(if on { ink() } else { muted() }).min_w(0.0).truncate())
+    };
+    let list = row().key("sheet-tabs").shrink().min_w(0.0).gap(2.0).items_center().scroll_x().role("tablist").label(tr!("Sheets")).children(pages.iter().enumerate().map(tab));
+    let add = icon_button::<H>("add-sheet", "Add Sheet", &ic::PLUS, false, |s, tx| s.desk().add_page(tx));
+    row().key("sheets").w_full().h(36.0).px(10.0).gap(4.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], hairline()).child(list).child(add)
+}
+
+fn name_key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Enter => name_page(s),
+        Key::Escape => s.desk().naming = None,
+        _ => return false,
+    }
+    tx.blur();
+    true
+}
+
+/// Записывает имя листа. Негодное не теряется молча: окошко говорит, что не так.
+fn name_page<H: Host>(s: &mut H) {
+    if let Err(why) = s.desk().finish_naming() {
+        s.library_mut().notice = Some(Notice { title: tr!("Can’t rename the sheet").into(), lines: vec![why] });
+    }
+}
+
+fn page_menu<H: Host>(s: &mut H, at: usize, place: PointerPress, tx: &mut Tx) {
+    let count = s.sight().sheet().pages().len();
+    let mut menu = PopupMenu::new().item(PopupItem::new("rename", tr!("Rename…"))).item(PopupItem::new("add", tr!("Add Sheet")));
+    if count > 1 {
+        menu = menu.separator();
+        if at > 0 {
+            menu = menu.item(PopupItem::new("left", tr!("Move Left")));
+        }
+        if at + 1 < count {
+            menu = menu.item(PopupItem::new("right", tr!("Move Right")));
+        }
+        menu = menu.separator().item(PopupItem::new("remove", tr!("Delete Sheet")));
+    }
+    tx.popup_menu(menu, place, move |s: &mut H, picked, tx| match picked {
+        Some("rename") => s.desk().start_naming(at, tx),
+        Some("add") => {
+            s.desk().open_page(at, tx);
+            s.desk().add_page(tx);
+        }
+        Some("left") => s.desk().shift_page(at, -1, tx),
+        Some("right") => s.desk().shift_page(at, 1, tx),
+        Some("remove") => s.desk().remove_page(at, tx),
+        _ => {}
+    });
 }
 
 // --- Меню -----------------------------------------------------------------------------------------

@@ -69,7 +69,7 @@ impl Body for Any {
     }
 
     fn load(v: &Value) -> Option<Self> {
-        Some(if v.get("cells").is_some() {
+        Some(if leko::Book::is_saved(v) {
             Self::Sheet(Body::load(v)?)
         } else if v.get("marks").is_some() {
             Self::Text(Body::load(v)?)
@@ -120,6 +120,14 @@ impl Body for Any {
             (Self::Text(a), Self::Text(b)) => a.is_same(b),
             (Self::Note(a), Self::Note(b)) => a.is_same(b),
             _ => false,
+        }
+    }
+
+    fn part(self, place: &str) -> Self {
+        match self {
+            Self::Sheet(b) => Self::Sheet(b.part(place)),
+            Self::Text(b) => Self::Text(b.part(place)),
+            Self::Note(b) => Self::Note(b.part(place)),
         }
     }
 

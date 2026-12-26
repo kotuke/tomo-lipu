@@ -94,6 +94,8 @@ pub enum CalcError {
     Value,
     Div0,
     Num,
+    /// Ссылка на лист или ячейку, которых нет.
+    Ref,
     Cycle,
 }
 
@@ -105,6 +107,7 @@ impl fmt::Display for CalcError {
             Self::Value => "#VALUE!",
             Self::Div0 => "#DIV/0!",
             Self::Num => "#NUM!",
+            Self::Ref => "#REF!",
             Self::Cycle => "#CYCLE!",
         })
     }
@@ -170,6 +173,8 @@ pub enum Expr {
     Lit(Value),
     Cell(Pos),
     Range(Range),
+    /// Ячейка или диапазон на другом листе: `Смета!B2`.
+    Far(Box<(String, Expr)>),
     Neg(Box<Expr>),
     Percent(Box<Expr>),
     Bin(Box<(Op, Expr, Expr)>),
@@ -199,6 +204,10 @@ pub const FUNCTIONS: [(&str, std::ops::RangeInclusive<usize>); 16] = [
 /// Откуда формула берёт значения других ячеек.
 pub trait Lookup {
     fn value(&self, p: Pos) -> Value;
+    /// Другой лист той же книги.
+    fn far(&self, _name: &str) -> Option<&dyn Lookup> {
+        None
+    }
 }
 
 impl Expr {
@@ -210,12 +219,17 @@ impl Expr {
         if p.at == src.len() { Ok(e) } else { Err(CalcError::Syntax) }
     }
 
-    /// Все ячейки, от которых зависит выражение.
-    pub fn refs(&self, out: &mut Vec<Range>) {
+    /// Все ячейки, от которых зависит выражение. У ссылки на другой лист стоит его имя.
+    pub fn refs<'a>(&'a self, out: &mut Vec<(Option<&'a str>, Range)>) {
         match self {
             Self::Lit(_) => {}
-            Self::Cell(p) => out.push(Range::new(*p, *p)),
-            Self::Range(r) => out.push(*r),
+            Self::Cell(p) => out.push((None, Range::new(*p, *p))),
+            Self::Range(r) => out.push((None, *r)),
+            Self::Far(f) => {
+                let from = out.len();
+                f.1.refs(out);
+                out[from..].iter_mut().for_each(|r| r.0 = Some(&f.0));
+            }
             Self::Neg(e) | Self::Percent(e) => e.refs(out),
             Self::Bin(b) => {
                 b.1.refs(out);
@@ -239,7 +253,7 @@ impl Expr {
     /// Проверяет `ok(имя, число аргументов)` для всех вызовов.
     fn calls(&self, ok: &mut dyn FnMut(&str, usize) -> bool) -> bool {
         match self {
-            Self::Lit(_) | Self::Cell(_) | Self::Range(_) => true,
+            Self::Lit(_) | Self::Cell(_) | Self::Range(_) | Self::Far(_) => true,
             Self::Neg(e) | Self::Percent(e) => e.calls(ok),
             Self::Bin(b) => b.1.calls(ok) && b.2.calls(ok),
             Self::Call(name, args) => ok(name, args.len()) && args.iter().all(|a| a.calls(ok)),
@@ -256,6 +270,7 @@ impl Expr {
             Self::Cell(p) => cx.value(*p),
             // Диапазон имеет смысл только как аргумент функции.
             Self::Range(_) => return Err(CalcError::Value),
+            Self::Far(f) => f.1.try_eval(cx.far(&f.0).ok_or(CalcError::Ref)?)?,
             Self::Neg(e) => Value::Num(-e.try_eval(cx)?.num()?),
             Self::Percent(e) => Value::Num(e.try_eval(cx)?.num()? / 100.0),
             Self::Bin(b) => binary(b.0, &b.1.try_eval(cx)?, &b.2.try_eval(cx)?)?,
@@ -306,6 +321,7 @@ fn spread(arg: &Expr, cx: &dyn Lookup) -> Result<Vec<Value>, CalcError> {
     match arg {
         Expr::Range(r) => Ok(r.cells().map(|p| cx.value(p)).collect()),
         Expr::Cell(p) => Ok(vec![cx.value(*p)]),
+        Expr::Far(f) => spread(&f.1, cx.far(&f.0).ok_or(CalcError::Ref)?),
         e => Ok(vec![e.try_eval(cx)?]),
     }
 }
@@ -543,6 +559,20 @@ impl Parser<'_> {
             return self.string();
         }
         self.skip_ws();
+        if self.rest().starts_with("#REF!") {
+            self.at += "#REF!".len();
+            // Excel оставляет адрес после ошибки: `#REF!A1`.
+            self.take_while(|c| c.is_ascii_alphanumeric() || c == '$' || c == ':');
+            return Ok(Expr::Lit(Value::Err(CalcError::Ref)));
+        }
+        if let Some((name, len)) = sheet_prefix(self.rest()) {
+            self.at += len;
+            return match self.atom()? {
+                e @ (Expr::Cell(_) | Expr::Range(_)) => Ok(Expr::Far(Box::new((name, e)))),
+                e @ Expr::Lit(Value::Err(_)) => Ok(e),
+                _ => Err(CalcError::Syntax),
+            };
+        }
         let first = self.rest().chars().next().ok_or(CalcError::Syntax)?;
         if first.is_ascii_digit() || first == '.' {
             let n = self.take_while(|c| c.is_ascii_digit() || c == '.');
@@ -604,6 +634,92 @@ impl Parser<'_> {
     }
 }
 
+/// Имя листа в начале текста вместе с `!`: само имя и длина записи.
+pub fn sheet_prefix(s: &str) -> Option<(String, usize)> {
+    let (name, rest) = if let Some(quoted) = s.strip_prefix('\'') {
+        let mut at = 0;
+        loop {
+            at += quoted[at..].find('\'')?;
+            if !quoted[at + 1..].starts_with('\'') {
+                break;
+            }
+            at += 2;
+        }
+        (quoted[..at].replace("''", "'"), &quoted[at + 1..])
+    } else {
+        let end = s.find(|c: char| !is_bare(c)).unwrap_or(s.len());
+        (s[..end].to_owned(), &s[end..])
+    };
+    let rest = rest.strip_prefix('!').filter(|_| !name.is_empty())?;
+    Some((name, s.len() - rest.len()))
+}
+
+/// Знаки, с которыми имя листа можно писать без кавычек.
+fn is_bare(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.')
+}
+
+/// Имя листа, как его пишут в формуле. Похожее на адрес, число или с пробелами берётся в кавычки.
+pub fn sheet_ref(name: &str) -> String {
+    let row_col = |s: &str| {
+        let s = s.to_ascii_uppercase();
+        let mut rest = s.strip_prefix('R').or(s.strip_prefix('C')).unwrap_or("x").chars();
+        rest.all(|c| c.is_ascii_digit() || c == 'C')
+    };
+    let address = {
+        let letters = name.bytes().take_while(u8::is_ascii_alphabetic).count();
+        (1..=3).contains(&letters) && name.len() > letters && name.bytes().skip(letters).all(|b| b.is_ascii_digit())
+    };
+    let word = matches!(name.to_ascii_uppercase().as_str(), "TRUE" | "FALSE");
+    let bare = name.chars().all(is_bare) && !name.starts_with(|c: char| c.is_numeric() || c == '.') && !address && !row_col(name) && !word;
+    if bare { name.to_owned() } else { format!("'{}'", name.replace('\'', "''")) }
+}
+
+/// Переписывает имена листов в формуле. `f` получает имя без кавычек и отдаёт новую запись вместе с
+/// `!`; `None` оставляет как есть.
+pub fn map_sheets(src: &str, f: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        let len = if c == '"' {
+            rest[1..].find('"').map_or(rest.len(), |i| i + 2)
+        } else if rest.starts_with("#REF!") {
+            // Ошибка на месте удалённого листа, а не лист с именем `REF`.
+            "#REF!".len()
+        } else if let Some((name, len)) = sheet_prefix(rest) {
+            if let Some(new) = f(&name) {
+                out += &new;
+                rest = &rest[len..];
+                continue;
+            }
+            len
+        } else if c == '\'' {
+            1
+        } else {
+            // Слово целиком: иначе его хвост сошёл бы за имя.
+            rest.find(|c: char| !is_bare(c)).filter(|i| *i > 0).unwrap_or(c.len_utf8())
+        };
+        out += &rest[..len];
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// Формула после переименования листа.
+pub fn rename_sheet(src: &str, old: &str, new: &str) -> String {
+    let old = old.to_lowercase();
+    map_sheets(src, |name| (name.to_lowercase() == old).then(|| sheet_ref(new) + "!"))
+}
+
+/// Дописывает имя листа к ссылкам, у которых его нет: вырезанная формула на другом листе смотрит туда же.
+pub fn qualify(src: &str, sheet: &str) -> String {
+    let sheet = sheet_ref(sheet);
+    map_words(src, |before, word, tail| {
+        let own = !before.ends_with(['!', ':']) && !tail.trim_start().starts_with('(');
+        Pos::parse(word).filter(|_| own).map(|_| format!("{sheet}!{word}"))
+    })
+}
+
 /// Переписывает слова формулы вне строк в кавычках: адреса, имена, числа. `f` получает уже готовое
 /// начало, само слово и остаток после него; `None` оставляет слово как есть.
 fn map_words(src: &str, f: impl Fn(&str, &str, &str) -> Option<String>) -> String {
@@ -614,6 +730,10 @@ fn map_words(src: &str, f: impl Fn(&str, &str, &str) -> Option<String>) -> Strin
             let end = rest[1..].find('"').map_or(rest.len(), |i| i + 2);
             out += &rest[..end];
             rest = &rest[end..];
+        } else if let Some((_, len)) = sheet_prefix(rest) {
+            // Имя листа вроде `Q1` адресом не считается.
+            out += &rest[..len];
+            rest = &rest[len..];
         } else if c.is_ascii_alphanumeric() || c == '$' || c == '_' {
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '$' || c == '_'))

@@ -102,6 +102,11 @@ pub trait Body: Default + 'static {
     fn is_outdated(&self) -> bool {
         false
     }
+    /// Место `place` этого документа отдельно. Прежние версии открывали каждый лист книги своим
+    /// документом, и с целой книгой такой документ сравнивают по его листу.
+    fn part(self, _place: &str) -> Self {
+        self
+    }
     /// Одинаковое ли содержимое: так проверяется файл перед записью.
     fn is_same(&self, other: &Self) -> bool;
 
@@ -623,6 +628,14 @@ impl<B: Body> Library<B> {
         let q = self.search.text.trim().to_lowercase();
         let hit = |d: &Doc<B>| d.title.to_lowercase().contains(&q) || d.contains(&q);
         (0..self.docs.len()).filter(|i| q.is_empty() || hit(&self.docs[*i])).collect()
+    }
+
+    /// Убирает документ, чьё содержимое целиком есть в другом. В Корзину он поэтому не идёт.
+    pub(crate) fn discard(&mut self, id: &str, now: i64) {
+        if let Some(file) = self.leaving(id, true) {
+            let _ = std::fs::remove_file(file);
+        }
+        self.refreshed |= self.remove(id, now);
     }
 
     /// Помечает путь на удаление и отдаёт его, если файл уже есть на диске.

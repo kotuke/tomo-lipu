@@ -7,8 +7,8 @@ use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, esca
 use shelf::tr;
 
 use crate::format::Format;
-use crate::formula::{COLS, CalcError, Pos, ROWS, Value};
-use crate::sheet::{Entry, Given, HAlign, Patch, Sheet, Style};
+use crate::formula::{COLS, CalcError, Pos, ROWS, Value, sheet_ref};
+use crate::sheet::{Entry, Given, HAlign, Page, PageId, Patch, Sheet, Style};
 use crate::state::{Book, MIN_COL};
 use crate::store::{load_style, save_style};
 
@@ -16,6 +16,8 @@ use crate::store::{load_style, save_style};
 const EPOCH: f64 = 25_569.0;
 /// Ширина столбца в новой таблице Google.
 const WIDTH: u32 = 100;
+/// Размер листа, который Google создаёт сам.
+const SIZE: (usize, usize) = (1000, 26);
 
 /// Ячейка, какой её видели в Google.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -292,7 +294,7 @@ fn keep_ours(theirs: Patch, ours: &Patch) -> Patch {
 }
 
 /// Ячейка листа в том же виде, в каком её отдаёт Google.
-fn local(sheet: &Sheet, p: Pos) -> Known {
+fn local(sheet: &Page, p: Pos) -> Known {
     let style = Style { alert: None, ..sheet.style(p) };
     let entry = match sheet.entry(p) {
         Entry::Const(Value::Text(t)) if t.is_empty() => Entry::Empty,
@@ -393,6 +395,11 @@ fn blocks(cells: Vec<(Pos, Vec<&'static str>, Json)>) -> Vec<Block> {
 }
 
 impl Grid {
+    /// Новый лист.
+    fn blank() -> Self {
+        Self { rows: SIZE.0, cols: SIZE.1, widths: vec![WIDTH; COLS], cells: BTreeMap::new() }
+    }
+
     fn given(&self) -> HashMap<Pos, Given> {
         let give = |c: &Known| Given {
             entry: c.entry.clone(),
@@ -414,10 +421,7 @@ impl Grid {
     }
 }
 
-impl Cloud<Book> for Grid {
-    const MIME: &'static str = "application/vnd.google-apps.spreadsheet";
-    const PRODUCT: &'static str = "Google Sheets";
-
+impl Grid {
     fn save(&self) -> Json {
         let value = |v: &Value| match v {
             Value::Empty => Json::Null,
@@ -480,94 +484,26 @@ impl Cloud<Book> for Grid {
         Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells })
     }
 
-    fn url(file: &str, tab: &str) -> String {
-        format!("https://docs.google.com/spreadsheets/d/{}/edit#gid={}", escape(file), escape(tab))
-    }
-
-    fn create(api: &Api, title: &str) -> Result<String, ApiError> {
-        let url = format!("{}/v4/spreadsheets?fields=spreadsheetId", api.hosts.sheets);
-        let made = api.post(&url, &json!({ "properties": { "title": title } }))?;
-        Ok(string(&made, &["spreadsheetId"]))
-    }
-
-    fn open(api: &Api, file: &str) -> Result<Opened<Self>, ApiError> {
-        let book = outline(api, file)?;
-        // Лист, занятый одной диаграммой, ячеек не содержит.
-        let is_grid = |s: &&Json| at(s, &["properties", "sheetType"]).is_none_or(|t| t.as_str() == Some("GRID"));
-        let sheets: Vec<&Json> = list(&book, "sheets").filter(is_grid).collect();
-        let sizes: Vec<_> = sheets.iter().map(|s| size_of(s)).collect();
-        let full = fetch(api, file, &sizes)?;
-        let tabs = sheets
-            .iter()
-            .filter_map(|s| {
-                let id = sheet_id(s);
-                Some(Tab {
-                    id: id.to_string(),
-                    title: string(s, &["properties", "title"]),
-                    state: read_grid(find(&full, id)?),
-                    notes: notes(s),
-                })
-            })
-            .collect();
-        Ok(Opened { title: string(&full, &["properties", "title"]), tabs })
-    }
-
-    fn pull(api: &Api, file: &str, tab: &str, have: &Self) -> Result<Pulled<Self>, ApiError> {
-        let id: i64 = tab.parse().map_err(|_| ApiError::Missing)?;
-        let shape = |rows: usize, cols: usize| (rows.clamp(1, ROWS), cols.clamp(1, COLS));
-        let first = fetch(api, file, &[(id, have.rows, have.cols)]);
-        // Лист мог вырасти или уменьшиться с прошлого раза: тогда читаем его по новым размерам.
-        let resized = match &first {
-            Ok(book) => match find(book, id).map(size_of) {
-                Some((_, rows, cols)) if shape(rows, cols) != shape(have.rows, have.cols) => Some((id, rows, cols)),
-                Some(_) => None,
-                None => return Err(ApiError::Missing),
-            },
-            Err(ApiError::Refused(_)) => {
-                Some(find(&outline(api, file)?, id).map(size_of).ok_or(ApiError::Missing)?)
-            }
-            Err(_) => None,
-        };
-        let book = match resized {
-            Some(size) => fetch(api, file, &[size])?,
-            None => first?,
-        };
-        let sheet = find(&book, id).ok_or(ApiError::Missing)?;
-        let state = Some(read_grid(sheet)).filter(|s| s != have);
-        Ok(Pulled {
-            title: string(&book, &["properties", "title"]),
-            tab: string(sheet, &["properties", "title"]),
-            state,
-        })
-    }
-
-    fn push(&self, api: &Api, file: &str, requests: Vec<Json>) -> Result<(), ApiError> {
-        let url = format!("{}:batchUpdate?fields=spreadsheetId", book_url(api, file));
-        api.post(&url, &json!({ "requests": requests })).map(|_| ())
-    }
-
-    fn body(&self) -> Book {
+    fn page(&self, id: PageId, name: &str) -> Page {
+        let mut page = Page::new(id, name);
         let cells = self.cells.iter().filter(|(_, c)| c.entry != Entry::Empty || c.style != Style::default());
-        let mut book = Book::new(Sheet::from_cells(cells.map(|(p, c)| (*p, c.entry.input(c.style.format), c.style))));
-        book.widths = std::array::from_fn(|c| self.width(c));
-        self.attach(&mut book);
-        book
+        page.fill(cells.map(|(p, c)| (*p, c.entry.input(c.style.format), c.style)));
+        page.widths = std::array::from_fn(|c| self.width(c));
+        page
     }
 
-    fn attach(&self, body: &mut Book) {
-        body.sheet.adopt(&[], self.given());
-    }
-
-    fn merge(&self, remote: &Self, body: &mut Book, side: Option<Side>) -> Result<(), Vec<String>> {
+    /// Чужие правки листа `at`: что принять и о чём спросить.
+    fn news(&self, remote: &Self, sheet: &Sheet, at: usize, side: Option<Side>, clashes: &mut Vec<String>) -> Vec<(Pos, Patch)> {
+        let page = &sheet.pages()[at];
+        let name = if sheet.pages().len() > 1 { sheet_ref(&page.name) + "!" } else { String::new() };
         let mut patches = Vec::new();
-        let mut clashes = Vec::new();
         for p in self.cells.keys().chain(remote.cells.keys()).copied().collect::<BTreeSet<_>>() {
             let (base, theirs) = (self.known(p), remote.known(p));
             let mut patch = between(&base, &theirs);
             if patch == Patch::default() {
                 continue;
             }
-            let mine = local(&body.sheet, p);
+            let mine = local(page, p);
             let ours = between(&base, &mine);
             if patch.input.is_some() && ours.input.is_some() {
                 if mine.entry == theirs.entry || side == Some(Side::Mine) {
@@ -577,7 +513,7 @@ impl Cloud<Book> for Grid {
                         s if s.is_empty() => "empty".to_owned(),
                         s => format!("“{s}”"),
                     };
-                    clashes.push(tr!("{}: {} here, {} in Google", p, show(&mine), show(&theirs)));
+                    clashes.push(tr!("{}: {} here, {} in Google", format!("{name}{p}"), show(&mine), show(&theirs)));
                 }
             }
             let patch = keep_ours(patch, &ours);
@@ -585,25 +521,26 @@ impl Cloud<Book> for Grid {
                 patches.push((p, patch));
             }
         }
-        if !clashes.is_empty() {
-            return Err(clashes);
-        }
-        for c in 0..COLS {
-            if self.widths[c] != remote.widths[c] && body.widths[c].round() == self.width(c) {
-                body.widths[c] = remote.width(c);
-            }
-        }
-        body.sheet.adopt(&patches, remote.given());
-        Ok(())
+        patches
     }
 
-    fn edits(&self, tab: &str, body: &mut Book, _: &mut bool) -> Option<Edits<Self>> {
-        let id: i64 = tab.parse().ok()?;
+    /// Принимает правки в открытый лист.
+    fn accept(&self, remote: &Self, patches: &[(Pos, Patch)], sheet: &mut Sheet) {
+        for c in 0..COLS {
+            if self.widths[c] != remote.widths[c] && sheet.widths()[c].round() == self.width(c) {
+                sheet.widths_mut()[c] = remote.width(c);
+            }
+        }
+        sheet.adopt(patches, remote.given());
+    }
+
+    /// Запросы, которые сделают лист `id` в Google таким же, как `page`, и каким он тогда станет.
+    fn edits(&self, id: i64, page: &Page) -> (Vec<Json>, Self) {
         let mut after = self.clone();
         let mut cells = Vec::new();
-        let used: BTreeSet<Pos> = self.cells.keys().copied().chain(body.sheet.cells().map(|(p, ..)| p)).collect();
+        let used: BTreeSet<Pos> = self.cells.keys().copied().chain(page.cells().map(|(p, ..)| p)).collect();
         for p in used {
-            let (old, new) = (self.known(p), local(&body.sheet, p));
+            let (old, new) = (self.known(p), local(page, p));
             let patch = between(&old, &new);
             if patch == Patch::default() {
                 continue;
@@ -622,7 +559,7 @@ impl Cloud<Book> for Grid {
         let mut requests = Vec::new();
         let mut resized = Vec::new();
         for c in 0..COLS {
-            let width = body.widths[c].round();
+            let width = page.widths[c].round();
             if width != self.width(c) {
                 after.widths[c] = width as u32;
                 resized.push(c);
@@ -658,9 +595,275 @@ impl Cloud<Book> for Grid {
                 "fields": b.mask.join(","),
             } }));
         }
-        (!requests.is_empty()).then_some(Edits { requests, after })
+        (requests, after)
     }
 }
+
+/// Лист файла Google: номер, имя и ячейки.
+#[derive(Clone, Debug, PartialEq)]
+struct Leaf {
+    id: i64,
+    title: String,
+    grid: Grid,
+}
+
+/// Таблица Google со всеми листами. У документа прежней версии лист один, и его номер помнит связь.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grids {
+    leaves: Vec<Leaf>,
+    /// Номер листа, который прежняя версия держала отдельным документом. Не хранится: он нужен только
+    /// один раз, чтобы такой документ стал всей таблицей.
+    was: Option<i64>,
+}
+
+/// Номер листа из связи. `None`, если документ это вся таблица.
+fn only(tab: &str) -> Option<i64> {
+    tab.parse().ok()
+}
+
+fn page_id(id: i64) -> PageId {
+    PageId::try_from(id).unwrap_or(PageId::MAX)
+}
+
+impl Grids {
+    fn new(leaves: Vec<Leaf>) -> Self {
+        Self { leaves, was: None }
+    }
+
+    fn leaf(&self, id: i64) -> Option<&Leaf> {
+        self.leaves.iter().find(|l| l.id == id)
+    }
+
+    fn order(&self) -> Vec<i64> {
+        self.leaves.iter().map(|l| l.id).collect()
+    }
+}
+
+impl Cloud<Book> for Grids {
+    const MIME: &'static str = "application/vnd.google-apps.spreadsheet";
+    const PRODUCT: &'static str = "Google Sheets";
+
+    fn save(&self) -> Json {
+        let leaf = |l: &Leaf| json!({ "id": l.id, "title": l.title.as_str(), "grid": l.grid.save() });
+        json!({ "sheets": self.leaves.iter().map(leaf).collect::<Vec<_>>() })
+    }
+
+    fn load(v: &Json) -> Option<Self> {
+        let Some(list) = v.get("sheets") else {
+            return Some(Self::new(vec![Leaf { id: -1, title: String::new(), grid: Grid::load(v)? }]));
+        };
+        let leaf = |v: &Json| {
+            Some(Leaf { id: v.get("id")?.as_i64()?, title: v.get("title")?.as_str()?.to_owned(), grid: Grid::load(v.get("grid")?)? })
+        };
+        list.as_array()?.iter().map(leaf).collect::<Option<_>>().map(Self::new)
+    }
+
+    fn url(file: &str, tab: &str) -> String {
+        let place = if tab.is_empty() { String::new() } else { format!("#gid={}", escape(tab)) };
+        format!("https://docs.google.com/spreadsheets/d/{}/edit{place}", escape(file))
+    }
+
+    fn create(api: &Api, title: &str) -> Result<String, ApiError> {
+        let url = format!("{}/v4/spreadsheets?fields=spreadsheetId", api.hosts.sheets);
+        let made = api.post(&url, &json!({ "properties": { "title": title } }))?;
+        Ok(string(&made, &["spreadsheetId"]))
+    }
+
+    fn open(api: &Api, file: &str) -> Result<Opened<Self>, ApiError> {
+        let (title, state, notes) = read_all(api, file)?;
+        Ok(Opened { title, tabs: vec![Tab { id: String::new(), title: String::new(), state, notes }] })
+    }
+
+    fn pull(api: &Api, file: &str, tab: &str, have: &Self) -> Result<Pulled<Self>, ApiError> {
+        let (title, mut state, _) = read_all(api, file)?;
+        state.was = only(tab);
+        if state.was.is_some_and(|id| state.leaf(id).is_none()) {
+            return Err(ApiError::Missing);
+        }
+        let name = state.was.and_then(|id| state.leaf(id)).map(|l| l.title.clone()).unwrap_or_default();
+        Ok(Pulled { title, tab: name, state: Some(state).filter(|s| s != have) })
+    }
+
+    fn push(&self, api: &Api, file: &str, requests: Vec<Json>) -> Result<(), ApiError> {
+        let url = format!("{}:batchUpdate?fields=spreadsheetId", book_url(api, file));
+        api.post(&url, &json!({ "requests": requests })).map(|_| ())
+    }
+
+    fn is_whole(&self) -> bool {
+        self.was.is_some()
+    }
+
+    fn body(&self) -> Book {
+        let pages = self.leaves.iter().map(|l| l.grid.page(page_id(l.id), &l.title)).collect();
+        let mut book = Book::new(Sheet::from_pages(pages));
+        self.attach(&mut book);
+        book
+    }
+
+    fn attach(&self, body: &mut Book) {
+        for l in &self.leaves {
+            // У листа без номера он в документе единственный.
+            let at = if l.id < 0 { Some(0) } else { body.sheet.place_of(page_id(l.id)) };
+            if let Some(at) = at {
+                body.sheet.on(at, |s| s.adopt(&[], l.grid.given()));
+            }
+        }
+    }
+
+    fn merge(&self, remote: &Self, body: &mut Book, side: Option<Side>) -> Result<(), Vec<String>> {
+        let sheet = &mut body.sheet;
+        // Документ прежней версии это один лист таблицы. Теперь к нему приходят остальные.
+        let grown = remote.was.zip(self.leaves.first()).map(|(id, l)| {
+            sheet.number(0, page_id(id));
+            let title = sheet.pages()[0].name.clone();
+            Self::new(vec![Leaf { id, title, grid: l.grid.clone() }])
+        });
+        let base = grown.as_ref().unwrap_or(self);
+        // Тот же номер мог достаться и чужому новому листу.
+        for at in 0..sheet.pages().len() {
+            let id = i64::from(sheet.pages()[at].id);
+            if base.leaf(id).is_none() && remote.leaf(id).is_some() {
+                sheet.yield_number(at);
+            }
+        }
+        let mut clashes = Vec::new();
+        let mut news = Vec::new();
+        for theirs in &remote.leaves {
+            let (Some(ours), Some(at)) = (base.leaf(theirs.id), sheet.place_of(page_id(theirs.id))) else { continue };
+            news.push((ours, theirs, ours.grid.news(&theirs.grid, sheet, at, side, &mut clashes)));
+        }
+        if !clashes.is_empty() {
+            return Err(clashes);
+        }
+        let before: Vec<(PageId, String)> = sheet.pages().iter().map(|p| (p.id, p.name.clone())).collect();
+        let mut after: Vec<(PageId, String)> = Vec::new();
+        for (id, name) in &before {
+            let id = i64::from(*id);
+            match (base.leaf(id), remote.leaf(id)) {
+                // Лист, удалённый в Google, уходит и здесь.
+                (Some(_), None) => {}
+                (Some(ours), Some(theirs)) if ours.title == *name => after.push((page_id(id), theirs.title.clone())),
+                _ => after.push((page_id(id), name.clone())),
+            }
+        }
+        let added: Vec<&Leaf> = remote.leaves.iter().filter(|l| base.leaf(l.id).is_none()).collect();
+        after.extend(added.iter().map(|l| (page_id(l.id), l.title.clone())));
+        if base.order() != remote.order() {
+            // Порядок из Google, а свои новые листы остаются в конце.
+            let place = |id: PageId| remote.leaves.iter().position(|l| page_id(l.id) == id).unwrap_or(usize::MAX);
+            after.sort_by_key(|(id, _)| place(*id));
+        }
+        if after != before {
+            sheet.adopt_pages(after);
+        }
+        for l in added {
+            if let Some(at) = sheet.place_of(page_id(l.id)) {
+                let empty = Grid { cells: BTreeMap::new(), widths: vec![WIDTH; COLS], ..l.grid.clone() };
+                let patches = empty.news(&l.grid, sheet, at, Some(Side::Google), &mut Vec::new());
+                sheet.on(at, |s| {
+                    *s.widths_mut() = std::array::from_fn(|c| l.grid.width(c));
+                    s.adopt(&patches, l.grid.given());
+                });
+            }
+        }
+        for (ours, theirs, patches) in news {
+            if let Some(at) = sheet.place_of(page_id(theirs.id)) {
+                sheet.on(at, |s| ours.grid.accept(&theirs.grid, &patches, s));
+            }
+        }
+        Ok(())
+    }
+
+    fn edits(&self, tab: &str, body: &mut Book, _: &mut bool) -> Option<Edits<Self>> {
+        if let Some(id) = only(tab) {
+            // Остальные листы придут со следующим взглядом, а пока отправляем только этот.
+            let base = self.leaves.first()?;
+            let (requests, grid) = base.grid.edits(id, body.sheet.pages().first()?);
+            let after = Self::new(vec![Leaf { grid, ..base.clone() }]);
+            return (!requests.is_empty()).then_some(Edits { requests, after });
+        }
+        if let [only] = self.leaves.as_slice()
+            && body.sheet.pages().iter().all(|p| i64::from(p.id) != only.id)
+        {
+            // Таблицу только что создали: её единственный лист становится нашим первым.
+            body.sheet.number(0, page_id(only.id));
+        }
+        let pages = body.sheet.pages();
+        let mut requests = Vec::new();
+        let mut after = Vec::new();
+        // Новые листы раньше ячеек: формулы на них уже ссылаются. И раньше удалённых: пустой таблица не
+        // бывает.
+        let mut order = self.order();
+        let named = |id: i64, title: &str| json!({ "updateSheetProperties": { "properties": { "sheetId": id, "title": title }, "fields": "title" } });
+        let mut titles: BTreeMap<i64, String> = self.leaves.iter().map(|l| (l.id, l.title.clone())).collect();
+        for p in pages {
+            // Имя могло достаться другому листу, пока прежний хозяин его ещё не отдал.
+            let id = i64::from(p.id);
+            let other = titles.iter().find(|(x, t)| **x != id && t.to_lowercase() == p.name.to_lowercase()).map(|(x, _)| *x);
+            if let Some(x) = other {
+                let spare = format!("{} {x}~", p.name);
+                requests.push(named(x, &spare));
+                titles.insert(x, spare);
+            }
+        }
+        for (i, p) in pages.iter().enumerate() {
+            let id = i64::from(p.id);
+            match titles.get(&id) {
+                None => {
+                    requests.push(json!({ "addSheet": { "properties": { "sheetId": id, "title": p.name.as_str(), "index": i as i64 } } }));
+                    order.insert(i.min(order.len()), id);
+                }
+                Some(t) if *t != p.name => requests.push(named(id, &p.name)),
+                Some(_) => {}
+            }
+        }
+        let gone: Vec<i64> = self.order().into_iter().filter(|id| pages.iter().all(|p| i64::from(p.id) != *id)).collect();
+        order.retain(|id| !gone.contains(id));
+        requests.extend(gone.iter().map(|id| json!({ "deleteSheet": { "sheetId": *id } })));
+        for (i, p) in pages.iter().enumerate() {
+            let id = i64::from(p.id);
+            if order.get(i) != Some(&id) {
+                // Всё, что левее, уже на месте, поэтому лист всегда сдвигается влево.
+                requests.push(json!({ "updateSheetProperties": { "properties": { "sheetId": id, "index": i as i64 }, "fields": "index" } }));
+                order.retain(|x| *x != id);
+                order.insert(i, id);
+            }
+        }
+        for p in pages {
+            let id = i64::from(p.id);
+            let base = self.leaf(id).map_or_else(Grid::blank, |l| l.grid.clone());
+            let (own, grid) = base.edits(id, p);
+            requests.extend(own);
+            after.push(Leaf { id, title: p.name.clone(), grid });
+        }
+        (!requests.is_empty()).then_some(Edits { requests, after: Self::new(after) })
+    }
+}
+
+/// Название файла, его листы и то, чего здесь не видно.
+fn read_all(api: &Api, file: &str) -> Result<(String, Grids, Vec<String>), ApiError> {
+    let book = outline(api, file)?;
+    // Лист, занятый одной диаграммой, ячеек не содержит.
+    let is_grid = |s: &&Json| at(s, &["properties", "sheetType"]).is_none_or(|t| t.as_str() == Some("GRID"));
+    let sheets: Vec<&Json> = list(&book, "sheets").filter(is_grid).collect();
+    if sheets.is_empty() {
+        return Err(ApiError::Missing);
+    }
+    let sizes: Vec<_> = sheets.iter().map(|s| size_of(s)).collect();
+    let full = fetch(api, file, &sizes)?;
+    let leaf = |s: &&Json| {
+        let id = sheet_id(s);
+        Some(Leaf { id, title: string(s, &["properties", "title"]), grid: read_grid(find(&full, id)?) })
+    };
+    let mut seen = Vec::new();
+    for n in sheets.iter().flat_map(|s| notes(s)) {
+        if !seen.contains(&n) {
+            seen.push(n);
+        }
+    }
+    Ok((string(&full, &["properties", "title"]), Grids::new(sheets.iter().filter_map(leaf).collect()), seen))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -678,19 +881,19 @@ mod tests {
         api: Api,
         file: String,
         tab: String,
-        base: Grid,
+        base: Grids,
         book: Book,
     }
 
     impl Sync {
         fn open(port: u16, file: &str) -> Self {
             let api = Api::local(port);
-            let tab = Grid::open(&api, file).unwrap().tabs.remove(0);
+            let tab = Grids::open(&api, file).unwrap().tabs.remove(0);
             Self { api, file: file.into(), tab: tab.id, book: tab.state.body(), base: tab.state }
         }
 
         fn pull(&mut self, side: Option<Side>) -> Result<bool, Vec<String>> {
-            let got = Grid::pull(&self.api, &self.file, &self.tab, &self.base).unwrap();
+            let got = Grids::pull(&self.api, &self.file, &self.tab, &self.base).unwrap();
             let Some(state) = got.state else { return Ok(false) };
             self.base.merge(&state, &mut self.book, side)?;
             self.base = state;
@@ -761,7 +964,7 @@ mod tests {
             g.sheets.insert("long".into(), b);
         });
         let mut s = Sync::open(google.port, "long");
-        s.base.cells.retain(|p, _| p.row < crate::formula::OLD_ROWS);
+        s.base.leaves[0].grid.cells.retain(|p, _| p.row < crate::formula::OLD_ROWS);
         s.book = s.base.body();
         s.book.sheet.set(p("A2"), "5");
         assert_eq!(s.see("A1500"), "");
@@ -853,7 +1056,7 @@ mod tests {
         });
         let mut s = Sync::open(google.port, "small");
         s.book.sheet.set(p("D9"), "far");
-        s.book.widths[5] = 200.0;
+        s.book.widths_mut()[5] = 200.0;
         s.round();
         google.lock(|g| {
             let t = &mut g.sheets.get_mut("small").unwrap().tabs[0];
@@ -865,9 +1068,87 @@ mod tests {
         s.pull(None).unwrap();
         assert_eq!(s.see("D9"), "");
         google.lock(|g| g.sheets.get_mut("small").unwrap().tabs.remove(0));
-        assert_eq!(Grid::pull(&s.api, "small", "0", &s.base).err(), Some(ApiError::Missing));
-        let tabs = Grid::open(&s.api, "small").unwrap().tabs;
-        assert_eq!((tabs[0].id.as_str(), tabs[0].title.as_str()), ("7", "Second"));
+        s.pull(None).unwrap();
+        assert_eq!(names(&s.book), ["Second"], "лист, удалённый в Google, уходит и здесь");
+        google.lock(|g| g.sheets.remove("small"));
+        assert_eq!(Grids::pull(&s.api, "small", "", &s.base).err(), Some(ApiError::Missing));
+    }
+
+    fn names(b: &Book) -> Vec<&str> {
+        b.sheet.pages().iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// Таблица с листами `A`, `B` и `C`.
+    fn three(g: &mut fake_google::Google) {
+        let mut b = fake_google::sheets::Book::new("Three");
+        b.tabs = [(0, "A"), (5, "B"), (9, "C")].map(|(id, name)| Page::new(id, name)).into();
+        for (i, t) in b.tabs.iter_mut().enumerate() {
+            t.put(0, 0, json!({ "numberValue": (i + 1) as f64 }));
+        }
+        g.sheets.insert("three".into(), b);
+    }
+
+    fn answer(google: &fake_google::Server, formula: &str, n: f64) {
+        let answer = (json!({ "numberValue": n }), n.to_string());
+        google.lock(|g| g.sheets.get_mut("three").unwrap().answers.insert(formula.into(), answer));
+    }
+
+    fn at_google(google: &fake_google::Server) -> Vec<String> {
+        google.lock(|g| g.sheets["three"].tabs.iter().map(|t| t.title.clone()).collect())
+    }
+
+    #[test]
+    fn sheets_travel_both_ways() {
+        let google = fake_google::start(0);
+        google.lock(three);
+        let mut a = Sync::open(google.port, "three");
+        let mut b = Sync::open(google.port, "three");
+        assert_eq!(names(&a.book), ["A", "B", "C"]);
+        // Имя удалённого листа сразу берёт новый, а ещё двое меняются именами.
+        let sheet = &mut a.book.sheet;
+        sheet.remove_page(1);
+        sheet.open(0);
+        sheet.add_page("B".into());
+        sheet.set(p("A1"), "=C!A1*2");
+        sheet.move_page(2, 0);
+        sheet.rename_page(1, "tmp").unwrap();
+        sheet.rename_page(0, "A").unwrap();
+        sheet.rename_page(1, "C").unwrap();
+        answer(&google, "=A!A1*2", 6.0);
+        a.round();
+        assert_eq!((names(&a.book), at_google(&google)), (vec!["A", "C", "B"], vec!["A".into(), "C".into(), "B".into()]));
+        // Второй в это время тоже добавил лист: номер у него тот же, что у первого.
+        b.book.sheet.add_page("Mine".into());
+        b.book.sheet.set(p("A1"), "7");
+        b.round();
+        a.round();
+        assert_eq!((names(&a.book), names(&b.book)), (vec!["A", "C", "B", "Mine"], vec!["A", "C", "B", "Mine"]));
+        for (i, want) in ["3", "1", "6", "7"].into_iter().enumerate() {
+            assert_eq!((a.book.sheet.pages()[i].display(p("A1")), b.book.sheet.pages()[i].display(p("A1"))), (want.into(), want.into()));
+        }
+    }
+
+    /// Прежняя версия держала каждый лист отдельным документом.
+    #[test]
+    fn a_single_sheet_becomes_the_whole_spreadsheet() {
+        let google = fake_google::start(0);
+        google.lock(three);
+        let mut s = Sync::open(google.port, "three");
+        let one = s.base.leaves[1].grid.save();
+        s.base = Grids::load(&one).unwrap();
+        s.tab = "5".into();
+        s.book = s.base.body();
+        s.book.sheet.set(p("B1"), "mine");
+        s.push();
+        google.lock(|g| assert_eq!(g.sheets["three"].tabs[1].cells.len(), 2));
+        s.book.sheet.set(p("B2"), "more");
+        s.pull(None).unwrap();
+        s.tab = String::new();
+        assert_eq!(names(&s.book), ["A", "B", "C"]);
+        let page = &s.book.sheet.pages()[1];
+        assert_eq!(["A1", "B1", "B2"].map(|c| page.display(p(c))), ["2", "mine", "more"]);
+        s.round();
+        google.lock(|g| assert_eq!(g.sheets["three"].tabs[1].cells.len(), 3));
     }
 
     #[test]
@@ -875,7 +1156,7 @@ mod tests {
         let google = fake_google::start(0);
         let api = Api::local(google.port);
         for d in crate::samples::all(0) {
-            let file = Grid::create(&api, &d.title).unwrap();
+            let file = Grids::create(&api, &d.title).unwrap();
             let mut s = Sync::open(google.port, &file);
             let copy = Book::from_text(&d);
             let want = cells(&copy);
@@ -884,7 +1165,7 @@ mod tests {
             assert!(sent < 80, "{}: {sent} запросов", d.title);
             s.pull(None).unwrap();
             assert_eq!(cells(&s.book), want, "{}", d.title);
-            let again = Grid::load(&parse_owned(&s.base.save().to_string()).unwrap()).unwrap();
+            let again = Grids::load(&parse_owned(&s.base.save().to_string()).unwrap()).unwrap();
             assert!(again == s.base);
             let fresh = Sync::open(google.port, &file);
             assert_eq!(cells(&fresh.book), want, "{}", d.title);

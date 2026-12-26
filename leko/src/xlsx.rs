@@ -13,8 +13,8 @@ use shelf::tr;
 
 use crate::currency::Currency;
 use crate::format::{self, Format};
-use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, shift, whole_columns};
-use crate::sheet::{Alert, HAlign, Sheet, Style};
+use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, map_sheets, sheet_prefix, sheet_ref, shift, whole_columns};
+use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, WIDTH};
 use crate::state::{Book, MIN_COL};
 
 #[path = "xlsx_patch.rs"]
@@ -377,31 +377,10 @@ fn string(si: &Node) -> String {
 }
 
 pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
-    let mut out = Vec::new();
     let mut left = Losses::default();
     let mut file = Opened::new(bytes)?;
-    for s in file.sheets(&mut left) {
-        let (body, notes) = read_sheet(&mut file.pkg, &s.path, &file.cx)?;
-        out.push(Imported { name: Some(s.name.clone()), place: s.name, body, notes });
-    }
-    // Пустые листы Excel добавлял в каждую новую книгу, отдельные документы из них не нужны.
-    if let Some(keep) = out.iter().position(|d| d.body.sheet.cells().next().is_some()) {
-        let mut i = 0;
-        out.retain(|d| {
-            i += 1;
-            i - 1 == keep || d.body.sheet.cells().next().is_some()
-        });
-    } else {
-        out.truncate(1);
-    }
-    let one = out.len() == 1;
-    let first = out.first_mut().ok_or(tr!("There are no sheets to open in this file."))?;
-    if one {
-        first.name = None;
-    }
-    left.join(std::mem::take(&mut first.notes));
-    first.notes = left;
-    Ok(out)
+    let sheet = file.read(&mut left)?;
+    Ok(vec![Imported { name: None, place: String::new(), body: Book::new(sheet), notes: left }])
 }
 
 /// Открытая книга: всё, что нужно для чтения любого её листа.
@@ -414,6 +393,8 @@ struct Opened {
 }
 
 struct SheetAt {
+    /// Номер листа: он остаётся тем же, когда лист переименовали.
+    id: PageId,
     name: String,
     path: String,
 }
@@ -455,10 +436,41 @@ impl Opened {
                 left.add("chart sheet was left out.", "chart sheets were left out.", 1);
                 continue;
             };
-            out.push(SheetAt { name: s.attr("name").unwrap_or("Sheet").to_owned(), path: rel.target.clone() });
+            let id = s.attr_as::<PageId>("sheetId").filter(|id| out.iter().all(|s: &SheetAt| s.id != *id));
+            let id = id.unwrap_or_else(|| out.iter().map(|s| s.id).max().unwrap_or(0) + 1000);
+            out.push(SheetAt { id, name: s.attr("name").unwrap_or("Sheet").to_owned(), path: rel.target.clone() });
         }
         out
     }
+
+    /// Все видимые листы. Формулы сверяются с файлом вместе: они ссылаются друг на друга.
+    fn read(&mut self, lost: &mut Losses) -> Result<Sheet, String> {
+        let mut pages = Vec::new();
+        for s in self.sheets(lost) {
+            let (widths, cells) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost)?;
+            pages.push(Raw { id: s.id, name: s.name, widths, cells });
+        }
+        if pages.is_empty() {
+            return Err(tr!("There are no sheets to open in this file.").into());
+        }
+        let open = self.book.child("bookViews").and_then(|v| v.child("workbookView")?.attr_as::<usize>("activeTab")).unwrap_or(0);
+        // Номер вкладки считает и скрытые листы.
+        let listed: Vec<&str> = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr("name")).collect();
+        let open = listed.get(open).and_then(|name| pages.iter().position(|p| p.name == *name)).unwrap_or(0);
+        let mut sheet = settle(pages, &self.cx, lost);
+        sheet.open(open);
+        let ids = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr_as("sheetId")).max();
+        sheet.reserve(ids.unwrap_or(0));
+        Ok(sheet)
+    }
+}
+
+/// Лист, каким он записан в файле.
+struct Raw {
+    id: PageId,
+    name: String,
+    widths: [f32; COLS],
+    cells: BTreeMap<Pos, Cell>,
 }
 
 /// Программа, которая сохранила файл последней: путь части, её XML и название.
@@ -469,7 +481,9 @@ fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, Strin
     Ok(Some((rel.target, xml, app)))
 }
 
-fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Losses), String> {
+type Cells = BTreeMap<Pos, Cell>;
+
+fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) -> Result<([f32; COLS], Cells), String> {
     let xml = pkg.text(path)?.ok_or(tr!("A sheet is missing from the file."))?;
     let mut outside = 0;
     // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
@@ -485,11 +499,10 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Loss
         }
     })?;
     drop(xml);
-    let mut lost = Losses::default();
     lost.add(OUTSIDE.0, OUTSIDE.1, outside);
-    let mut cells = read_cells(&root, cx, &mut lost);
-    read_rules(&root, &cx.styles, &mut cells, &mut lost);
-    let mut book = Book::new(settle(cells, cx, &mut lost));
+    let mut cells = read_cells(&root, cx, lost);
+    read_rules(&root, &cx.styles, &mut cells, lost);
+    let mut widths = [WIDTH; COLS];
 
     let mut hidden = root.child("sheetData").map_or(0, |d| d.all("row").filter(|r| is_on(r, "hidden")).count());
     for c in root.child("cols").iter().flat_map(|c| c.all("col")) {
@@ -500,7 +513,7 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Loss
         }
         let Some(width) = c.attr_as::<f32>("width").filter(|w| w.is_finite()) else { continue };
         for col in min.max(1)..=max.min(COLS) {
-            book.widths[col - 1] = (width * DIGIT).round().clamp(MIN_COL, 255.0 * DIGIT);
+            widths[col - 1] = (width * DIGIT).round().clamp(MIN_COL, 255.0 * DIGIT);
         }
     }
     lost.add("hidden row or column is now visible.", "hidden rows or columns are now visible.", hidden);
@@ -521,7 +534,7 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context) -> Result<(Book, Loss
             lost.add("comment was left out.", "comments were left out.", n);
         }
     }
-    Ok((book, lost))
+    Ok((widths, cells))
 }
 
 fn is_on(n: &Node, attr: &str) -> bool {
@@ -648,64 +661,84 @@ fn constant(c: &Cell, since_1904: bool) -> (String, Format) {
     }
 }
 
-/// Собирает лист и сверяет формулы со значениями из файла.
-fn settle(cells: BTreeMap<Pos, Cell>, cx: &Context, lost: &mut Losses) -> Sheet {
+/// Собирает книгу и сверяет формулы со значениями из файла.
+fn settle(pages: Vec<Raw>, cx: &Context, lost: &mut Losses) -> Sheet {
+    type At = (usize, Pos);
     let mut amounts = 0;
     let mut times = 0;
     let mut unknown = 0;
     let mut valued = 0;
-    let mut kept: HashMap<Pos, Expr> = HashMap::new();
-    let mut ready: BTreeMap<Pos, (String, Style)> = BTreeMap::new();
-    for (p, c) in &cells {
-        let has_value = !matches!(c.saved, Saved::Nothing | Saved::Err(_));
-        let time = matches!(c.kind, Kind::Time { .. });
-        amounts += usize::from(c.kind == Kind::OtherCurrency && has_value);
-        times += usize::from(time && matches!(c.saved, Saved::Num(n) if n.fract() != 0.0));
-        if let Some(src) = &c.formula {
-            let known = Expr::parse(src).ok().filter(Expr::supported);
-            // Ноль или пустота в файле, который просит пересчёта, ничего не значат.
-            let blank = c.saved == Saved::Num(0.0) || c.saved == Saved::Text(String::new());
-            let usable = has_value && !(cx.stale && blank);
-            if (known.is_some() && !(time && usable)) || !usable {
-                unknown += usize::from(known.is_none());
-                ready.insert(*p, (format!("={src}"), c.style));
-                kept.extend(known.map(|e| (*p, e)));
-                continue;
+    let names: HashMap<String, usize> = pages.iter().enumerate().map(|(i, p)| (p.name.to_lowercase(), i)).collect();
+    let mut kept: HashMap<At, Expr> = HashMap::new();
+    let mut ready: Vec<BTreeMap<Pos, (String, Style)>> = vec![BTreeMap::new(); pages.len()];
+    for (i, page) in pages.iter().enumerate() {
+        for (p, c) in &page.cells {
+            let has_value = !matches!(c.saved, Saved::Nothing | Saved::Err(_));
+            let time = matches!(c.kind, Kind::Time { .. });
+            amounts += usize::from(c.kind == Kind::OtherCurrency && has_value);
+            times += usize::from(time && matches!(c.saved, Saved::Num(n) if n.fract() != 0.0));
+            if let Some(src) = &c.formula {
+                let known = Expr::parse(src).ok().filter(Expr::supported).filter(|e| {
+                    // Скрытого листа здесь нет, и посчитать по нему нельзя.
+                    let mut refs = Vec::new();
+                    e.refs(&mut refs);
+                    refs.iter().all(|(name, _)| name.is_none_or(|n| names.contains_key(&n.to_lowercase())))
+                });
+                // Ноль или пустота в файле, который просит пересчёта, ничего не значат.
+                let blank = c.saved == Saved::Num(0.0) || c.saved == Saved::Text(String::new());
+                let usable = has_value && !(cx.stale && blank);
+                if (known.is_some() && !(time && usable)) || !usable {
+                    unknown += usize::from(known.is_none());
+                    ready[i].insert(*p, (format!("={src}"), c.style));
+                    kept.extend(known.map(|e| ((i, *p), e)));
+                    continue;
+                }
+                valued += 1;
             }
-            valued += 1;
+            let (input, format) = constant(c, cx.since_1904);
+            ready[i].insert(*p, (input, Style { format, ..c.style }));
         }
-        let (input, format) = constant(c, cx.since_1904);
-        ready.insert(*p, (input, Style { format, ..c.style }));
     }
-    let build = |ready: &BTreeMap<Pos, (String, Style)>| {
-        Sheet::from_cells(ready.iter().map(|(p, (input, st))| (*p, input.clone(), *st)))
+    let build = |ready: &[BTreeMap<Pos, (String, Style)>]| {
+        let page = |(raw, cells): (&Raw, &BTreeMap<Pos, (String, Style)>)| {
+            let mut page = Page::new(raw.id, raw.name.clone());
+            page.widths = raw.widths;
+            page.fill(cells.iter().map(|(p, (input, st))| (*p, input.clone(), *st)));
+            page
+        };
+        Sheet::from_pages(pages.iter().zip(ready).map(page).collect())
     };
     let mut sheet = build(&ready);
     // Ошибка в одной формуле портит все зависимые, поэтому сначала заменяются только те, чьи
-    // собственные исходные значения верны, и лист пересчитывается.
+    // собственные исходные значения верны, и книга пересчитывается.
     for round in 0.. {
         if cx.stale {
             break;
         }
-        let wrong: Vec<Pos> = kept.keys().copied().filter(|p| !agrees(&sheet, *p, &cells[p], cx)).collect();
+        let wrong: Vec<At> =
+            kept.keys().copied().filter(|(i, p)| !agrees(&sheet.pages()[*i], *p, &pages[*i].cells[p], cx)).collect();
         if wrong.is_empty() {
             break;
         }
-        let map = Marked::new(&wrong);
-        let roots: Vec<Pos> = wrong
+        let maps: Vec<Marked> = (0..pages.len())
+            .map(|i| Marked::new(&wrong.iter().filter(|(at, _)| *at == i).map(|(_, p)| *p).collect::<Vec<_>>()))
+            .collect();
+        let roots: Vec<At> = wrong
             .iter()
             .copied()
-            .filter(|p| {
+            .filter(|at| {
                 let mut refs = Vec::new();
-                kept[p].refs(&mut refs);
-                !refs.iter().any(|r| map.any(*r))
+                kept[at].refs(&mut refs);
+                let page = |name: Option<&str>| name.map_or(at.0, |n| names[&n.to_lowercase()]);
+                !refs.iter().any(|(name, r)| maps[page(*name)].any(*r))
             })
             .collect();
-        for p in if roots.is_empty() || round > 20 { wrong } else { roots } {
-            kept.remove(&p);
+        for at in if roots.is_empty() || round > 20 { wrong } else { roots } {
+            kept.remove(&at);
             valued += 1;
-            let (input, format) = constant(&cells[&p], cx.since_1904);
-            ready.insert(p, (input, Style { format, ..cells[&p].style }));
+            let cell = &pages[at.0].cells[&at.1];
+            let (input, format) = constant(cell, cx.since_1904);
+            ready[at.0].insert(at.1, (input, Style { format, ..cell.style }));
         }
         sheet = build(&ready);
     }
@@ -721,8 +754,8 @@ fn settle(cells: BTreeMap<Pos, Cell>, cx: &Context, lost: &mut Losses) -> Sheet 
 }
 
 /// Совпадает ли посчитанное с сохранённым. Без сохранённого значения сверять не с чем.
-fn agrees(sheet: &Sheet, p: Pos, c: &Cell, cx: &Context) -> bool {
-    match (sheet.value(p), &c.saved) {
+fn agrees(page: &Page, p: Pos, c: &Cell, cx: &Context) -> bool {
+    match (page.value(p), &c.saved) {
         (_, Saved::Nothing | Saved::Err(_)) => true,
         (Value::Num(a), Saved::Num(b)) => {
             let b = if c.style.format == Format::Date { from_serial(*b, cx.since_1904) } else { *b };
@@ -763,23 +796,48 @@ impl Marked {
 
 // ── Запись ──────────────────────────────────────────────────────────────────────────────────────
 
+/// Имена листов в файле. По ним формула узнаёт, на какой лист она смотрит.
+struct Names(HashMap<String, String>);
+
+impl Names {
+    /// Пары «имя листа здесь, имя в файле».
+    fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        Self(pairs.into_iter().map(|(here, there)| (here.to_lowercase(), there)).collect())
+    }
+
+    fn of(sheet: &Sheet) -> Self {
+        Self::new(sheet.pages().iter().map(|p| (p.name.clone(), p.name.clone())))
+    }
+
+    /// Ссылка на лист, которого нет, в файле становится ошибкой: иначе Excel сочтёт файл испорченным.
+    fn refs(&self, src: &str) -> String {
+        map_sheets(src, |name| Some(self.0.get(&name.to_lowercase()).map_or("#REF!".into(), |n| sheet_ref(n) + "!")))
+    }
+}
+
 /// Формула в виде, который понимает Excel. `None`, если такую формулу он не примет.
-fn foreign_formula(src: &str) -> Option<String> {
+fn foreign_formula(src: &str, names: &Names) -> Option<String> {
     if !Expr::parse(src).ok()?.arity_ok() {
         return None;
     }
+    let src = names.refs(src);
     let mut out = String::with_capacity(src.len());
-    let mut quoted = false;
     // По открытым скобкам: `ROUND` ли это и сколько в ней запятых. У Excel второй аргумент обязателен.
     let mut open: Vec<(bool, usize)> = Vec::new();
-    for c in src.chars() {
-        if c == '"' {
-            quoted = !quoted;
-        }
-        if quoted {
-            out.push(c);
+    let mut rest = src.as_str();
+    while let Some(c) = rest.chars().next() {
+        // Строки и имена листов остаются как есть.
+        let fixed = match c {
+            '"' => rest[1..].find('"').map_or(rest.len(), |i| i + 2),
+            _ if out.ends_with(|c: char| c.is_alphanumeric() || c == '_') => 0,
+            _ => sheet_prefix(rest).map_or(0, |(_, len)| len),
+        };
+        if fixed > 0 {
+            out += &rest[..fixed];
+            rest = &rest[fixed..];
             continue;
         }
+        rest = &rest[c.len_utf8()..];
         match c {
             '(' => {
                 let word = out.trim_end().rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
@@ -917,14 +975,14 @@ fn style_sheet(styles: &[Style]) -> String {
 }
 
 /// Атрибут типа и содержимое ячейки.
-fn content(value: &Value, input: &str, format: Format, since_1904: bool) -> (&'static str, String) {
+fn content(value: &Value, input: &str, format: Format, since_1904: bool, names: &Names) -> (&'static str, String) {
     let text = |t: &str| {
         // Схема этого атрибута у ячеек не знает, но Excel сам пишет его там, где без него пропали бы пробелы.
         let space = if t.trim() == t { "" } else { r#" xml:space="preserve""# };
         ("inlineStr", format!("<is><t{space}>{}</t></is>", esc(&escape(t))))
     };
     let source = input.strip_prefix('=');
-    let formula = source.and_then(foreign_formula);
+    let formula = source.and_then(|s| foreign_formula(s, names));
     if source.is_some() && formula.is_none() {
         // Excel отказался бы открывать файл с такой формулой.
         return text(input);
@@ -982,13 +1040,31 @@ fn sheet_name(title: &str) -> String {
     if name.is_empty() || name.eq_ignore_ascii_case("history") { "Sheet1".into() } else { name.into() }
 }
 
-pub fn write(book: &Book, title: &str) -> Result<Vec<u8>, String> {
-    let sheet = &book.sheet;
-    let mut styles = Table(vec![Style::default()]);
+/// Имена листов, которые примет Excel: разные и без запрещённых знаков.
+fn file_names(sheet: &Sheet) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in sheet.pages() {
+        let name = sheet_name(&p.name);
+        let taken = |n: &str| out.iter().any(|x| x.to_lowercase() == n.to_lowercase());
+        let numbered = |n: usize| {
+            let tail = format!(" {n}");
+            let head: String = name.chars().take(31 - tail.len()).collect();
+            head + &tail
+        };
+        let free = if taken(&name) { (2..).map(numbered).find(|n| !taken(n)).unwrap_or_default() } else { name };
+        out.push(free);
+    }
+    out
+}
+
+const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+/// Ячейки, столбцы и правила одного листа. Стили складываются в общую таблицу.
+fn page_xml(page: &Page, names: &Names, styles: &mut Table<Style>) -> String {
     let mut rows = String::new();
     let mut row = None;
     let mut alerts: [Vec<Pos>; 2] = Default::default();
-    for (p, input, st) in sheet.cells() {
+    for (p, input, st) in page.cells() {
         // Пометки уходят в условное форматирование, в стиле ячейки их нет.
         let id = styles.id(Style { alert: None, ..st });
         match st.alert {
@@ -1006,13 +1082,13 @@ pub fn write(book: &Book, title: &str) -> Result<Vec<u8>, String> {
             let _ = write!(rows, r#"<row r="{}">"#, p.row + 1);
             row = Some(p.row);
         }
-        let (kind, inside) = content(&sheet.value(p), input, st.format, false);
+        let (kind, inside) = content(&page.value(p), input, st.format, false, names);
         rows += &cell_xml(p, id, kind, &inside);
     }
     if row.is_some() {
         rows += "</row>";
     }
-    let cols: String = book
+    let cols: String = page
         .widths
         .iter()
         .enumerate()
@@ -1031,30 +1107,34 @@ pub fn write(book: &Book, title: &str) -> Result<Vec<u8>, String> {
             )
         })
         .collect();
-    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    format!(r#"<worksheet xmlns="{NS}"><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols><sheetData>{rows}</sheetData>{rules}</worksheet>"#)
+}
+
+pub fn write(book: &Book) -> Result<Vec<u8>, String> {
+    let sheet = &book.sheet;
+    let given = file_names(sheet);
+    let names = Names::new(sheet.pages().iter().zip(&given).map(|(p, n)| (p.name.clone(), n.clone())));
+    let mut styles = Table(vec![Style::default()]);
+    let pages: Vec<String> = sheet.pages().iter().map(|p| page_xml(p, &names, &mut styles)).collect();
     let kind = |s: &str| format!("application/vnd.openxmlformats-officedocument.spreadsheetml.{s}+xml");
     let (book_kind, sheet_kind, style_kind) = (kind("sheet.main"), kind("worksheet"), kind("styles"));
-    let parts = [
-        Part {
-            path: "xl/workbook.xml",
-            content_type: &book_kind,
-            xml: format!(
-                r#"<workbook xmlns="{NS}" xmlns:r="{RELS}"><sheets><sheet name="{}" sheetId="1" r:id="rId1"/></sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>"#,
-                esc(&sheet_name(title))
-            ),
-        },
-        Part {
-            path: "xl/worksheets/sheet1.xml",
-            content_type: &sheet_kind,
-            xml: format!(
-                r#"<worksheet xmlns="{NS}"><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols><sheetData>{rows}</sheetData>{rules}</worksheet>"#
-            ),
-        },
-        Part { path: "xl/styles.xml", content_type: &style_kind, xml: style_sheet(&styles.0) },
-    ];
-    let rels = format!(
-        r#"<Relationship Id="rId1" Type="{RELS}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{RELS}/styles" Target="styles.xml"/>"#
+    let list: String = given
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!(r#"<sheet name="{}" sheetId="{}" r:id="rId{}"/>"#, esc(name), sheet.pages()[i].id, i + 1))
+        .collect();
+    let workbook = format!(
+        r#"<workbook xmlns="{NS}" xmlns:r="{RELS}"><bookViews><workbookView activeTab="{}"/></bookViews><sheets>{list}</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>"#,
+        sheet.here()
     );
+    let paths: Vec<String> = (1..=pages.len()).map(|n| format!("xl/worksheets/sheet{n}.xml")).collect();
+    let mut parts = vec![Part { path: "xl/workbook.xml", content_type: &book_kind, xml: workbook }];
+    parts.extend(paths.iter().zip(pages).map(|(path, xml)| Part { path, content_type: &sheet_kind, xml }));
+    parts.push(Part { path: "xl/styles.xml", content_type: &style_kind, xml: style_sheet(&styles.0) });
+    let mut rels: String = (1..=paths.len())
+        .map(|n| format!(r#"<Relationship Id="rId{n}" Type="{RELS}/worksheet" Target="worksheets/sheet{n}.xml"/>"#))
+        .collect();
+    let _ = write!(rels, r#"<Relationship Id="rId{}" Type="{RELS}/styles" Target="styles.xml"/>"#, paths.len() + 1);
     ooxml::build(&parts, &rels)
 }
 

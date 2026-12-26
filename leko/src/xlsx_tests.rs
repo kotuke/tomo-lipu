@@ -53,7 +53,7 @@ impl File {
 }
 
 fn round_trip(book: &Book) -> Book {
-    let mut docs = read(write(book, "T").unwrap()).unwrap();
+    let mut docs = read(write(book).unwrap()).unwrap();
     assert!(docs[0].notes.clone().into_notes().is_empty());
     docs.remove(0).body
 }
@@ -71,7 +71,7 @@ fn every_sample_comes_back_the_same() {
         assert_eq!(was.len(), now.len());
         let formulas = |l: &[(Pos, String, Style)]| l.iter().filter(|c| c.1.starts_with('=')).cloned().collect::<Vec<_>>();
         assert_eq!(formulas(&was), formulas(&now));
-        assert_eq!(back.widths, d.widths);
+        assert_eq!(back.widths(), d.widths());
     }
 }
 
@@ -96,7 +96,7 @@ fn unusual_cells_come_back_the_same() {
     ];
     s.set_many(cells.iter().map(|(p, v)| (at(p), (*v).to_owned())));
     s.set(at("B1"), "=round(1.5;0)+Round(2.5)+sum(a7; a7)");
-    let back = read(write(&Book::new(s), "T").unwrap()).unwrap().remove(0).body.sheet;
+    let back = read(write(&Book::new(s)).unwrap()).unwrap().remove(0).body.sheet;
     for (p, input) in &cells[..11] {
         assert_eq!(back.input(at(p)), if *p == "A11" { "=FOO(1)" } else { *input }, "{p}");
     }
@@ -170,14 +170,14 @@ fn values_and_styles_are_read() {
     let st = s.style(at("B3"));
     assert_eq!((st.bold, st.italic, st.color, st.fill), (true, false, Some(0xFF0000), Some(0x00FF00)));
     assert_eq!((st.align, st.format), (Some(HAlign::Center), Format::Date));
-    assert_eq!(docs[0].body.widths[1..4], [140.0, 140.0, 104.0]);
+    assert_eq!(docs[0].body.widths()[1..4], [140.0, 140.0, 104.0]);
     assert_eq!(notes, [
         "2 cells beyond column Z or row 10,000 were left out.",
         "1 cell had line breaks, now spaces.",
-        "1 amount lost its currency symbol.",
-        "2 times became text.",
         "1 hidden row or column is now visible.",
         "1 merged area was split into cells.",
+        "1 amount lost its currency symbol.",
+        "2 times became text.",
     ]);
 }
 
@@ -227,14 +227,11 @@ fn values_from_programs_that_do_not_calculate_are_not_trusted() {
 }
 
 #[test]
-fn sheets_become_documents_and_empty_ones_do_not() {
+fn a_workbook_is_one_document_with_all_its_sheets() {
     const A: &str = "<sheetData><row><c><v>1</v></c></row></sheetData>";
-    let names = |sheets: Vec<&'static str>| -> Vec<Option<String>> {
-        File { sheets, ..File::sheet("") }.open().into_iter().map(|d| d.name).collect()
-    };
-    assert_eq!(names(vec![A, "", A]), [Some("S0".into()), Some("S2".into())]);
-    assert_eq!(names(vec!["", A]), [None]);
-    assert_eq!(names(vec!["", ""]), [None]);
+    let docs = File { sheets: vec![A, "", A], ..File::sheet("") }.open();
+    let names: Vec<&str> = docs[0].body.sheet.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!((docs.len(), &docs[0].name, names), (1, &None, vec!["S0", "S1", "S2"]));
 }
 
 #[test]

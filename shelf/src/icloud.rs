@@ -727,8 +727,14 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
         return Ok(stamp);
     }
     // Перечитываем то, что получилось: в файл попадает только то, что видно в окне.
-    let back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?.into_iter().find(|d| d.place == s.place);
-    if !body.is_same(&back.map(|d| d.body).unwrap_or_default()) {
+    let mut back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?;
+    let at = back.iter().position(|d| d.place == s.place);
+    let back = match at {
+        Some(i) => Some(back.swap_remove(i).body),
+        None if back.len() == 1 => back.pop().map(|d| d.body.part(&s.place)),
+        None => None,
+    };
+    if !body.is_same(&back.unwrap_or_default()) {
         return Err(Fail::Refused(tr!("This change can’t be saved in this file without damaging it.").into()));
     }
     if !s.kept {
@@ -1191,7 +1197,9 @@ impl<B: Body> Library<B> {
         let current = i == self.current;
         let d = &mut self.docs[i];
         let Some(l) = &mut d.file else { return };
-        let one = found.docs.len() == 1 && l.sole;
+        // Файл, чьи листы прежние версии открывали отдельными документами, теперь один документ.
+        let joined = found.docs.len() == 1 && !l.sole;
+        let one = found.docs.len() == 1;
         let Some(s) = found.docs.into_iter().find(|s| one || s.place == l.place) else {
             l.fail(Trouble::NoPlace, t);
             return;
@@ -1211,6 +1219,21 @@ impl<B: Body> Library<B> {
             d.modified = now;
         }
         d.dirty = true;
+        if joined {
+            l.sole = true;
+            l.name = stem(&l.path);
+            d.title.clone_from(&l.name);
+            let (id, path) = (d.id.clone(), l.path.clone());
+            // Соседние листы того же файла уже внутри. Те, где есть неотправленные правки, сначала
+            // отправят их и придут сюда сами.
+            let twin = |d: &Doc<B>| {
+                d.id != id && d.file.as_ref().is_some_and(|l| l.path == path && l.clean == Some(d.seen))
+            };
+            let gone: Vec<String> = self.docs.iter().filter(|d| twin(d)).map(|d| d.id.clone()).collect();
+            for id in gone {
+                self.discard(&id, now);
+            }
+        }
         self.refreshed |= current;
         self.due.get_or_insert(t);
     }

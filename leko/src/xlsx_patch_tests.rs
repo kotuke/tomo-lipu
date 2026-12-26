@@ -50,7 +50,26 @@ fn file() -> Vec<u8> {
 }
 
 fn open(bytes: &[u8]) -> Book {
-    read(bytes.to_vec()).unwrap().into_iter().find(|d| d.place == "One").unwrap().body
+    read(bytes.to_vec()).unwrap().remove(0).body
+}
+
+/// Документ прежней версии: один лист книги `One`, без имени.
+fn old(b: &Book) -> Book {
+    let v = shelf::Body::save(b);
+    let page = v.get("sheets").unwrap().as_array().unwrap()[0].clone();
+    let mut old = <Book as shelf::Body>::load(&page).unwrap();
+    // Ссылок на другие листы та версия не знала и держала вместо них числа.
+    let far: Vec<(Pos, String)> = b.sheet.pages()[0].cells().filter(|(_, i, _)| i.contains('!')).map(|(p, ..)| (p, b.sheet.pages()[0].display(p))).collect();
+    old.sheet.set_many(far.into_iter());
+    old.currencies = true;
+    old.rows = ROWS;
+    assert!(!old.whole && shelf::Body::is_outdated(&old));
+    old
+}
+
+/// Тот же лист из новой книги, чтобы сравнить с прежним документом.
+fn alone(b: Book) -> Book {
+    shelf::Body::part(b, "One")
 }
 
 fn part(bytes: &[u8], path: &str) -> String {
@@ -64,10 +83,21 @@ fn sheet(bytes: &[u8]) -> String {
 fn edit(bytes: &[u8], f: impl FnOnce(&mut Book)) -> Result<Vec<u8>, String> {
     let mut b = open(bytes);
     f(&mut b);
-    let out = patch(&b, bytes.to_vec(), "One")?;
+    let out = patch(&b, bytes.to_vec(), "")?;
     let back = open(&out);
-    for p in positions(&b, &back) {
-        assert_eq!(back.sheet.display(p), b.sheet.display(p), "{p}");
+    for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
+        for p in positions(x, y) {
+            assert_eq!(y.display(p), x.display(p), "{} {p}", x.name);
+        }
+    }
+    let (x, y) = (Names::of(&b.sheet), Names::of(&back.sheet));
+    for (p, q) in b.sheet.pages().iter().zip(back.sheet.pages()) {
+        for at in positions(p, q) {
+            let (a, c) = (content_of(p, &x, at), content_of(q, &y, at));
+            let why = format!("{} {at}: {a:?} {:?} и {c:?} {:?}", p.name, p.value(at), q.value(at));
+            assert!(same_content(&a, &c) || matches!((&a, &c), (Entry::Formula(_), Entry::Const(_)) | (Entry::Const(_), Entry::Formula(_))) && near(&p.value(at), &q.value(at)), "{why}");
+            assert_eq!(look(p, at), look(q, at), "{why}");
+        }
     }
     assert!(is_same(&back, &b));
     Ok(out)
@@ -90,10 +120,11 @@ fn a_new_value_keeps_the_look_and_refreshes_what_depends_on_it() {
     let old = sheet(&f);
     let expected = old
         .replace(r#"<c r="A2"><v>1</v></c>"#, r#"<c r="A2" s="0"><v>10</v></c>"#)
+        .replace(r#"<c r="B2"><f t="shared" ref="B2:B4" si="0">A2*Other!$A$1+10</f><v>11</v>"#, r#"<c r="B2" s="0"><f t="shared" ref="B2:B4" si="0">A2*Other!$A$1+10</f><v>20</v>"#)
         .replace(r#"<c r="A5"><f>SUM(A2:A4)</f><v>6</v></c>"#, r#"<c r="A5" s="0"><f>SUM(A2:A4)</f><v>15</v></c>"#);
     assert_eq!(now, expected, "формулы, которых Leko не знает, остаются формулами");
     assert!(part(&out, "xl/workbook.xml").contains(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/><extLst/>"#));
-    assert_eq!(part(&out, "xl/worksheets/sheet2.xml"), part(&f, "xl/worksheets/sheet2.xml"));
+    assert!(part(&out, "xl/worksheets/sheet2.xml").contains("<f>One!A5</f><v>15</v>"), "и на других листах");
     assert!(!part(&out, "xl/calcChain.xml").is_empty(), "набор формул прежний");
     let out = edit(&f, |b| b.sheet.set(at("A1"), "Имя & <co>")).unwrap();
     assert!(sheet(&out).contains(r#"<c r="A1" s="1" t="inlineStr"><is><t>Имя &amp; &lt;co&gt;</t></is></c><c r="C1" s="1">"#));
@@ -158,9 +189,10 @@ fn new_cells_and_rows_stand_in_order() {
     assert!(all.is_sorted() && rows(&root).iter().map(|r| r.number).eq([1, 2, 3, 4, 5, 6, 7, 9]), "{xml}");
     assert!(xml.contains(r#"<row r="1" ht="30" customHeight="1">"#) && !xml.contains("dimension"));
     let empty = file_with("<sheetData/>");
-    let mut b = Book::default();
+    let mut b = open(&empty);
     b.sheet.set(at("B2"), "hi");
-    let out = patch(&b, empty, "One").unwrap();
+    let out = patch(&b, empty, "").unwrap();
+    assert!(is_same(&open(&out), &b));
     assert!(sheet(&out).contains(r#"<sheetData><row r="2"><c r="B2" s="0" t="inlineStr">"#));
 }
 
@@ -174,12 +206,12 @@ fn clocks_become_plain_numbers_when_retyped() {
 #[test]
 fn widths_split_a_group_of_columns() {
     let out = edit(&file(), |b| {
-        b.widths[1] = 140.0;
-        b.widths[5] = 70.0;
+        b.widths_mut()[1] = 140.0;
+        b.widths_mut()[5] = 70.0;
     })
     .unwrap();
     let now = open(&out);
-    assert_eq!((now.widths[0], now.widths[1], now.widths[2], now.widths[5]), (70.0, 140.0, 70.0, 70.0));
+    assert_eq!((now.widths()[0], now.widths()[1], now.widths()[2], now.widths()[5]), (70.0, 140.0, 70.0, 70.0));
     let xml = sheet(&out);
     assert!(xml.contains(r#"min="1" max="1""#) && xml.contains(r#"min="3" max="3""#), "{xml}");
     assert!(!part(&out, "xl/workbook.xml").contains("fullCalc"), "от ширины значения не меняются");
@@ -193,10 +225,8 @@ fn what_leko_cannot_change_safely_is_refused() {
     let array = file_with(r#"<sheetData><row r="1"><c r="A1"><f t="array" ref="A1:A2">B1:B2</f><v>1</v></c></row></sheetData>"#);
     assert!(set(&array, "A2").contains("array"));
     let shut = file_with(r#"<sheetData/><sheetProtection sheet="1"/>"#);
-    let mut b = Book::default();
-    b.sheet.set(at("A1"), "1");
-    assert!(patch(&b, shut, "One").unwrap_err().contains("protected"));
-    assert!(patch(&b, file(), "Gone").unwrap_err().contains("no longer"));
+    assert!(set(&shut, "A1").contains("protected"));
+    assert!(patch(&old(&open(&file())), file(), "Gone").unwrap_err().contains("no longer"));
 }
 
 #[test]
@@ -218,7 +248,7 @@ fn references_slide_like_in_excel() {
 #[test]
 fn samples_can_be_edited_and_saved_again() {
     for d in crate::samples::all(0) {
-        let mut bytes = write(&d, "One").unwrap();
+        let mut bytes = write(&d).unwrap();
         for (p, v) in [("B3", "5"), ("H40", "=B3+1"), ("B3", ""), ("C4", "text")] {
             bytes = edit(&bytes, |b| b.sheet.set(at(p), v)).unwrap_or_else(|e| panic!("{} {p}: {e}", d.title));
         }
@@ -235,8 +265,8 @@ fn a_real_workbook() {
     b.sheet.set(at("B2"), "1200");
     b.sheet.set(at("A5"), "Total");
     b.sheet.restyle(Range::new(at("A5"), at("B5")), |s| s.bold = true);
-    b.widths[0] = 154.0;
-    let out = patch(&b, bytes, "Budget").unwrap();
+    b.widths_mut()[0] = 154.0;
+    let out = patch(&b, bytes, "").unwrap();
     assert!(is_same(&read(out.clone()).unwrap().remove(0).body, &b));
     std::fs::write(dir.join("budget-edited.xlsx"), out).unwrap();
 }
@@ -250,11 +280,14 @@ fn rows_an_older_version_never_saw_stay_in_the_file() {
         format!(r#"<sheetData><row r="1"><c r="A1"><v>0</v></c><c r="B1"><f>SUM(A:A)</f><v>{total}</v></c></row>{}</sheetData>"#, rows(to))
     };
     let long = file_with(&xml(1500));
-    let mut old = open(&file_with(&xml(crate::formula::OLD_ROWS)));
-    old.sheet.set(at("B1"), "=SUM(A$1:A$1000)");
-    let json = rune::rune_json::parse_owned(&shelf::Body::save(&old).to_string().replace(r#""rows":10000,"#, "")).unwrap();
-    let mut old = <Book as shelf::Body>::load(&json).unwrap();
-    assert!(shelf::Body::is_outdated(&old) && is_same(&old, &open(&long)));
+    let short = || {
+        let mut b = old(&open(&file_with(&xml(crate::formula::OLD_ROWS))));
+        b.sheet.set(at("B1"), "=SUM(A$1:A$1000)");
+        b.rows = crate::formula::OLD_ROWS;
+        b
+    };
+    let mut old = short();
+    assert!(is_same(&old, &alone(open(&long))));
     assert_eq!(sheet(&patch(&old, long.clone(), "One").unwrap()), sheet(&long), "без правок файл прежний");
 
     old.sheet.set(at("A2"), "5");
@@ -263,10 +296,10 @@ fn rows_an_older_version_never_saw_stay_in_the_file() {
     let back = open(&out);
     assert_eq!((back.sheet.display(at("A1500")), back.sheet.display(at("A3"))), ("1".into(), String::new()));
     assert_eq!(back.sheet.display(at("B1")), "1502", "сумма считает и строки, которых книга не видела");
-    assert!(sheet(&out).contains("<f>SUM(A:A)</f>") && is_same(&old, &back));
+    assert!(sheet(&out).contains("<f>SUM(A:A)</f>") && is_same(&old, &alone(back)));
 
     // Прежняя версия могла запомнить вместо такой формулы её значение.
-    let mut old = <Book as shelf::Body>::load(&json).unwrap();
+    let mut old = short();
     old.sheet.set(at("B1"), "1499");
     old.sheet.set(at("A2"), "5");
     let out = patch(&old, file_with(&xml(1500)), "One").unwrap();
@@ -276,19 +309,96 @@ fn rows_an_older_version_never_saw_stay_in_the_file() {
 /// Книга, которую сохранила версия, знавшая только доллары.
 #[test]
 fn signs_an_older_version_never_saw_stay_in_the_file() {
-    let bytes = edit(&file(), |b| {
+    let bytes = edit(&file_with(&ONE.replace("*Other!$A$1", "")), |b| {
         b.sheet.set(at("A2"), "1 ₽");
         b.sheet.set(at("A3"), "€2");
     })
     .unwrap();
     let new = open(&bytes);
     assert_eq!((new.sheet.display(at("A2")), new.sheet.display(at("A3"))), ("1.00\u{A0}₽".into(), "€2.00".into()));
-    let mut old = open(&bytes);
+    let mut old = old(&open(&bytes));
     old.currencies = false;
     old.sheet.restyle(Range::new(at("A2"), at("A3")), |s| s.format = Format::Number);
     assert_eq!(sheet(&patch(&old, bytes.clone(), "One").unwrap()), sheet(&bytes), "без правок файл прежний");
     old.sheet.set(at("A2"), "7");
     let out = patch(&old, bytes, "One").unwrap();
-    assert!(is_same(&old, &open(&out)));
+    assert!(is_same(&old, &alone(open(&out))));
     assert_eq!(open(&out).sheet.display(at("A2")), "7.00\u{A0}₽");
+}
+
+/// Книга из трёх листов, на которые всё ссылается: формулы, имена, график и скрытый лист.
+fn linked() -> Vec<u8> {
+    let part = |path, xml: String| Part { path, content_type: "x", xml };
+    let page = |xml: &str| format!(r#"<worksheet xmlns="{NS}" xmlns:r="{RELS}"><sheetData>{xml}</sheetData></worksheet>"#);
+    let parts = [
+        part("xl/workbook.xml", format!(r##"<workbook xmlns="{NS}" xmlns:r="{RELS}"><bookViews><workbookView activeTab="3"/></bookViews><sheets><sheet name="One" sheetId="1" r:id="a"/><sheet name="Hidden" sheetId="7" state="hidden" r:id="h"/><sheet name="Data 2" sheetId="2" r:id="b"/><sheet name="Sum" sheetId="3" r:id="c"/></sheets><definedNames><definedName name="local" localSheetId="3">Sum!$A$1</definedName><definedName name="x">'Data 2'!$A$1:$A$2</definedName></definedNames></workbook>"##)),
+        part("xl/worksheets/sheet1.xml", page(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#)),
+        part("xl/worksheets/sheet7.xml", page(r#"<row r="1"><c r="A1"><f>'Data 2'!A1</f><v>10</v></c></row>"#)),
+        part("xl/worksheets/sheet2.xml", page(r#"<row r="1"><c r="A1"><v>10</v></c></row><row r="2"><c r="A2"><v>20</v></c></row>"#)),
+        part("xl/worksheets/sheet3.xml", page(r#"<row r="1"><c r="A1"><f>SUM('Data 2'!A1:A2)+One!A1</f><v>31</v></c><c r="B1"><f>MEDIAN('Data 2'!A1:A2)</f><v>15</v></c></row>"#)),
+        part("xl/styles.xml", format!(r#"<styleSheet xmlns="{NS}" xmlns:x14ac="x">{STYLES}</styleSheet>"#)),
+        part("xl/charts/chart1.xml", r#"<c:chartSpace xmlns:c="c"><c:f>'Data 2'!$A$1:$A$2</c:f></c:chartSpace>"#.into()),
+    ];
+    let rel = |id: &str, n: u32| format!(r#"<Relationship Id="{id}" Type="{RELS}/worksheet" Target="worksheets/sheet{n}.xml"/>"#);
+    let styles = format!(r#"<Relationship Id="s" Type="{RELS}/styles" Target="styles.xml"/>"#);
+    ooxml::build(&parts, &[rel("a", 1), rel("h", 7), rel("b", 2), rel("c", 3), styles].concat()).unwrap()
+}
+
+fn list(bytes: &[u8]) -> Vec<String> {
+    let book = parse(&part(bytes, "xl/workbook.xml")).unwrap();
+    book.child("sheets").unwrap().all("sheet").map(|s| s.attr("name").unwrap().to_owned()).collect()
+}
+
+#[test]
+fn sheets_are_read_together_and_edited_across() {
+    let f = linked();
+    let b = open(&f);
+    let names: Vec<&str> = b.sheet.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!((names, b.sheet.here()), (vec!["One", "Data 2", "Sum"], 2), "открыт тот же лист, что в Excel");
+    assert_eq!(b.sheet.input(at("A1")), "=SUM('Data 2'!A1:A2)+One!A1");
+    // Правка на одном листе меняет сумму на другом, и в файле она уже новая.
+    let out = edit(&f, |b| b.sheet.on(1, |s| s.set(at("A1"), "100"))).unwrap();
+    assert!(part(&out, "xl/worksheets/sheet3.xml").contains("<f>SUM('Data 2'!A1:A2)+One!A1</f><v>121</v>"));
+    assert_eq!(part(&out, "xl/worksheets/sheet1.xml"), part(&f, "xl/worksheets/sheet1.xml"));
+}
+
+#[test]
+fn a_renamed_sheet_is_renamed_everywhere() {
+    let out = edit(&linked(), |b| b.sheet.rename_page(1, "It's & 2027").unwrap()).unwrap();
+    assert_eq!(list(&out), ["One", "Hidden", "It's & 2027", "Sum"]);
+    let quoted = "'It''s &amp; 2027'!";
+    for (path, want) in [
+        ("xl/worksheets/sheet3.xml", format!("<f>SUM({quoted}A1:A2)+One!A1</f>")),
+        ("xl/worksheets/sheet3.xml", format!("<f>MEDIAN({quoted}A1:A2)</f>")),
+        ("xl/worksheets/sheet7.xml", format!("<f>{quoted}A1</f>")),
+        ("xl/charts/chart1.xml", format!("<c:f>{quoted}$A$1:$A$2</c:f>")),
+        ("xl/workbook.xml", format!("{quoted}$A$1:$A$2</definedName>")),
+    ] {
+        assert!(part(&out, path).contains(&want), "{path}: {}", part(&out, path));
+    }
+}
+
+#[test]
+fn sheets_are_added_moved_and_removed() {
+    let out = edit(&linked(), |b| {
+        b.sheet.open(0);
+        b.sheet.add_page("New".into());
+        b.sheet.set(at("B2"), "=Sum!A1*2");
+        b.sheet.restyle(Range::new(at("B2"), at("B2")), |s| s.bold = true);
+        b.widths_mut()[0] = 210.0;
+        b.sheet.move_page(3, 0);
+    })
+    .unwrap();
+    assert_eq!(list(&out), ["Sum", "Hidden", "One", "New", "Data 2"], "скрытый лист на своём месте");
+    let book = part(&out, "xl/workbook.xml");
+    assert!(book.contains(r#"localSheetId="0""#) && book.contains(r#"activeTab="0""#), "{book}");
+    let now = open(&out);
+    assert_eq!(now.sheet.pages()[2].display(at("B2")), "62");
+    assert_eq!(now.sheet.pages()[2].widths[0], 210.0);
+    // Удалённый лист оставляет после себя ошибку, а не ссылку в никуда.
+    let out = edit(&out, |b| b.sheet.remove_page(3)).unwrap();
+    assert_eq!(list(&out), ["Sum", "Hidden", "One", "New"]);
+    assert!(part(&out, "xl/worksheets/sheet3.xml").contains("<f>SUM(#REF!A1:A2)+One!A1</f><v>#REF!</v>"), "{}", part(&out, "xl/worksheets/sheet3.xml"));
+    assert!(!part(&out, "[Content_Types].xml").contains("sheet2.xml") && part(&out, "xl/worksheets/sheet2.xml").is_empty());
+    assert_eq!(open(&out).sheet.display(at("A1")), "#REF!");
 }

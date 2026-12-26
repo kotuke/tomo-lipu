@@ -99,6 +99,10 @@ pub trait Cloud<B>: Clone + PartialEq + Send + Sized + 'static {
     fn is_busy(_: &B) -> bool {
         false
     }
+    /// Состояние всего файла, хотя документ был одной его вкладкой: так связывали прежние версии.
+    fn is_whole(&self) -> bool {
+        false
+    }
     /// Переносит чужие правки в документ. `self` это прежнее состояние, общее для обеих сторон.
     /// `Err` перечисляет столкновения; документ тогда не меняется.
     fn merge(&self, remote: &Self, body: &mut B, side: Option<Side>) -> Result<(), Vec<String>>;

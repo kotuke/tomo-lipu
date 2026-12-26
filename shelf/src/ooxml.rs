@@ -294,6 +294,11 @@ impl Package {
         Ok(out.finish().map_err(said)?.into_inner())
     }
 
+    /// Пути всех частей.
+    pub fn paths(&self) -> Vec<String> {
+        self.zip.file_names().map(|n| n.map_or_else(|_| String::new(), |n| n.into_owned())).collect()
+    }
+
     /// Правка подписанного файла сделала бы подпись недействительной.
     pub fn is_signed(&mut self) -> bool {
         self.rels("").is_ok_and(|r| r.iter().any(|r| r.kind.contains("signature")))
@@ -407,7 +412,7 @@ pub fn esc(s: &str) -> String {
 
 /// Часть нового файла: путь, тип содержимого и XML без заголовка.
 pub struct Part<'a> {
-    pub path: &'static str,
+    pub path: &'a str,
     pub content_type: &'a str,
     pub xml: String,
 }

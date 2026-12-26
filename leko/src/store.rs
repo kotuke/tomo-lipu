@@ -9,55 +9,90 @@ use crate::csv;
 use crate::currency::Currency;
 use crate::format::{Format, parse_input};
 use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
-use crate::sheets::Grid;
-use crate::sheet::{Alert, HAlign, Sheet, Style};
+use crate::sheets::Grids;
+use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, first_name};
 use crate::state::{Book, MIN_COL};
 use crate::xlsx;
 
+impl Book {
+    /// Таблица ли это среди сохранённых документов. Прежние версии хранили один лист.
+    pub fn is_saved(v: &Value) -> bool {
+        v.get("sheets").is_some() || v.get("cells").is_some()
+    }
+}
+
 impl Body for Book {
-    type Cloud = Grid;
+    type Cloud = Grids;
 
     fn revision(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.sheet.revision().hash(&mut h);
-        self.widths.map(f32::to_bits).hash(&mut h);
+        for p in self.sheet.pages() {
+            p.widths.map(f32::to_bits).hash(&mut h);
+        }
         h.finish()
     }
 
     fn save(&self) -> Value {
-        let widths: Vec<Value> = self.widths.iter().map(|w| f64::from(*w).into()).collect();
-        let cells: Vec<Value> =
-            self.sheet.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
-        json!({ "rows": self.rows as i64, "currencies": self.currencies, "widths": widths, "cells": cells })
+        let page = |p: &Page| {
+            let widths: Vec<Value> = p.widths.iter().map(|w| f64::from(*w).into()).collect();
+            let cells: Vec<Value> = p.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
+            json!({ "id": i64::from(p.id), "name": p.name.as_str(), "widths": widths, "cells": cells })
+        };
+        let pages: Vec<Value> = self.sheet.pages().iter().map(page).collect();
+        json!({
+            "rows": self.rows as i64,
+            "currencies": self.currencies,
+            "whole": self.whole,
+            "open": self.sheet.here() as i64,
+            "taken": i64::from(self.sheet.reserved()),
+            "sheets": pages,
+        })
     }
 
     fn load(v: &Value) -> Option<Self> {
         let currencies = v.get("currencies").and_then(Value::as_bool).unwrap_or(false);
-        let mut cells = Vec::new();
-        for c in v.get("cells")?.as_array()? {
-            let [at, input, style] = c.as_array()? else { return None };
-            let p = Pos::parse(at.as_str()?).filter(|p| p.row < ROWS && p.col < COLS)?;
-            let mut input = input.as_str()?.to_owned();
-            // Для прежних версий «5 ₽» было текстом, текстом ему и оставаться.
-            if !currencies && matches!(parse_input(&input).1, Format::Currency(_)) && !input.trim_start_matches('-').starts_with('$') {
-                input.insert(0, '\'');
+        let page = |v: &Value, id: PageId, name: String| {
+            let mut cells = Vec::new();
+            for c in v.get("cells")?.as_array()? {
+                let [at, input, style] = c.as_array()? else { return None };
+                let p = Pos::parse(at.as_str()?).filter(|p| p.row < ROWS && p.col < COLS)?;
+                let mut input = input.as_str()?.to_owned();
+                // Для прежних версий «5 ₽» было текстом, текстом ему и оставаться.
+                if !currencies && matches!(parse_input(&input).1, Format::Currency(_)) && !input.trim_start_matches('-').starts_with('$') {
+                    input.insert(0, '\'');
+                }
+                cells.push((p, input, load_style(style)?));
             }
-            cells.push((p, input, load_style(style)?));
-        }
-        let mut book = Self::new(Sheet::from_cells(cells));
+            let mut page = Page::new(id, name);
+            page.fill(cells);
+            for (w, v) in page.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
+                *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
+            }
+            Some(page)
+        };
+        // Прежние версии держали в документе один лист и имени его не знали.
+        let pages = match v.get("sheets") {
+            None => vec![page(v, 1, first_name())?],
+            Some(list) => {
+                let read = |v: &Value| page(v, v.get("id")?.as_u64()?.try_into().ok()?, v.get("name")?.as_str()?.to_owned());
+                list.as_array()?.iter().map(read).collect::<Option<_>>()?
+            }
+        };
+        let mut book = Self::new(Sheet::from_pages(pages));
+        book.whole = v.get("whole").and_then(Value::as_bool).unwrap_or(false);
         book.currencies = currencies;
-        for (w, v) in book.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
-            *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
-        }
         book.rows = match v.get("rows") {
             Some(n) => usize::try_from(n.as_i64()?).ok()?,
             None => OLD_ROWS,
         };
+        book.sheet.open(v.get("open").and_then(Value::as_u64).unwrap_or(0) as usize);
+        book.sheet.reserve(v.get("taken").and_then(Value::as_u64).and_then(|n| n.try_into().ok()).unwrap_or(0));
         Some(book)
     }
 
     fn is_outdated(&self) -> bool {
-        self.rows < ROWS || !self.currencies
+        self.rows < ROWS || !self.currencies || !self.whole
     }
 
     fn preview(&self) -> String {
@@ -75,8 +110,8 @@ impl Body for Book {
         xlsx::read(bytes)
     }
 
-    fn export(&self, title: &str) -> Result<Vec<u8>, String> {
-        xlsx::write(self, title)
+    fn export(&self, _title: &str) -> Result<Vec<u8>, String> {
+        xlsx::write(self)
     }
 
     const COPIES: &'static [(&'static str, &'static str)] = &[("csv", "CSV")];
@@ -98,6 +133,13 @@ impl Body for Book {
 
     fn update(&self, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String> {
         xlsx::patch(self, original, place)
+    }
+
+    fn part(mut self, place: &str) -> Self {
+        if let Some(at) = self.sheet.pages().iter().position(|p| p.name == place) {
+            self.sheet.move_page(at, 0);
+        }
+        Self { whole: false, ..self }
     }
 
     fn is_same(&self, other: &Self) -> bool {
@@ -202,7 +244,7 @@ mod tests {
     fn every_sample_reads_back_the_same() {
         for d in crate::samples::all(0) {
             let back = reload(&d);
-            assert_eq!(back.widths, d.widths);
+            assert_eq!(back.widths(), d.widths());
             let cells = |b: &Book| -> Vec<_> {
                 b.sheet.cells().map(|(p, i, st)| (p, i.to_owned(), st, b.sheet.display(p))).collect()
             };
@@ -263,7 +305,7 @@ mod tests {
         next(&b);
         b.sheet.undo();
         next(&b);
-        b.widths[3] = 50.0;
+        b.widths_mut()[3] = 50.0;
         next(&b);
     }
 }
