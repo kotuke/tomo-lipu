@@ -7,9 +7,9 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use rune::{Key, KeyEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
-use shelf::ui::LINK_FIELD;
+use shelf::ui::{EDIT_MARK, LINK_FIELD};
 use shelf::words::link_url;
-use shelf::{Notice, Shell, tr};
+use shelf::{Notice, Shell, commands, tr};
 
 use crate::edit::{self, Kind};
 use crate::note::Note;
@@ -228,6 +228,13 @@ impl Desk<'_> {
         self.store_cell();
         // Незаконченный ввод иероглифов иначе пропал бы при смене заметки.
         self.edit_mut().finish_composition();
+    }
+
+    /// Прокручивает документ к последней правке помощника.
+    pub fn follow(&mut self, tx: &mut Tx) {
+        if commands::here(&*self.note).is_some() {
+            tx.scroll_center_unless_visible_in(PAGE, EDIT_MARK);
+        }
     }
 
     /// Открыта другая заметка.

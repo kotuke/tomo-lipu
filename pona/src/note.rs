@@ -1,10 +1,12 @@
 //! Содержимое заметки: исходный Markdown и его разбор.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use rune::TextEdit;
 use rune::rune_json::{Value, json};
+use shelf::commands::Lit;
 use shelf::google::Local;
 use shelf::{Body, Imported};
 use shelf::tr;
@@ -15,6 +17,8 @@ pub struct Note {
     pub edit: TextEdit,
     /// Разбор и версия текста, для которой он сделан: окно спрашивает его на каждом кадре.
     scan: RefCell<Option<(u64, Rc<Scan>)>>,
+    /// Что изменил помощник.
+    pub lit: Lit<Range<usize>>,
 }
 
 impl Default for Note {
@@ -27,7 +31,7 @@ impl Note {
     pub fn new(text: &str) -> Self {
         let mut edit = TextEdit::new(text).with_return_inserts_newline(true);
         edit.set_caret(0);
-        Self { edit, scan: RefCell::new(None) }
+        Self { edit, scan: RefCell::new(None), lit: Lit::default() }
     }
 
     pub fn scan(&self) -> Rc<Scan> {

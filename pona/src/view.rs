@@ -5,7 +5,7 @@ use rune::{Align, Color, Cursor, Cx, El, Icon, LineFill, Span, Tx, col, el, row,
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shelf::ui::{self, dropdown, font, gap, ink, muted, white};
 use shelf::words::{counts, grouped};
-use shelf::{icons as ic, tr};
+use shelf::{commands, icons as ic, tr};
 
 use crate::edit::{self, Kind};
 use crate::scan::{Look, Scan, Style};
@@ -45,6 +45,7 @@ fn tool<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: b
 
 fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
     let mut bar = ui::toolbar(s, cx);
+    let corner = s.corner();
     let s = s.sight();
     if !s.reading {
         let kind = s.kind();
@@ -75,6 +76,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
     bar.child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
         .child(gap())
         .child(tool("reading", "Reading View", &ic::EYE, s.reading, |s: &mut H, tx| s.desk().toggle_reading(tx)))
+        .children(corner)
 }
 
 /// Таблица сеткой. Ячейка правится на месте, строки и столбцы — в меню по правому щелчку.
@@ -124,6 +126,9 @@ fn grid_cell<H: Host>(s: Sight, i: usize, t: &Table, r: usize, c: usize, weight:
         .py(8.0)
         .border_sides([0.0, 0.0, 0.0, if c == 0 { 0.0 } else { 1.0 }], rule())
         .on_secondary_press(move |s: &mut H, at, tx| cell_menu(s, i, r, c, at, tx));
+    let place = t.rows.get(r).and_then(|r| r.get(c));
+    let edited = place.is_some_and(|p| commands::lit(s.note).iter().any(|l| l.start < p.end && p.start < l.end));
+    let frame = if edited { frame.fill(ui::edited()) } else { frame };
     let editing = s.editor.cell.as_ref().filter(|e| (e.table, e.row, e.column) == (i, r, c));
     if let Some(e) = editing {
         let field = text_input(&e.edit, base)
@@ -189,6 +194,9 @@ fn editor<H: Host>(s: Sight) -> El {
     let quotes = scan.quotes.iter().map(|r| LineFill::new(r.start, r.end).left_bar(3.0, bar()).outset_x(14.0));
     let tables = s.tables();
     let hidden = tables.iter().map(|t| if t.range.start > 0 { t.hidden() } else { t.range.clone() });
+    let lit = commands::lit(s.note);
+    // В таблице правку подсвечивают её ячейки: исходный текст там скрыт.
+    let edits = lit.iter().filter(|r| !r.is_empty()).map(|r| Span { bg: Some(ui::edited()), ..Span::new(r.start, r.end) });
     let field = text_input(s.edit(), TextStyle { line_height: SIZE * 1.65, ..font(SIZE, 400.0) })
         .key(EDITOR)
         .w_full()
@@ -196,7 +204,7 @@ fn editor<H: Host>(s: Sight) -> El {
         .label(tr!("Note"))
         .placeholder(tr!("Start writing…"), muted())
         .caret(accent(), accent().alpha(0.22))
-        .spans(scan.looks.iter().map(|(r, l)| look(r.clone(), *l)).collect::<Vec<_>>())
+        .spans(scan.looks.iter().map(|(r, l)| look(r.clone(), *l)).chain(edits).collect::<Vec<_>>())
         .strikes(strikes(&scan))
         .replace_ranges(veils.flat_map(|v| v.parts.iter().cloned()))
         .conceal(hidden)
@@ -207,6 +215,9 @@ fn editor<H: Host>(s: Sight) -> El {
         .return_inserts_newline(true)
         .on_input_key(|s: &mut H, ev, tx| s.desk().editor_key(ev, tx))
         .on_edit(|s: &mut H| &mut s.desk().note.edit);
+    let here = commands::here(s.note).map(|r| r.start).filter(|p| s.edit().text.is_char_boundary(*p));
+    let here = here.map(|p| tables.iter().find(|t| t.range.contains(&p)).map_or(p, |t| t.range.start.saturating_sub(1)));
+    let field = ui::edit_mark(field, here);
     tables.iter().enumerate().fold(field, |f, (i, t)| f.line_widget_auto(t.range.start.saturating_sub(1), grid::<H>(s, i, t)))
 }
 

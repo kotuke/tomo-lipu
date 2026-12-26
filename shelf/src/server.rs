@@ -11,6 +11,7 @@ use rune::credentials::Credentials;
 use rune::rune_json::{self, Value, json};
 use ureq::http::{Request, Response};
 
+use crate::browser::Account;
 use crate::google::escape;
 use crate::ooxml;
 use crate::tr;
@@ -143,6 +144,10 @@ impl Server {
         self.origin.split_once("://").map_or("", |(_, h)| h)
     }
 
+    pub fn account(&self) -> Account {
+        Account { address: self.address(), user: self.user.clone(), password: self.password.clone() }
+    }
+
     pub fn address(&self) -> String {
         format!("{}{}", self.origin, encode(&self.root))
     }
@@ -152,9 +157,8 @@ impl Server {
     }
 
     fn ask_at(&self, method: &str, path: &str, query: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<Response<ureq::Body>, Refusal> {
-        let secret = rune_base64::STANDARD.encode(format!("{}:{}", self.user, self.password));
         let mut r = Request::builder().method(method).uri(format!("{}{}{query}", self.origin, encode(path)));
-        r = r.header("Authorization", format!("Basic {secret}"));
+        r = r.header("Authorization", self.account().authorization());
         for (name, value) in headers {
             r = r.header(*name, *value);
         }

@@ -465,6 +465,19 @@ impl Sheet {
         self.depth
     }
 
+    /// Ячейки, изменённые после глубины `depth`, по строкам.
+    pub fn changed(&self, depth: usize) -> Vec<Pos> {
+        let steps = self.depth.saturating_sub(depth).min(self.undo.len());
+        let mut was = Step::new();
+        for (p, old) in self.undo[self.undo.len() - steps..].iter().flatten() {
+            was.entry(*p).or_insert_with(|| old.clone());
+        }
+        let look = |c: Option<&Cell>| c.map(|c| (c.input.clone(), c.style)).unwrap_or_default();
+        let mut out: Vec<Pos> = was.iter().filter(|(p, old)| look(old.as_ref()) != look(self.cells.get(p))).map(|(p, _)| *p).collect();
+        out.sort_by_key(|p| (p.row, p.col));
+        out
+    }
+
     /// Склеивает в один шаги отмены, сделанные глубже `depth`.
     pub fn join(&mut self, depth: usize) {
         let steps = self.depth.saturating_sub(depth).min(self.undo.len());

@@ -326,7 +326,7 @@ fn to_text(units: &[Unit]) -> Text {
     edit.set_marks(marks);
     edit.set_soft_breaks(soft);
     edit.clear_history();
-    Text { edit }
+    Text { edit, lit: Default::default() }
 }
 
 /// Ставит новые части в документ. Курсор остаётся у того же места в тексте.

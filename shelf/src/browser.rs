@@ -46,6 +46,13 @@ pub struct Account {
     pub password: String,
 }
 
+impl Account {
+    /// Заголовок `Authorization`, с которым этот сервер узнаёт человека.
+    pub fn authorization(&self) -> String {
+        format!("Basic {}", rune_base64::STANDARD.encode(format!("{}:{}", self.user, self.password)))
+    }
+}
+
 /// Ожидание ответа из браузера.
 pub struct Loopback {
     listener: TcpListener,

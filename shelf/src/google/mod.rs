@@ -333,7 +333,7 @@ pub(crate) fn wake_with(f: impl Fn() + Send + Sync + 'static) {
     let _ = WAKE.set(Box::new(f));
 }
 
-pub(crate) fn wake() {
+pub fn wake() {
     if let Some(wake) = WAKE.get() {
         wake();
     }

@@ -6,8 +6,8 @@
 use std::ops::{Deref, DerefMut};
 
 use rune::{Block, Key, KeyEvent, Mark, TextEdit, Tx};
-use shelf::Shell;
-use shelf::ui::LINK_FIELD;
+use shelf::ui::{EDIT_MARK, LINK_FIELD};
+use shelf::{Shell, commands};
 use shelf::words::link_url;
 
 use crate::text::Text;
@@ -121,6 +121,13 @@ impl Desk<'_> {
         self.menu = None;
         // Незаконченный ввод иероглифов иначе пропал бы при смене документа.
         self.edit_mut().finish_composition();
+    }
+
+    /// Прокручивает документ к последней правке помощника.
+    pub fn follow(&mut self, tx: &mut Tx) {
+        if commands::here(&*self.text).is_some() {
+            tx.scroll_center_unless_visible_in(PAGE, EDIT_MARK);
+        }
     }
 
     /// Открыт другой документ.

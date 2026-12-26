@@ -958,7 +958,7 @@ impl<B: Body> Library<B> {
     fn tend(&mut self, c: &mut Icloud, i: usize, t: f64) -> f64 {
         const NEVER: f64 = f64::INFINITY;
         let Some(l) = &self.docs[i].file else { return NEVER };
-        if l.busy || l.held.is_some() {
+        if l.busy || l.held.is_some() || self.held.as_ref() == Some(&self.docs[i].id) {
             return NEVER;
         }
         let shared = self.docs.iter().any(|d| d.file.as_ref().is_some_and(|o| o.busy && o.path == l.path));
@@ -1223,6 +1223,13 @@ impl<B: Body> Library<B> {
 
     pub(crate) fn icloud_tree(&self) -> Option<&Drive> {
         self.icloud.as_ref()?.tree.as_ref()
+    }
+
+    /// Подключённый сервер. `None`, пока человек не вошёл.
+    pub fn account(&self) -> Option<Account> {
+        let c = self.server.as_ref().filter(|c| c.tree.is_some())?;
+        let Place::Server(Some(s)) = &c.place else { return None };
+        Some(s.account())
     }
 
     pub(crate) fn server_tree(&self) -> Option<&Drive> {

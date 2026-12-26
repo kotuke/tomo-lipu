@@ -21,6 +21,7 @@ pub const SIDEBAR: f32 = 247.0;
 pub const SEARCH_FIELD: &str = "search-field";
 pub const TITLE_FIELD: &str = "title-field";
 pub const LINK_FIELD: &str = "link-field";
+pub const EDIT_MARK: &str = "edit-mark";
 
 /// Значки файлов: мельче знак в углу листа уже не разобрать.
 const FILE: f32 = 16.0;
@@ -29,7 +30,8 @@ pub const CLEAR: Color = Color::TRANSPARENT;
 
 #[macro_export]
 macro_rules! palette {
-    ($($name:ident = $value:expr;)*) => {$(
+    ($($(#[$about:meta])* $name:ident = $value:expr;)*) => {$(
+        $(#[$about])*
         pub fn $name() -> Color {
             $value
         }
@@ -46,6 +48,8 @@ palette! {
     white = Color::srgb(0xFFFFFF);
     red = Color::srgb(0xC9342B);
     hover = Color::srgba(0x0000000D);
+    /// Место, которое изменил помощник.
+    edited = Color::srgba(0xFFC83D47);
 }
 
 /// Цвет продукта: зелёный у таблиц, синий у текстов, фиолетовый у заметок.
@@ -63,6 +67,19 @@ pub fn font(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
 }
 
+/// Невидимая метка у места `at` в тексте: до неё прокручивают, чтобы показать правку помощника.
+pub fn edit_mark(field: El, at: Option<usize>) -> El {
+    match at {
+        Some(at) => field.line_widget(at, 0.01, el().key(EDIT_MARK)),
+        None => field,
+    }
+}
+
+/// Полка, документ и панель приложения вместе не помещаются: полка уступает место.
+fn is_tight<S: Shell>(s: &S, cx: &Cx<S>) -> bool {
+    s.has_aside() && cx.window_size().0 < 1000.0
+}
+
 /// Собирает окно: боковая панель слева, `main` справа, поверх меню и вопрос об удалении.
 pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El {
     // Без этого текст, которому не задан цвет, рисуется белым.
@@ -71,10 +88,11 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
     let now = cx.unix_ms();
     cx.wake_at_unix(dates::next_midnight(now));
     let mut root = row().w_full().h_full().fill(white());
-    if s.library().sidebar {
+    if s.library().sidebar && !is_tight(s, cx) {
         root = root.child(sidebar(s, now));
     }
     root.child(main.grow(1.0).min_w(0.0).h_full())
+        .children(s.aside(cx.chrome_insets().trailing))
         .children(menu)
         .children(settings_dialog(s))
         .children(delete_dialog(s))
@@ -183,14 +201,18 @@ pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
         .h(TITLEBAR)
         .pl(12.0)
         // В Windows кнопки окна стоят справа, поверх панели.
-        .pr(12.0 + chrome.trailing)
+        .pr(12.0 + if s.has_aside() { 0.0 } else { chrome.trailing })
         .gap(2.0)
         .items_center()
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], hairline());
-    if !lib.sidebar {
+    let tight = is_tight(s, cx);
+    if !lib.sidebar || tight {
         // В macOS слева остаются кнопки окна, поэтому отступ больше.
-        bar = bar.pl(if chrome.trailing > 0.0 { 12.0 } else { 82.0 }).child(icon_button(
+        bar = bar.pl(if chrome.trailing > 0.0 { 12.0 } else { 82.0 });
+    }
+    if !lib.sidebar && !tight {
+        bar = bar.child(icon_button(
             S::theme(),
             "show-sidebar",
             "Show Sidebar",
@@ -860,9 +882,9 @@ pub fn menu_item<S: 'static>(
         .child(text(shown).font(font(13.0, 400.0)))
 }
 
-type Press<S> = fn(&mut S, &mut Tx);
+pub type Press<S> = fn(&mut S, &mut Tx);
 
-fn dialog_button<S: 'static>(key: &'static str, label: &'static str, fill: Color, ink: Color, f: Press<S>) -> El {
+pub fn dialog_button<S: 'static>(key: &'static str, label: &'static str, fill: Color, ink: Color, f: Press<S>) -> El {
     let label = t(label);
     el().key(key)
         .h(30.0)
@@ -1286,7 +1308,7 @@ fn settings_row(mark: Option<&'static Icon>, name: &str, about: Option<(&str, Co
         )
 }
 
-fn small_button<S: 'static>(key: &'static str, label: &'static str, f: Press<S>) -> El {
+pub fn small_button<S: 'static>(key: &'static str, label: &'static str, f: Press<S>) -> El {
     el().key(key)
         .h(26.0)
         .px(10.0)

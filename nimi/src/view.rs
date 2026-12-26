@@ -4,7 +4,7 @@ use rune::tok::TextStyle;
 use rune::{Block, Color, Cx, El, Icon, Mark, RichStyle, Span, Tx, col, el, text_input};
 use shelf::ui::{self, dropdown, font, gap, ink, muted, swatch_button, white};
 use shelf::words::{counts, grouped};
-use shelf::{icons as ic, tr};
+use shelf::{commands, icons as ic, tr};
 
 use crate::state::*;
 
@@ -47,6 +47,7 @@ fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
 
 fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
     let bar = ui::toolbar(s, cx);
+    let corner = s.corner();
     let s = s.sight();
     let e = s.edit();
     let has = |m: Mark| e.has_mark(&m);
@@ -77,6 +78,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
         .child(gap())
         .child(tool("menu-link", "Link", &ic::LINK, e.active_link().is_some(), |s: &mut H, tx| s.desk().open_link(tx)))
         .child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
+        .children(corner)
 }
 
 /// Размеры и цвет заголовков. Rune сам увеличивает их слабее, чем нужно странице.
@@ -107,6 +109,12 @@ fn underlines(s: Sight<'_>) -> impl Iterator<Item = Span> {
     })
 }
 
+/// Что изменил помощник.
+fn edits(s: Sight<'_>) -> impl Iterator<Item = Span> {
+    let lit = commands::lit(s.text).iter().filter(|r| !r.is_empty());
+    lit.map(|r| Span { bg: Some(ui::edited()), ..Span::new(r.start, r.end) })
+}
+
 fn page<H: Host>(s: Sight) -> El {
     let rich = RichStyle {
         code_bg: Color::srgb(0xEAF1FA),
@@ -125,11 +133,12 @@ fn page<H: Host>(s: Sight) -> El {
         .caret(accent(), accent().alpha(0.22))
         .rich_style(rich)
         .pill_colors(Color::srgb(0xE1EEFC), Some(Color::srgb(0x1F5FB8)))
-        .spans(headings(s).chain(underlines(s)).collect::<Vec<_>>())
+        .spans(headings(s).chain(underlines(s)).chain(edits(s)).collect::<Vec<_>>())
         .spellcheck(true)
         .indent_with_tab(true)
         .return_inserts_newline(true)
         .on_edit(|s: &mut H| &mut s.desk().text.edit);
+    let editor = ui::edit_mark(editor, commands::here(s.text).map(|r| r.start.min(s.edit().text.len())).filter(|p| s.edit().text.is_char_boundary(*p)));
     let sheet = col()
         .w_full()
         .max_w(PAGE_W)

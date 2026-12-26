@@ -369,6 +369,24 @@ fn server_file_is_edited_in_place() {
     assert!(n.lib.place_of(&name).is_none(), "в Finder показывать нечего");
 }
 
+/// Пока документ правит помощник, на сервер не уходит недописанное.
+#[test]
+fn a_held_document_is_sent_when_it_is_let_go() {
+    let mut n = Net::new("server-held", &[(REMOTE, "one")]);
+    n.join("secret");
+    n.open();
+    let id = n.lib.doc().id.clone();
+    n.lib.hold_back(Some(id));
+    n.lib.doc_mut().0 = "one half".into();
+    n.settle(200.0);
+    assert_eq!(n.fake.text(REMOTE), "one");
+    n.lib.doc_mut().0 = "one whole".into();
+    n.lib.hold_back(None);
+    n.settle(300.0);
+    n.settle(300.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "one whole");
+}
+
 #[test]
 fn server_clash_asks_which_version_stays() {
     for (side, want) in [(Side::Mine, "one mine"), (Side::Google, "other")] {

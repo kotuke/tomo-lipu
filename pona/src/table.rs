@@ -224,7 +224,7 @@ pub fn guard(e: &mut TextEdit, scan: &Scan, press: Press) -> bool {
         e.set_selection(a, a);
     }
     let near = |t: &&Table| t.range.start <= b + 3 && a <= t.range.end + 3;
-    if !tables.iter().any(|t| near(&t)) {
+    if !tables.iter().any(|t| near(t)) {
         return false;
     }
     let left = |a: usize, b: usize| tables.iter().filter(|t| !(a <= t.range.start && t.range.end <= b)).map(|t| texts(t, &e.text)).collect::<Vec<_>>();
