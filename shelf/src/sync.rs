@@ -76,7 +76,7 @@ impl<B: Body> Library<B> {
         if let Some(d) = self.drive.as_mut().filter(|d| !d.busy) {
             if t >= d.next {
                 d.busy = true;
-                g.send::<B>(Job::List);
+                g.send::<B>(Job::List(B::mimes()));
             } else {
                 next = next.min(d.next);
             }
@@ -97,6 +97,10 @@ impl<B: Body> Library<B> {
         if l.busy || l.held.is_some() || l.trouble == Some(Trouble::SignIn) {
             return NEVER;
         }
+        // Документ правит помощник: в Google уйдёт только готовое.
+        if self.held.as_ref() == Some(&d.id) {
+            return t + 1.0;
+        }
         let quiet = (l.last_edit + IDLE).min(l.first_edit.unwrap_or(l.last_edit) + LONGEST);
         let ours = l.clean != Some(d.seen) && l.refused != Some(d.seen);
         let looked = l.pulled.is_some_and(|p| t - p <= FRESH);
@@ -116,7 +120,7 @@ impl<B: Body> Library<B> {
                 let line = tr!(
                     "{} can’t show tables, images and other special items, so they can only be removed in {}.",
                     title(g.app()),
-                    Cl::<B>::PRODUCT
+                    d.body.product().unwrap_or(Cl::<B>::PRODUCT)
                 );
                 self.notice = notice(tr!("Some things were put back"), line);
             }
@@ -401,7 +405,7 @@ impl<B: Body> Library<B> {
         let Some(d) = self.docs.iter().find(|d| d.id == id && d.link.is_none() && d.file.is_none()) else { return };
         if !self.creating.iter().any(|c| c == id) {
             self.creating.push(id.to_owned());
-            g.send::<B>(Job::Create { doc: id.to_owned(), title: d.title.clone() });
+            g.send::<B>(Job::Create { doc: id.to_owned(), title: d.title.clone(), kind: d.body.kind() });
         }
     }
 
@@ -435,8 +439,9 @@ impl<B: Body> Library<B> {
 
     // --- Действия пользователя ----------------------------------------------------------------------
 
+    /// Есть ли смысл говорить о Google: без файла клиента войти нельзя.
     pub(crate) fn has_google(&self) -> bool {
-        self.google.is_some()
+        self.google.as_ref().is_some_and(Google::has_client)
     }
 
     /// Подключённый Диск, чьё дерево видно в боковой панели.
@@ -533,7 +538,7 @@ impl<B: Body> Library<B> {
     }
 
     fn sign_in(&self, g: &mut Google<Cl<B>>, wish: Wish) {
-        g.sign_in::<B>(wish, self.drive.as_ref().map_or("", |d| &d.account));
+        g.sign_in(wish, self.drive.as_ref().map_or("", |d| &d.account), &B::mimes());
     }
 
     pub(crate) fn sign_out(&mut self) {
@@ -635,7 +640,7 @@ impl<B: Body> Library<B> {
             Some(Trouble::Denied(_)) => act(tr!("Google denied access"), true),
             Some(Trouble::Refused(_)) => act(tr!("Changes weren’t accepted"), true),
             None if ahead => calm(tr!("Saving to Google…").into()),
-            None => calm(tr!("Saved in {}", Cl::<B>::PRODUCT)),
+            None => calm(tr!("Saved in {}", d.product().unwrap_or(Cl::<B>::PRODUCT))),
         }
     }
 

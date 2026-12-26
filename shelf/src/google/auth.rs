@@ -75,7 +75,8 @@ pub(super) struct Ask {
 
 /// Окно выбора файлов после входа.
 pub(super) struct Pick {
-    pub mime: &'static str,
+    /// Типы файлов через запятую.
+    pub mime: String,
     /// Показать только эти файлы. Пусто, если любые.
     pub files: Vec<String>,
 }
@@ -116,7 +117,7 @@ fn address(ask: &Ask, back: &str, door: &Loopback) -> String {
         query.push(("login_hint", &ask.account));
     }
     if let Some(p) = &ask.pick {
-        query.extend([("trigger_onepick", "true"), ("allow_multiple", "true"), ("mimetypes", p.mime)]);
+        query.extend([("trigger_onepick", "true"), ("allow_multiple", "true"), ("mimetypes", &p.mime)]);
         if !files.is_empty() {
             query.push(("file_ids", &files));
         }
@@ -189,7 +190,7 @@ mod tests {
             keys: keys.clone(),
             app: "Test",
             account: String::new(),
-            pick: Some(Pick { mime: "application/vnd.google-apps.document", files: Vec::new() }),
+            pick: Some(Pick { mime: "application/vnd.google-apps.document".into(), files: Vec::new() }),
         };
         google.lock(|g| g.picks = vec!["brief".into(), "budget".into()]);
         // Вместо браузера: идём по адресу и по перенаправлению назад в приложение.

@@ -133,10 +133,11 @@ impl Google {
         self.count("list");
         let q = parse_query(query);
         let get = |key: &str| q.get(key).map_or("", String::as_str);
-        if get("fields") != "nextPageToken,files(id,name)" {
+        if get("fields") != "nextPageToken,files(id,name,mimeType)" {
             return bad("Invalid field selection");
         }
-        let asked = |kind: &str| get("q") == format!("trashed = false and mimeType = '{kind}'");
+        let kinds = get("q").strip_prefix("trashed = false and (").and_then(|q| q.strip_suffix(')')).unwrap_or_default();
+        let asked = |kind: &str| kinds.split(" or ").any(|k| k == format!("mimeType = '{kind}'"));
         if !asked(DOC) && !asked(SHEET) {
             return bad("Invalid Value");
         }
@@ -144,7 +145,7 @@ impl Google {
         let sheets = self.sheets.iter().filter(|_| asked(SHEET)).map(|(id, b)| (id, &b.title));
         let all: Vec<_> = docs.chain(sheets).filter(|(id, _)| self.is_allowed(id)).collect();
         let from: usize = get("pageToken").parse().unwrap_or(0);
-        let item = |(id, name): &(&String, &String)| json!({ "id": (*id).clone(), "name": (*name).clone() });
+        let item = |(id, name): &(&String, &String)| json!({ "id": (*id).clone(), "name": (*name).clone(), "mimeType": self.mime(id) });
         let files = Value::Array(all.iter().skip(from).take(PAGE).map(item).collect());
         Ok(if from + PAGE < all.len() {
             json!({ "files": files, "nextPageToken": format!("{}", from + PAGE) })
@@ -176,7 +177,9 @@ impl Google {
         let mut back = format!("{}/?state={}&code=the%2Fcode", get("redirect_uri"), get("state"));
         if get("trigger_onepick") == "true" {
             let only = get("file_ids");
-            let fits = |id: &&String| self.mime(id) == get("mimetypes") && (only.is_empty() || only.split(',').any(|o| o == *id));
+            let fits = |id: &&String| {
+                get("mimetypes").split(',').any(|m| m == self.mime(id)) && (only.is_empty() || only.split(',').any(|o| o == *id))
+            };
             let files: Vec<String> = self.picks.iter().filter(fits).cloned().collect();
             files.iter().for_each(|id| self.allow(id));
             back += &format!("&picked_file_ids={}", files.join("%2C"));
@@ -228,6 +231,9 @@ impl Google {
                 Ok(json!({ "user": { "emailAddress": "alex@example.com" } }))
             }
             ("GET", ["drive", "v3", "files"]) => self.list(query),
+            ("GET", ["drive", "v3", "files", id]) if self.docs.contains_key(*id) || self.sheets.contains_key(*id) => {
+                Ok(json!({ "mimeType": self.mime(id) }))
+            }
             ("PATCH", ["drive", "v3", "files", id]) => {
                 self.count("rename");
                 let name = text(body, "name");

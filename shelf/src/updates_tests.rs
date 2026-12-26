@@ -28,7 +28,7 @@ fn app(at: &Path, version: &str) {
 fn updates(dir: &Temp, site: String) -> Updates {
     let path = dir.0.join("Leko.app");
     app(&path, "0.1.4");
-    Updates::with_source(Some(Source { name: "Leko", app: path, dir: dir.0.join("update"), site }), dir.0.join("home"))
+    Updates::with_source(Some(Source { name: "Leko", app: path, dir: dir.0.join("update"), site, feed: None }), dir.0.join("home"))
 }
 
 #[test]
@@ -50,7 +50,8 @@ fn an_unsigned_update_is_refused() {
     run(Command::new("/usr/bin/ditto").args(["-c", "-k", "--keepParent"]).arg(dir.0.join("made/Leko.app")).arg(&zip)).unwrap();
     let u = updates(&dir, serve(fs::read(zip).unwrap()));
     let s = u.source.unwrap();
-    let why = s.download(&agent(&s.site), Version([0, 1, 5])).unwrap_err();
+    let version = Version([0, 1, 5]);
+    let why = s.download(&agent(&s.site), &Release { version, url: s.site.clone(), proof: None }).unwrap_err();
     assert!(why.contains("isn’t signed"), "{why}");
 }
 
@@ -108,4 +109,76 @@ fn a_failed_check_is_repeated_later() {
     u.events.0.send(State::Failed("no".into())).unwrap();
     assert!(u.step(100.0));
     assert_eq!(u.due, 100.0 + RETRY);
+}
+
+/// Выпуск на своём сервере: описание с подписью и ключ к ней.
+fn feed(manifest: &str) -> (Feed, Value) {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    let pair = Ed25519KeyPair::generate().unwrap();
+    let b64 = |b: &[u8]| rune_base64::STANDARD.encode(b);
+    let key = b64(pair.public_key().as_ref()).leak();
+    let feed = Feed {
+        site: "https://example.com/a/release",
+        key,
+        bundle: "com.example.app",
+        version: "0.1.4",
+        uninstaller: "",
+        page: "https://example.com",
+    };
+    (feed, rune_json::json!({ "manifest": manifest, "signature": b64(pair.sign(manifest.as_bytes()).as_ref()) }))
+}
+
+fn manifest(app: &str, file: &str, body: &[u8]) -> String {
+    let sum: String = digest::digest(&digest::SHA256, body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let part = rune_json::json!({ "file": file, "size": body.len() as i64, "sha256": sum });
+    rune_json::json!({ "app": app, "version": "0.1.5", "macos": part.clone(), "windows": part }).to_string()
+}
+
+#[test]
+fn only_a_signed_list_of_versions_is_believed() {
+    let (f, answer) = feed(&manifest("com.example.app", "App-0.1.5.zip", b"abc"));
+    let r = f.read(&answer, "http://127.0.0.1:1/a").unwrap().unwrap();
+    assert_eq!((r.version, r.url.as_str()), (Version([0, 1, 5]), "http://127.0.0.1:1/a/App-0.1.5.zip"));
+    assert_eq!(r.proof.unwrap().0, 3);
+
+    let refused = |f: &Feed, v: &Value| f.read(v, "").err().unwrap();
+    let text = |key: &str| answer.get(key).unwrap().as_str().unwrap().to_owned();
+    let altered = rune_json::json!({ "manifest": text("manifest").replace("0.1.5", "0.1.6"), "signature": text("signature") });
+    assert!(refused(&f, &altered).contains("isn’t signed"));
+    assert!(refused(&f, &rune_json::json!({ "manifest": text("manifest") })).contains("isn’t signed"));
+    let (other, _) = feed("{}");
+    assert!(refused(&other, &answer).contains("isn’t signed"), "подпись другим ключом");
+    for (app, file) in [("com.example.other", "a.zip"), ("com.example.app", "../a.zip"), ("com.example.app", "")] {
+        let (f, answer) = feed(&manifest(app, file, b"abc"));
+        assert!(refused(&f, &answer).contains("makes no sense"), "{app} {file}");
+    }
+    // Для этой системы ничего не выпустили: это не ошибка.
+    let (f, answer) = feed(r#"{"app":"com.example.app","version":"0.1.5"}"#);
+    assert!(f.read(&answer, "").unwrap().is_none());
+    assert_eq!((path_of(f.site), path_of("https://example.com")), ("/a/release", ""));
+}
+
+#[test]
+fn a_file_that_differs_from_the_list_is_refused() {
+    let dir = Temp::new("update-damaged");
+    let s = updates(&dir, serve(b"abd".to_vec())).source.unwrap();
+    for (size, body) in [(3, b"abc"), (2, b"abd"), (4, b"abd")] {
+        let proof = Some((size, digest::digest(&digest::SHA256, body).as_ref().to_vec()));
+        let why = s.download(&agent(&s.site), &Release { version: Version([0, 1, 5]), url: s.site.clone(), proof }).unwrap_err();
+        assert!(why.contains("damaged"), "{why}");
+    }
+}
+
+#[test]
+fn an_installer_that_failed_is_told_about_once() {
+    let dir = Temp::new("update-tried");
+    fs::create_dir_all(&dir.0).unwrap();
+    let (f, _) = feed("{}");
+    let start = |version| Updates::from_feed("App", dir.0.clone(), Feed { version, ..f });
+    fs::write(dir.0.join(TRIED_FILE), "0.1.5").unwrap();
+    assert!(!start("0.1.5").shown, "установилась");
+    fs::write(dir.0.join(TRIED_FILE), "0.1.5").unwrap();
+    let u = start("0.1.4");
+    assert!(u.shown && matches!(&u.state, State::Failed(why) if why.contains("0.1.5") && why.contains("example.com")));
+    assert!(!start("0.1.4").shown);
 }

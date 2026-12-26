@@ -28,11 +28,13 @@ pub struct Item {
     pub name: String,
     parent: String,
     pub folder: bool,
+    /// Вид документа, если место его называет. У файла на диске вид виден по расширению.
+    pub kind: Option<usize>,
 }
 
 impl Item {
     pub(crate) fn new(id: String, name: String, parent: String, folder: bool) -> Self {
-        Self { id, name, parent, folder }
+        Self { id, name, parent, folder, kind: None }
     }
 }
 
@@ -47,7 +49,8 @@ impl Listing {
     }
 }
 
-pub(super) fn list(api: &Api, mime: &str) -> Result<Listing, ApiError> {
+/// `mimes` это типы файлов, которые умеет приложение, и номера их видов.
+pub(super) fn list(api: &Api, mimes: &[(&'static str, usize)]) -> Result<Listing, ApiError> {
     let ask = |url: &str| {
         api.get(url).map_err(|e| match e {
             ApiError::Denied(why) if why.contains("insufficient authentication scopes") => ApiError::SignIn,
@@ -58,14 +61,17 @@ pub(super) fn list(api: &Api, mime: &str) -> Result<Listing, ApiError> {
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
     let about = ask(&format!("{drive}/about?fields=user"))?;
     let account = about.get("user").map(|u| text(u, "emailAddress")).unwrap_or_default();
-    let query = escape(&format!("trashed = false and mimeType = '{mime}'"));
-    let fields = escape("nextPageToken,files(id,name)");
+    let types: Vec<_> = mimes.iter().map(|(m, _)| format!("mimeType = '{m}'")).collect();
+    let query = escape(&format!("trashed = false and ({})", types.join(" or ")));
+    let fields = escape("nextPageToken,files(id,name,mimeType)");
     let mut items = Vec::new();
     let mut page = String::new();
     loop {
         let found = ask(&format!("{drive}/files?pageSize=1000&q={query}&fields={fields}{page}"))?;
         for f in found.get("files").and_then(Value::as_array).into_iter().flatten() {
-            items.push(Item::new(text(f, "id"), text(f, "name"), ROOT.to_owned(), false));
+            let mime = text(f, "mimeType");
+            let kind = mimes.iter().find(|(m, _)| *m == mime).map(|(_, kind)| *kind);
+            items.push(Item { kind, ..Item::new(text(f, "id"), text(f, "name"), ROOT.to_owned(), false) });
         }
         match text(&found, "nextPageToken") {
             next if next.is_empty() => return Ok(Listing { account, items }),
@@ -204,7 +210,7 @@ impl Drive {
     }
 
     pub(crate) fn to_text(&self) -> String {
-        let item = |f: &Item| json!([f.id.clone(), f.name.clone(), f.parent.clone(), f.folder]);
+        let item = |f: &Item| json!([f.id.clone(), f.name.clone(), f.parent.clone(), f.folder, f.kind.map(|k| k as i64)]);
         let open = self.open.iter().map(|id| id.clone().into()).collect();
         json!({
             "version": VERSION,
@@ -231,6 +237,8 @@ impl Drive {
                 name: text(1)?,
                 parent: text(2)?,
                 folder: v.get(3)?.as_bool()?,
+                // Прежние версии вид не записывали. Он придёт со следующим списком.
+                kind: v.get(4).and_then(Value::as_u64).map(|k| k as usize),
             })
         };
         let mut drive = Self {
@@ -250,7 +258,8 @@ impl Drive {
 pub(crate) mod tests {
     use super::*;
 
-    const DOC: &str = "application/vnd.google-apps.document";
+    const DOC: &[(&str, usize)] = &[("application/vnd.google-apps.document", 2)];
+    const BOTH: &[(&str, usize)] = &[DOC[0], ("application/vnd.google-apps.spreadsheet", 5)];
 
     pub(crate) fn listing(items: &[(&str, &str, bool)]) -> Listing {
         let item = |(id, parent, folder): &(&str, &str, bool)| {
@@ -269,6 +278,8 @@ pub(crate) mod tests {
         google.lock(fake_google::Google::fill_drive);
         let api = Api::local(google.port);
         assert_eq!(list(&api, DOC).unwrap().items.len(), 6);
+        let kinds: Vec<_> = list(&api, BOTH).unwrap().items.iter().filter_map(|i| i.kind).collect();
+        assert_eq!((kinds.len(), kinds.iter().filter(|k| **k == 5).count()), (9, 3), "таблицы и документы вместе");
         let chosen = ["night", "hours", "club", "lisbon", "fund"].map(str::to_owned);
         google.lock(|g| g.picked = Some(chosen.into()));
         let mut d = Drive::default();

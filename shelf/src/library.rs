@@ -18,7 +18,7 @@ use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
 use crate::icloud::{FileLink, Icloud, Joining, Putting, extension};
 use crate::ooxml::Losses;
 use crate::tr;
-use crate::updates::Updates;
+use crate::updates::{Feed, Updates};
 
 const VERSION: i64 = 1;
 /// Пауза в работе, после которой правки уходят на диск.
@@ -50,6 +50,8 @@ pub struct Kind {
     pub new_doc: &'static str,
     /// Значок и его цвет. Нужен, когда в одном списке лежат документы разных видов.
     pub icon: Option<(&'static Icon, u32)>,
+    /// Такой же документ в Google: тип файла и название продукта. `None`, если таких там не бывает.
+    pub google: Option<(&'static str, &'static str)>,
 }
 
 impl Kind {
@@ -131,6 +133,11 @@ pub trait Body: Default + 'static {
         foreign: Self::FOREIGN,
         new_doc: "New Document",
         icon: None,
+        google: if <Self::Cloud as Cloud<Self>>::MIME.is_empty() {
+            None
+        } else {
+            Some((<Self::Cloud as Cloud<Self>>::MIME, <Self::Cloud as Cloud<Self>>::PRODUCT))
+        },
     }];
     /// Номер вида в [`Body::KINDS`].
     fn kind(&self) -> usize {
@@ -140,6 +147,14 @@ pub trait Body: Default + 'static {
     fn format(&self) -> (&'static str, &'static str) {
         let k = &Self::KINDS[self.kind()];
         (k.ext, k.format)
+    }
+    /// Название продукта Google, где живут такие документы: «Google Docs».
+    fn product(&self) -> Option<&'static str> {
+        Self::KINDS[self.kind()].google.map(|(_, name)| name)
+    }
+    /// Какие файлы Google открывает приложение: тип и номер вида.
+    fn mimes() -> Vec<(&'static str, usize)> {
+        Self::KINDS.iter().enumerate().filter_map(|(i, k)| Some((k.google?.0, i))).collect()
     }
     fn blank(_kind: usize) -> Self {
         Self::default()
@@ -350,9 +365,14 @@ impl Offer {
     }
 }
 
+/// Переменная, которая подменяет папку с документами для проверок.
+pub(crate) fn library_variable(app: &str) -> String {
+    format!("{}_LIBRARY", app.to_uppercase().replace(' ', "_"))
+}
+
 /// Папка с документами. Переменная `<APP>_LIBRARY` подменяет её для проверок.
 pub fn library_folder(app: &str) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os(format!("{}_LIBRARY", app.to_uppercase().replace(' ', "_"))) {
+    if let Some(p) = std::env::var_os(library_variable(app)) {
         return Some(p.into());
     }
     if cfg!(windows) {
@@ -422,6 +442,12 @@ impl<B: Body> Library<B> {
     /// Включает обновление самого приложения.
     pub fn with_updates(mut self, app: &'static str) -> Self {
         self.updates = self.folder.clone().map(|f| Updates::new(app, f));
+        self
+    }
+
+    /// То же, но выпуски лежат на своём сервере.
+    pub fn with_feed(mut self, app: &'static str, feed: Feed) -> Self {
+        self.updates = self.folder.clone().map(|f| Updates::from_feed(app, f, feed));
         self
     }
 

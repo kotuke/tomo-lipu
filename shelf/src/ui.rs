@@ -417,8 +417,8 @@ fn files<S: Shell>(s: &S, spot: Spot) -> Option<Source<'_, S>> {
 
 /// Значок файла, которого ещё нет на полке. Когда виды документов разные, важнее вид, а не место:
 /// где лежит файл, говорит заголовок раздела.
-fn file_mark<B: Body>(name: &str, place: &'static Icon) -> (&'static Icon, Color) {
-    match B::kind_of(&extension(name)).and_then(|k| B::KINDS[k].icon) {
+fn file_mark<B: Body>(f: &Item, place: &'static Icon) -> (&'static Icon, Color) {
+    match f.kind.or_else(|| B::kind_of(&extension(&f.id))).and_then(|k| B::KINDS.get(k)?.icon) {
         Some((i, ink)) => (i, Color::srgb(ink)),
         None => (place, muted()),
     }
@@ -504,7 +504,7 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
                 .gap(6.0)
                 .items_center()
                 .child(text(f.name.clone()).font(font(13.0, 600.0)).grow(1.0).min_w(0.0).truncate())
-                .child(mark_icon(file_mark::<S::Body>(&f.id, source.mark))),
+                .child(mark_icon(file_mark::<S::Body>(f, source.mark))),
         )
         .child(
             text(if opening { tr!("Opening…").into() } else { path })
@@ -595,7 +595,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
             }
             [] => {
                 let (id, press) = (f.id.clone(), source.open);
-                let (sign, ink) = file_mark::<S::Body>(&f.id, source.mark);
+                let (sign, ink) = file_mark::<S::Body>(f, source.mark);
                 let mut line = tree_row(format!("file-{id}"), &f.name, level, None, sign, ink, false)
                     .on_press(move |s: &mut S, tx: &mut Tx| press(s, &id, tx));
                 if source.opening.contains(&f.id) {
@@ -605,7 +605,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
             }
             [i] => rows.push(shelf_row(s, *i, lib.docs[*i].title.clone(), level)),
             tabs => {
-                let (sign, ink) = file_mark::<S::Body>(&f.id, source.mark);
+                let (sign, ink) = file_mark::<S::Body>(f, source.mark);
                 rows.push(fold_row(source, f, sign, ink, open, level));
                 if open {
                     for i in tabs {
@@ -1044,7 +1044,7 @@ fn google_dialog<S: Shell>(s: &S) -> Option<El> {
     let (app, noun) = (S::title(), S::NOUN.to_lowercase());
     let title_of = |id: &str| lib.position(id).map_or("", |i| &lib.docs[i].title);
     let access = tr!("{} can open, change and rename only the files you choose and the ones it creates. It can’t see the rest of your Drive.", app);
-    let copies = tr!("Copies of these files stay on this Mac so you can work offline. They are sent only to Google.").to_owned();
+    let copies = S::google_copies().to_owned();
     let (title, lines) = match lib.asking.as_ref()? {
         Wish::Pick => (
             tr!("Connect Google Drive").to_owned(),
@@ -1204,7 +1204,7 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
             s.check_updates(tx);
         })));
     }
-    if !S::version().is_empty() {
+    if !S::version().is_empty() && lib.updates.is_none() {
         body = body.child(settings_row(None, &tr!("Version {}", S::version()), None));
     }
     let close = |s: &mut S| s.library_mut().settings = false;

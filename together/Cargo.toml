@@ -10,3 +10,6 @@ nimi = { path = "../nimi" }
 pona = { path = "../pona" }
 rune.workspace = true
 shelf.workspace = true
+
+[dev-dependencies]
+fake-google = { path = "../fake-google" }
