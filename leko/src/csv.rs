@@ -57,6 +57,20 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])
 }
 
+/// Расширяет столбцы, где числа не помещаются: наш шрифт крупнее, а обрезанную сумму легко принять за
+/// другую. Годится только для копии: в свой файл такая ширина не вернётся.
+pub(crate) fn roomy(body: &mut Book) {
+    for i in 0..body.sheet.pages().len() {
+        let page = &body.sheet.pages()[i];
+        let mut widths = page.widths;
+        for (p, ..) in page.cells().filter(|(p, ..)| matches!(page.value(*p), Value::Num(_))) {
+            let need = page.display(p).chars().count() as f32 * LETTER + PADDING;
+            widths[p.col] = widths[p.col].max(need.round().min(WIDTH.1));
+        }
+        body.sheet.on(i, |s| *s.widths_mut() = widths);
+    }
+}
+
 /// Ширина столбцов по самому длинному содержимому: в самом файле о ней ничего нет.
 pub(crate) fn fit(body: &mut Book) {
     let mut longest = [0; COLS];

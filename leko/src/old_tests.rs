@@ -29,6 +29,7 @@ fn the_same_workbook_opens_from_every_format() {
         assert_eq!((head.bold, head.color, head.fill, head.align), (true, Some(0xFF0000), Some(0xFFFF99), Some(crate::sheet::HAlign::Center)), "{ext}");
         assert_eq!(s.pages()[0].style(Pos::new(1, 1)).format, Format::Currency(Currency::Rub), "{ext}");
         assert!((160.0..185.0).contains(&s.pages()[0].widths[0]), "{ext}: {}", s.pages()[0].widths[0]);
+        assert!(s.pages()[0].widths[1] > 110.0, "{ext}: сумма помещается целиком");
         assert_eq!(d.notes.into_notes(), ["1 formula was replaced with its value."], "{ext}");
     }
 }

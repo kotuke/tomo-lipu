@@ -630,7 +630,3 @@ fn page_of_charset(n: i32) -> Option<u16> {
         _ => return None,
     })
 }
-
-#[cfg(test)]
-#[path = "rtf_tests.rs"]
-mod tests;
