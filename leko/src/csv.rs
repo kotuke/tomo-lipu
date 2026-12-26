@@ -316,7 +316,7 @@ mod tests {
     fn what_does_not_fit_is_counted() {
         let wide = "1,".repeat(COLS) + "1\n";
         let (b, notes) = open((wide + &"2\n".repeat(ROWS)).as_bytes());
-        assert_eq!(notes, ["2 cells beyond column Z or row 10,000 were left out."]);
+        assert_eq!(notes, ["2 cells beyond column ZZ or row 10,000 were left out."]);
         assert_eq!(b.sheet.last_used(), Pos::new(ROWS - 1, COLS - 1));
     }
 }

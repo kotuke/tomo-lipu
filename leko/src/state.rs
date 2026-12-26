@@ -29,6 +29,11 @@ pub const CELL_FIELD: &str = "cell-field";
 pub const BAR_FIELD: &str = "bar-field";
 pub const NAME_FIELD: &str = "sheet-name";
 
+/// Насколько полно эта версия читает файлы. Растёт, когда Леко начинает понимать в них то, что раньше
+/// пропускал: документ прежней версии перечитывается, а его правки не стирают в файле незнакомое.
+/// 1: столбцы за Z.
+pub const GRADE: u32 = 1;
+
 /// Содержимое документа: книга со всеми листами.
 pub struct Book {
     pub sheet: Sheet,
@@ -37,6 +42,8 @@ pub struct Book {
     /// Высота листа, на которой книга прочитана. У старых документов она меньше [`ROWS`]:
     /// о строках ниже такая книга ничего не знает, и в файле они не удалены.
     pub rows: usize,
+    /// Каким чтением собрана книга, см. [`GRADE`].
+    pub grade: u32,
     /// Книга прочитана версией, которая знает не только доллары. У старых документов суммы в других
     /// валютах записаны обычными числами, а в файле знак есть.
     pub currencies: bool,
@@ -58,7 +65,7 @@ impl Book {
     pub fn new(sheet: Sheet) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mark = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self { mark, sheet, whole: true, rows: ROWS, currencies: true, loose: false, lit: Lit::default() }
+        Self { mark, sheet, whole: true, rows: ROWS, grade: GRADE, currencies: true, loose: false, lit: Lit::default() }
     }
 
     /// Ширина столбцов открытого листа.
@@ -157,7 +164,6 @@ fn follow(op: Op, p: Pos) -> Pos {
 }
 
 /// Где стоит курсор и что сейчас правят. Сама таблица лежит у окна.
-#[derive(Default)]
 pub struct Editor {
     /// Активная ячейка: с неё началось выделение.
     pub anchor: Pos,
@@ -171,6 +177,8 @@ pub struct Editor {
     pub filling: Option<Range>,
     /// Положение прокрутки: пишет сам Rune в момент кадра, читают обработчики.
     pub scroll: Rc<Cell<ScrollPos>>,
+    /// Столбцы, которые сейчас нарисованы: видимые и немного по бокам.
+    pub window: std::ops::Range<usize>,
     /// Что скопировано изнутри приложения: по нему вставка сдвигает формулы.
     copied: Option<Copied>,
     /// Лист, к которому относятся выделение и прокрутка.
@@ -186,6 +194,30 @@ pub struct Editor {
     pub name: TextEdit,
     /// Что нашлось по запросу, по порядку листов и строк.
     found: Memo<Vec<(PageId, Pos)>>,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            anchor: Pos::default(),
+            head: Pos::default(),
+            editing: None,
+            field: TextEdit::default(),
+            menu: None,
+            filling: None,
+            scroll: Rc::default(),
+            // Пока окно не сказало свою ширину: столько хватит самому широкому.
+            window: 0..40,
+            copied: None,
+            shown: 0,
+            spots: HashMap::new(),
+            shape: Shape::default(),
+            pointed: None,
+            naming: None,
+            name: TextEdit::default(),
+            found: Memo::default(),
+        }
+    }
 }
 
 /// Ссылка, вписанная в формулу мышью.
@@ -481,6 +513,22 @@ impl Desk<'_> {
             }
             self.reveal(p, tx);
         }
+    }
+
+    /// Сетку прокрутили или изменили её размер. `true`, если пора нарисовать другие столбцы.
+    pub fn look(&mut self, at: ScrollPos) -> bool {
+        /// Запас по бокам, чтобы рисовать заново не на каждый шаг прокрутки.
+        const SPARE: f32 = 600.0;
+        let (from, to) = (at.offset[0], at.offset[0] + at.viewport[0]);
+        if at.viewport[0] <= 0.0 {
+            return false;
+        }
+        let (a, b) = (self.book.col_at(from), self.book.col_at(to));
+        if self.window.start <= a && b < self.window.end {
+            return false;
+        }
+        self.window = self.book.col_at(from - SPARE)..self.book.col_at(to + SPARE) + 1;
+        true
     }
 
     // --- События окна -------------------------------------------------------------------------

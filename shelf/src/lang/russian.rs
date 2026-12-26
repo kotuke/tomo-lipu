@@ -417,7 +417,7 @@ pub static WORDS: &[(&str, &str)] = &[
         "Файл сохранён в Word 95 или старше, поэтому из него прочитан только текст.",
     ),
     ("There is no room: a sheet holds {} rows.", "Места нет: на листе {} строк."),
-    ("There is no room: a sheet holds {} columns, from A to Z.", "Места нет: на листе {} столбцов, от A до Z."),
+    ("There is no room: a sheet holds {} columns, from A to ZZ.", "Места нет: на листе {} столбцов, от A до ZZ."),
     (
         "An array formula or a data table is in the way. Rows and columns can’t be inserted or deleted inside it.",
         "Мешает формула массива или таблица данных: внутри неё вставлять и удалять строки и столбцы нельзя.",
@@ -435,8 +435,8 @@ pub static WORDS: &[(&str, &str)] = &[
         "Ниже строки {} есть данные, которых здесь не видно. Удалите строки в Excel.",
     ),
     (
-        "There is data beyond column Z, which isn’t shown here. Delete the columns in Excel.",
-        "Правее столбца Z есть данные, которых здесь не видно. Удалите столбцы в Excel.",
+        "There is data beyond column ZZ, which isn’t shown here. Delete the columns in Excel.",
+        "Правее столбца ZZ есть данные, которых здесь не видно. Удалите столбцы в Excel.",
     ),
     (
         "These rows can only be inserted or deleted in Numbers: a filter, highlighting or formulas of other tables depend on them.",
@@ -513,7 +513,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Sum", "Сумма"),
     ("Average", "Среднее"),
     ("Count", "Количество"),
-    ("cell beyond column Z or row 10,000 was left out.", "Не перенеслись ячейки дальше столбца Z или строки 10 000"),
+    ("cell beyond column ZZ or row 10,000 was left out.", "Не перенеслись ячейки дальше столбца ZZ или строки 10 000"),
     ("hidden sheet was left out.", "Не перенеслись скрытые листы"),
     ("chart sheet was left out.", "Не перенеслись листы с диаграммами"),
     ("hidden row or column is now visible.", "Стали видны скрытые строки и столбцы"),
@@ -531,7 +531,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("A sheet is missing from the file.", "В файле не хватает листа."),
     ("The file isn’t readable text.", "Это не текстовый файл."),
     ("The file isn’t Unicode, so its text was read as {}. Check that it looks right.", "Файл не в Unicode, текст прочитан как {}. Проверьте, всё ли правильно."),
-    ("Only columns A–Z and the first 10,000 rows are shown. The rest stays in Google.", "Показаны столбцы A–Z и первые 10 000 строк. Остальное остаётся в Google."),
+    ("Only columns A–ZZ and the first 10,000 rows are shown. The rest stays in Google.", "Показаны столбцы A–ZZ и первые 10 000 строк. Остальное остаётся в Google."),
     ("Charts aren’t shown here. They stay in Google.", "Диаграммы здесь не показаны. Они остаются в Google."),
     ("Merged cells look separate here. They stay merged in Google.", "Объединённые ячейки здесь выглядят отдельными. В Google они остаются объединёнными."),
     ("This cell belongs to a pivot table.", "Эта ячейка входит в сводную таблицу."),

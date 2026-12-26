@@ -306,6 +306,54 @@ fn rows_an_older_version_never_saw_stay_in_the_file() {
     assert!(sheet(&out).contains("<f>SUM(A:A)</f><v>1503</v>"));
 }
 
+/// Книга версии, у которой лист кончался столбцом Z, поверх файла шире.
+#[test]
+fn columns_an_older_version_never_saw_stay_in_the_file() {
+    let xml = concat!(
+        r#"<cols><col min="27" max="27" width="30" customWidth="1"/></cols><sheetData>"#,
+        r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>SUM(A1,AB1)</f><v>8</v></c><c r="AA1" s="1"><v>5</v></c><c r="AB1"><v>7</v></c></row></sheetData>"#,
+    );
+    let bytes = file_with(xml);
+    let now = open(&bytes);
+    assert_eq!((now.sheet.display(at("AB1")), now.widths()[26]), ("7".into(), 210.0));
+    let older = |whole: bool| {
+        let mut v = shelf::Body::save(&now).to_string();
+        // Та версия дальних ячеек не видела, а формулу с ними держала числом.
+        v = v.replace(r#""grade":1"#, r#""grade":0"#).replace("=SUM(A1,AB1)", "8");
+        let mut b = <Book as shelf::Body>::load(&rune::rune_json::parse_owned(&v).unwrap()).unwrap();
+        for p in ["AA1", "AB1"] {
+            b.sheet.set(at(p), "");
+            b.sheet.restyle(Range::new(at(p), at(p)), |s| *s = Style::default());
+        }
+        b.widths_mut()[26] = 104.0;
+        let v = shelf::Body::save(&b);
+        let b = <Book as shelf::Body>::load(&v).unwrap();
+        assert!(b.grade == 0 && shelf::Body::is_outdated(&b));
+        if whole { b } else { alone(b) }
+    };
+    for whole in [true, false] {
+        let mut b = older(whole);
+        assert!(is_same(&b, &open(&bytes)));
+        assert_eq!(sheet(&patch(&b, bytes.clone(), "One").unwrap()), sheet(&bytes), "без правок файл прежний");
+        b.sheet.set(at("A1"), "2");
+        let out = patch(&b, bytes.clone(), "One").unwrap();
+        let back = open(&out);
+        assert!(is_same(&b, &back));
+        assert_eq!((back.sheet.display(at("B1")), back.sheet.display(at("AA1")), back.widths()[26]), ("9".into(), "5.00".into(), 210.0));
+    }
+    // Удалённый столбец подтягивает незнакомые ближе, и они тоже остаются.
+    let mut b = older(true);
+    b.sheet.delete(crate::lines::Axis::Cols, 2, 1);
+    let out = patch(&b, bytes.clone(), "One").unwrap();
+    let back = open(&out);
+    assert!(is_same(&b, &back));
+    assert_eq!((back.sheet.input(at("B1")), back.sheet.display(at("Z1")), back.widths()[25]), ("=SUM(A1,AA1)", "5.00".into(), 210.0));
+    // А нынешняя версия их видит, поэтому стирает по-настоящему.
+    let mut b = open(&bytes);
+    b.sheet.set(at("AB1"), "");
+    assert_eq!(open(&patch(&b, bytes, "One").unwrap()).sheet.display(at("B1")), "1");
+}
+
 /// Книга, которую сохранила версия, знавшая только доллары.
 #[test]
 fn signs_an_older_version_never_saw_stay_in_the_file() {

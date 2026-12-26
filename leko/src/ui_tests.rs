@@ -4,7 +4,7 @@ use rune::{AccessibilityLink, ClipboardContent, Env, Key, KeyEvent, Mods, Runtim
 
 use shelf::ui::{SEARCH_FIELD, SIDEBAR, TITLE_FIELD, TITLEBAR};
 
-use leko::formula::Pos;
+use leko::formula::{COLS, Pos};
 use leko::state::*;
 use leko::{Host, samples};
 
@@ -613,11 +613,32 @@ fn rows_and_columns_are_added_where_they_are_needed() {
     ui.settle();
     assert_eq!((ui.input("B5"), ui.input("C6")), ("Food".into(), "=SUM(C1:C5)".into()));
     // Заполненное до края не выталкиваем, а говорим.
-    ui.0.update(|s: &mut App, _| s.desk().sheet_mut().set(Pos::new(0, 25), "x"));
+    ui.0.update(|s: &mut App, _| s.desk().sheet_mut().set(Pos::new(0, COLS - 1), "x"));
     ui.click_key("menu-lines");
     ui.click_key("item-Add Column Before");
     ui.settle();
-    assert!(ui.0.state.library.notice.take().unwrap().lines[0].contains("26"));
+    assert!(ui.0.state.library.notice.take().unwrap().lines[0].contains("702"));
+}
+
+/// Столбцы за Z рисуются, когда до них докрутили, и в них можно писать.
+#[test]
+fn far_columns_are_drawn_when_scrolled_to() {
+    let mut ui = Ui::new();
+    let key = |ui: &Ui, k: &str| ui.0.find(k).is_some();
+    assert!(key(&ui, "col-A") && !key(&ui, "col-CZ"));
+    let at = Pos::parse("CZ3").unwrap();
+    ui.0.update(move |s: &mut App, tx| s.desk().select(at, at, tx));
+    ui.settle();
+    assert!(key(&ui, "col-CZ") && !key(&ui, "col-A"), "нарисовано только видимое");
+    ui.type_text("7");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!((ui.input("CZ3"), ui.selection()), ("7".into(), "CZ4".to_owned()));
+    // Щелчок попадает в тот столбец, что под курсором.
+    let label = ui.0.find("CZ3").unwrap();
+    ui.press(label);
+    ui.settle();
+    assert_eq!(ui.selection(), "CZ3");
 }
 
 #[test]

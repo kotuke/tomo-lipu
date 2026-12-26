@@ -59,10 +59,10 @@ const DIGIT: f32 = 7.0;
 const APP: &str = "Leko";
 /// Что сказать о ячейках за краем листа: одной и нескольких.
 pub const OUTSIDE: (&str, &str) = (
-    "cell beyond column Z or row 10,000 was left out.",
-    "cells beyond column Z or row 10,000 were left out.",
+    "cell beyond column ZZ or row 10,000 was left out.",
+    "cells beyond column ZZ or row 10,000 were left out.",
 );
-const _: () = assert!(ROWS == 10_000 && COLS == 26, "предел назван в тексте выше");
+const _: () = assert!(ROWS == 10_000 && COLS == 702, "предел назван в тексте выше");
 /// Чёрный из Excel это обычный цвет текста, а не выбранный.
 const BLACK: u32 = 0;
 
@@ -800,26 +800,31 @@ fn agrees(page: &Page, p: Pos, c: &Cell, cx: &Context) -> bool {
 }
 
 /// Отмеченные ячейки с быстрым ответом, есть ли они в прямоугольнике (суммы от угла листа).
-struct Marked(Vec<u32>);
+struct Marked {
+    sums: Vec<u32>,
+    /// Размер отмеченной области вместе с нулевым краем: дальше отметок нет.
+    rows: usize,
+    cols: usize,
+}
 
 impl Marked {
-    const W: usize = COLS + 1;
-
     fn new(cells: &[Pos]) -> Self {
-        let mut v = vec![0; (ROWS + 1) * Self::W];
+        let far = cells.iter().fold((0, 0), |(r, c), p| (r.max(p.row + 2), c.max(p.col + 2)));
+        let (rows, cols) = (far.0.max(1), far.1.max(1));
+        let mut v = vec![0; rows * cols];
         for p in cells {
-            v[(p.row + 1) * Self::W + p.col + 1] = 1;
+            v[(p.row + 1) * cols + p.col + 1] = 1;
         }
-        for i in Self::W..v.len() {
-            if i % Self::W != 0 {
-                v[i] = v[i] + v[i - 1] + v[i - Self::W] - v[i - Self::W - 1];
+        for i in cols..v.len() {
+            if i % cols != 0 {
+                v[i] = v[i] + v[i - 1] + v[i - cols] - v[i - cols - 1];
             }
         }
-        Self(v)
+        Self { sums: v, rows, cols }
     }
 
     fn any(&self, r: Range) -> bool {
-        let at = |row: usize, col: usize| self.0[row * Self::W + col];
+        let at = |row: usize, col: usize| self.sums[row.min(self.rows - 1) * self.cols + col.min(self.cols - 1)];
         at(r.hi.row + 1, r.hi.col + 1) + at(r.lo.row, r.lo.col) > at(r.lo.row, r.hi.col + 1) + at(r.hi.row + 1, r.lo.col)
     }
 }

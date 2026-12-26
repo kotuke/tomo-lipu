@@ -107,7 +107,7 @@ follow, and in the file merged cells, charts, conditional formatting and everyth
 else Leko doesn't show move along. Select several rows to add as many at once.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
 cells to see their sum, average and count. A sheet holds up to 10,000 rows
-and 26 columns. Leko says so when a file has more.
+and 702 columns (up to ZZ), and Leko says so when a file has more.
 
 CSV files from Excel, Google Sheets and other programs open with the right columns
 and letters: Leko works out the separator and the encoding. Values such as `007`,

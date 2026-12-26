@@ -11,8 +11,8 @@ use crate::format::{Format, parse_input};
 use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
 use crate::sheets::Grids;
 use crate::lines::Lines;
-use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, first_name};
-use crate::state::{Book, MIN_COL};
+use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, WIDTH, first_name};
+use crate::state::{Book, GRADE, MIN_COL};
 use crate::xlsx::{self, numbers};
 
 impl Book {
@@ -36,7 +36,8 @@ impl Body for Book {
 
     fn save(&self) -> Value {
         let page = |p: &Page| {
-            let widths: Vec<Value> = p.widths.iter().map(|w| f64::from(*w).into()).collect();
+            let last = p.widths.iter().rposition(|w| *w != WIDTH).map_or(0, |i| i + 1);
+            let widths: Vec<Value> = p.widths[..last].iter().map(|w| f64::from(*w).into()).collect();
             let cells: Vec<Value> = p.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
             let mut page = vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
             // Вставленные и удалённые строки, о которых файл ещё не знает.
@@ -49,6 +50,7 @@ impl Body for Book {
         let pages: Vec<Value> = self.sheet.pages().iter().map(page).collect();
         json!({
             "rows": self.rows as i64,
+            "grade": i64::from(self.grade),
             "currencies": self.currencies,
             "whole": self.whole,
             "open": self.sheet.here() as i64,
@@ -98,6 +100,7 @@ impl Body for Book {
             Some(n) => usize::try_from(n.as_i64()?).ok()?,
             None => OLD_ROWS,
         };
+        book.grade = v.get("grade").and_then(Value::as_u64).and_then(|n| n.try_into().ok()).unwrap_or(0);
         book.sheet.open(v.get("open").and_then(Value::as_u64).unwrap_or(0) as usize);
         book.sheet.reserve(v.get("taken").and_then(Value::as_u64).and_then(|n| n.try_into().ok()).unwrap_or(0));
         Some(book)
@@ -119,7 +122,7 @@ impl Body for Book {
     }
 
     fn is_outdated(&self) -> bool {
-        self.rows < ROWS || !self.currencies || !self.whole
+        self.rows < ROWS || self.grade < GRADE || !self.currencies || !self.whole
     }
 
     fn preview(&self) -> String {
