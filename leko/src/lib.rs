@@ -18,5 +18,5 @@ mod store;
 mod view;
 mod xlsx;
 
-pub use state::{Book, Desk, Editor, Host, Sight, key};
+pub use state::{Book, Desk, Editor, Host, Sight, finder, key};
 pub use view::view;

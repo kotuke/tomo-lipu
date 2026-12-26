@@ -619,3 +619,47 @@ fn rows_and_columns_are_added_where_they_are_needed() {
     ui.settle();
     assert!(ui.0.state.library.notice.take().unwrap().lines[0].contains("26"));
 }
+
+#[test]
+fn finding_crosses_sheets_and_replacing_is_one_step() {
+    let mut ui = Ui::new();
+    ui.click_key("new-doc");
+    for (cell, text) in [("A1", "Аванс"), ("B2", "2400"), ("A3", "=B2*2"), ("C1", "остаток аванса")] {
+        ui.0.state.desk().sheet_mut().set(Pos::parse(cell).unwrap(), text);
+    }
+    ui.click_key("add-sheet");
+    ui.0.state.desk().sheet_mut().set(Pos::parse("B5").unwrap(), "АВАНС 2400");
+    ui.settle();
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.type_text("аванс");
+    let found = |ui: &Ui| (leko::finder().found)(&ui.0.state);
+    assert_eq!((found(&ui).count, ui.selection().as_str()), (3, "B5"));
+    ui.key(Key::Enter);
+    assert_eq!((ui.0.state.sight().sheet().here(), ui.selection().as_str()), (0, "A1"), "по кругу и на другой лист");
+    ui.key(Key::Enter);
+    assert_eq!(ui.selection(), "C1");
+    ui.cmd('a');
+    ui.type_text("4800");
+    assert_eq!((found(&ui).count, ui.selection().as_str()), (1, "A3"), "формулу находят по результату");
+    ui.click_key("find-replace");
+    ui.type_text("1");
+    ui.click_key("replace-all");
+    assert_eq!(ui.input("A3"), "=B2*2", "результат формулы заменить нельзя");
+    ui.click_key("find-close");
+    ui.0.state.library.find.query.replace_text("2400");
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.0.state.library.find.query.replace_text("2400");
+    ui.0.state.library.find.with.replace_text("100");
+    ui.settle();
+    ui.click_key("find-replace");
+    ui.click_key("replace-all");
+    ui.0.state.desk().sheet_mut().open(0);
+    assert_eq!((ui.input("B2").as_str(), ui.shown("A3").as_str()), ("100", "200"));
+    assert_eq!(ui.0.state.sight().sheet().pages()[1].input(Pos::parse("B5").unwrap()), "АВАНС 100");
+    ui.0.state.desk().sheet_mut().undo();
+    ui.0.state.desk().sheet_mut().open(0);
+    assert_eq!(ui.input("B2"), "2400");
+    assert_eq!(ui.0.state.sight().sheet().pages()[1].input(Pos::parse("B5").unwrap()), "АВАНС 2400");
+}

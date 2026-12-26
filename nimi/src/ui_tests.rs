@@ -500,3 +500,32 @@ fn everything_is_shown_in_russian() {
         ui.settle();
     });
 }
+
+#[test]
+fn finding_walks_the_document_and_replacing_keeps_the_formatting() {
+    let mut ui = Ui::blank();
+    ui.type_text("Аванс, аванс и аванс");
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.type_text("аванс");
+    let found = |ui: &Ui| (nimi::finder().found)(&ui.0.state);
+    assert_eq!((found(&ui).count, ui.0.state.sight().edit().selected()), (3, "Аванс"));
+    ui.key(Key::Enter);
+    ui.key(Key::Enter);
+    assert_eq!(found(&ui).at, Some(2));
+    ui.key_mods(Key::Enter, Mods { shift: true, ..Mods::default() });
+    assert_eq!(found(&ui).at, Some(1));
+    ui.click_key("find-case");
+    assert_eq!(found(&ui).count, 2);
+    ui.click_key("find-case");
+    ui.click_key("find-replace");
+    ui.type_text("Остаток");
+    ui.key(Key::Enter);
+    assert_eq!((ui.text(), found(&ui).at), ("Аванс, Остаток и аванс", Some(1)), "следующее уже выбрано");
+    ui.click_key("replace-all");
+    assert_eq!(ui.text(), "Остаток, Остаток и Остаток");
+    ui.click_key("find-close");
+    assert!(ui.0.find("find-bar").is_none());
+    ui.cmd('z');
+    assert_eq!(ui.text(), "Аванс, Остаток и аванс", "вся замена это один шаг, и фокус снова в тексте");
+}

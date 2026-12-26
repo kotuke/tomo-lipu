@@ -300,3 +300,41 @@ fn a_table_is_edited_cell_by_cell() {
     ui.settle();
     assert!(!ui.text().contains("zzz") && ui.0.state.sight().editor.cell.is_none());
 }
+
+#[test]
+fn finding_sees_tables_and_the_reading_view() {
+    let mut ui = Ui::blank();
+    ui.0.state.desk().edit_mut().replace_text("Цена **це**на\n\n| цена | b |\n|------|---|\n| 1 | Цена |\n\nконец");
+    ui.settle();
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.type_text("цена");
+    let found = |ui: &Ui| (pona::finder().found)(&ui.0.state);
+    assert_eq!(found(&ui).count, 3);
+    ui.key(Key::Enter);
+    ui.click_key("find-replace");
+    ui.type_text("a|b");
+    ui.click_key("replace-one");
+    assert!(ui.text().contains("| a\\|b | b |"), "черта в ячейке не делит её: {}", ui.text());
+    ui.cmd('f');
+    ui.0.state.desk().toggle_reading(&mut Default::default());
+    ui.settle();
+    assert_eq!(found(&ui).count, 3, "на готовой странице слово собрано из кусков");
+    ui.click_key("find-next");
+    assert!(found(&ui).at.is_some());
+    ui.click_key("replace-all");
+    assert_eq!(ui.text().matches("a|b").count(), 1);
+    assert_eq!(ui.text().matches("a\\|b").count(), 2);
+    assert!(!ui.0.state.sight().is_reading());
+}
+
+#[test]
+fn the_table_signs_are_not_found() {
+    let mut ui = Ui::blank();
+    ui.0.state.desk().edit_mut().replace_text("a-b\n\n| x | y |\n|---|---|\n| 1 | 2-3 |");
+    ui.settle();
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.type_text("-");
+    assert_eq!((pona::finder().found)(&ui.0.state).count, 2);
+}

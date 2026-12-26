@@ -13,6 +13,7 @@ use std::time::Duration;
 use rune::rune_json::{self, Value, json};
 use rune::{Icon, TextEdit, Tx, WakeKey, WindowPlacement};
 
+use crate::find::Find;
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
 use crate::icloud::{FileLink, Icloud, Joining, Putting, extension};
 use crate::ooxml::Losses;
@@ -280,6 +281,7 @@ pub struct Library<B: Body> {
     pub sidebar: bool,
     hidden_offers: Vec<Offer>,
     pub(crate) updates: Option<Updates>,
+    pub find: Find,
     /// Поле с новым названием, пока документ переименовывают.
     pub title: TextEdit,
     pub renaming: bool,
@@ -382,6 +384,7 @@ impl<B: Body> Library<B> {
             sidebar: true,
             hidden_offers: Vec::new(),
             updates: None,
+            find: Find::default(),
             title: TextEdit::default(),
             renaming: false,
             confirm_delete: None,

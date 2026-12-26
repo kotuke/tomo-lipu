@@ -3,9 +3,11 @@
 //! Редактор не знает, в каком окне он стоит: окно реализует [`Host`] и отдаёт ему состояние и
 //! открытый документ.
 
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
+use std::rc::Rc;
 
 use rune::{Block, Key, KeyEvent, Mark, TextEdit, Tx};
+use shelf::find::{self, FOUND_MARK, Finder, Found, Memo};
 use shelf::ui::{EDIT_MARK, LINK_FIELD};
 use shelf::{Shell, commands};
 use shelf::words::link_url;
@@ -41,6 +43,8 @@ pub struct Editor {
     pub link: TextEdit,
     /// Введённый адрес не похож на адрес.
     pub bad_link: bool,
+    /// Что нашлось по запросу.
+    found: Memo<Vec<Range<usize>>>,
 }
 
 /// Окно, в котором открыт документ.
@@ -56,6 +60,38 @@ pub trait Host: Shell {
     fn desk(&mut self) -> Desk<'_> {
         let (editor, text) = self.parts_mut();
         Desk { editor, text }
+    }
+}
+
+// --- Поиск ----------------------------------------------------------------------------------------
+
+/// Места, где встретился запрос.
+pub fn places<H: Host>(s: &H) -> Rc<Vec<Range<usize>>> {
+    let Some(q) = s.library().find.query() else { return Rc::default() };
+    let sight = s.sight();
+    let text = &sight.edit().text;
+    sight.editor.found.get((text, q.key()), || q.places(text))
+}
+
+pub fn finder<H: Host>() -> Finder<H> {
+    Finder {
+        found: |s| {
+            let all = places(s);
+            Found { count: all.len(), at: find::at(s.sight().edit(), &all) }
+        },
+        seek: |s, to, tx| {
+            let all = places(s);
+            if find::seek(s.desk().edit_mut(), &all, to) {
+                tx.scroll_center_unless_visible_in(PAGE, FOUND_MARK);
+            }
+        },
+        swap: |s, all, _| {
+            let places = places(s);
+            let with = s.library().find.with.text.clone();
+            find::swap(s.desk().edit_mut(), &places, all, |_| with.clone())
+        },
+        seed: |s| s.sight().edit().selected().to_owned(),
+        leave: |_, tx| tx.focus(EDITOR, false),
     }
 }
 

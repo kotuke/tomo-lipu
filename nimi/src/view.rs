@@ -3,6 +3,7 @@
 use rune::tok::TextStyle;
 use rune::{Block, Color, Cx, El, Icon, Mark, RichStyle, Span, Tx, col, el, text_input};
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, ink, muted, swatch_button, tone, white};
+use shelf::find;
 use shelf::words::{counts, grouped};
 use shelf::{commands, icons as ic, tr};
 
@@ -32,7 +33,7 @@ const COLORS: [(&str, Option<u32>); 6] = [
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("text-editor").child(toolbar(s, cx)).child(page::<H>(s.sight()));
+    let main = col().key("text-editor").child(toolbar(s, cx)).children(find::bar(s)).child(page(s));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -115,7 +116,9 @@ fn edits(s: Sight<'_>) -> impl Iterator<Item = Span> {
     lit.map(|r| Span { bg: Some(ui::edited()), ..Span::new(r.start, r.end) })
 }
 
-fn page<H: Host>(s: Sight) -> El {
+fn page<H: Host>(s: &H) -> El {
+    let places = places(s);
+    let s = s.sight();
     let rich = RichStyle {
         code_bg: tone(0xEAF1FA, 0xEEEEF0),
         code_block_bg: tone(0xF1F6FC, 0xF5F5F6),
@@ -134,12 +137,13 @@ fn page<H: Host>(s: Sight) -> El {
         .caret(accent(), accent().alpha(0.22))
         .rich_style(rich)
         .pill_colors(tone(0xE1EEFC, 0xE7E7EA), Some(tone(0x1F5FB8, 0x1D1D1F)))
-        .spans(headings(s).chain(underlines(s)).chain(edits(s)).collect::<Vec<_>>())
+        .spans(headings(s).chain(underlines(s)).chain(edits(s)).chain(find::spans(s.edit(), &places)).collect::<Vec<_>>())
         .spellcheck(true)
         .indent_with_tab(true)
         .return_inserts_newline(true)
         .on_edit(|s: &mut H| &mut s.desk().text.edit);
     let editor = ui::edit_mark(editor, commands::here(s.text).map(|r| r.start.min(s.edit().text.len())).filter(|p| s.edit().text.is_char_boundary(*p)));
+    let editor = find::mark(editor, find::at(s.edit(), &places).map(|i| places[i].start));
     let sheet = col()
         .w_full()
         .max_w(PAGE_W)
@@ -206,11 +210,15 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             ));
         }
         Menu::More => {
-            let items: [(&str, Action<H>); 5] = [
+            let items: [(&str, Action<H>); 6] = [
                 ("Undo", |s, tx| s.desk().change(tx, |e| e.undo())),
                 ("Redo", |s, tx| s.desk().change(tx, |e| e.redo())),
                 ("Insert Divider", |s, tx| s.desk().change(tx, |e| e.insert_rule())),
                 ("Clear Formatting", |s, tx| s.desk().clear_formatting(tx)),
+                ("Find…", |s, tx| {
+                    s.desk().menu = None;
+                    s.start_find(tx);
+                }),
                 ("Export…", H::export),
             ];
             let last: [(&str, Action<H>); 2] = [("Rename…", H::start_rename), ("Move to Trash…", H::ask_delete)];

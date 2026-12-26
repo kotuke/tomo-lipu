@@ -1,14 +1,14 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
-use shelf::{Notice, commands, icons as ic, tr};
+use shelf::{Notice, commands, find, icons as ic, tr};
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerEvent, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
 use crate::lines::Axis;
-use crate::sheet::HAlign;
+use crate::sheet::{HAlign, PageId};
 use crate::state::*;
 
 type Action<H> = fn(&mut H, &mut Tx);
@@ -47,7 +47,7 @@ fn cell_font(bold: bool, italic: bool) -> TextStyle {
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("sheet-editor").child(toolbar(s, cx)).child(formula_bar::<H>(s.sight())).child(grid::<H>(s.sight())).child(tabs::<H>(s.sight()));
+    let main = col().key("sheet-editor").child(toolbar(s, cx)).children(find::bar(s)).child(formula_bar::<H>(s.sight())).child(grid(s)).child(tabs::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -157,7 +157,8 @@ fn field_key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.desk().field_key(ev, tx)
 }
 
-fn grid<H: Host>(s: Sight) -> El {
+fn grid<H: Host>(h: &H) -> El {
+    let s = h.sight();
     let width = GUTTER + s.book.col_x(COLS);
     let numbers = col()
         .key("numbers")
@@ -254,6 +255,7 @@ fn row_number<H: Host>(s: &H, r: usize) -> El {
 }
 
 fn grid_row<H: Host>(s: &H, r: usize) -> El {
+    let places = places(s);
     let s = s.sight();
     let sel = s.selection();
     let on = (sel.lo.row..=sel.hi.row).contains(&r);
@@ -261,7 +263,7 @@ fn grid_row<H: Host>(s: &H, r: usize) -> El {
     let above = r == sel.hi.row || s.editing.is_some_and(|e| e.pos.row == r);
     let mut line = row().w_full().h(ROW).paint_order(i16::from(above));
     for c in 0..COLS {
-        line = line.child(cell(s, Pos::new(r, c), sel));
+        line = line.child(cell(s, &places, Pos::new(r, c), sel));
     }
     if on {
         line = line.child(outline(s, sel, r, accent(), 2.0));
@@ -282,7 +284,7 @@ fn grid_row<H: Host>(s: &H, r: usize) -> El {
     line
 }
 
-fn cell(s: Sight, p: Pos, sel: Range) -> El {
+fn cell(s: Sight, places: &[(PageId, Pos)], p: Pos, sel: Range) -> El {
     let sheet = s.sheet();
     let st = sheet.style(p);
     let mut e = row()
@@ -297,6 +299,10 @@ fn cell(s: Sight, p: Pos, sel: Range) -> El {
     // Места идут по строкам и столбцам.
     if commands::lit(s.book).binary_search(&(s.sheet().here_id(), p)).is_ok() {
         e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui::edited()));
+    }
+    if !places.is_empty() && is_found(s, places, p) {
+        let color = if p == s.anchor { find::here_tint() } else { find::match_tint() };
+        e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(color));
     }
     if sel.contains(p) && !sel.is_single() {
         let mut shade = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(tint());
@@ -588,11 +594,12 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             "menu-lines"
         }
         Menu::More => {
-            let items: [(&str, Action<H>); 5] = [
+            let items: [(&str, Action<H>); 6] = [
                 ("Undo", |s, tx| s.desk().undo(tx)),
                 ("Redo", |s, tx| s.desk().redo(tx)),
                 ("Clear Contents", |s, _| s.desk().clear()),
                 ("Clear Formatting", |s, tx| s.desk().restyle(tx, |st| *st = Default::default())),
+                ("Find…", H::start_find),
                 ("Export…", H::export),
             ];
             let last: [(&str, Action<H>); 2] = [("Rename…", H::start_rename), ("Move to Trash…", H::ask_delete)];

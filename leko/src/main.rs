@@ -2,6 +2,7 @@
 
 use leko::{Book, Editor, Host, samples};
 use rune::{Color, KeyEvent, Tx};
+use shelf::find::Finder;
 use shelf::ui::Theme;
 use shelf::{Library, Shell, library_folder};
 
@@ -71,6 +72,10 @@ impl Shell for App {
 
     fn library_mut(&mut self) -> &mut Library<Book> {
         &mut self.library
+    }
+
+    fn finder(&self) -> Option<Finder<Self>> {
+        Some(leko::finder())
     }
 
     fn leave(&mut self, tx: &mut Tx) {

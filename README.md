@@ -56,6 +56,9 @@ a sheet back as `.csv`.
   `12 500,50 ₽`, `10.04.2027`, `=IF(A1>0,5;1;2)`. Files stay the same in both languages.
 - **Saves as you type.** Your documents are in the sidebar, with search across
   all of them.
+- **Find and replace.** `⌘F` in all three apps, `⌘G` for the next match and `⌥⌘F` to
+  replace. Leko looks in every sheet of the workbook: at what cells show, and at
+  formulas when you start with `=`. Replace All is undone in one step.
 - **iCloud Drive.** Your folders appear in the sidebar. Edits go into the same
   file, and its original version stays in
   `~/Library/Application Support/<app>/Originals`.
