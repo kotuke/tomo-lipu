@@ -7,7 +7,7 @@
 use rune::rune_json::{Value, json};
 use rune::{Cx, El, Env, Key, KeyEvent, Runtime, Tx};
 use shelf::commands::{self, Commands, Turn, version};
-use shelf::google::Local;
+use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, escape};
 use shelf::ui::Theme;
 use shelf::{Body, Doc, Imported, Kind, Library, Shell, icons};
 
@@ -28,6 +28,143 @@ macro_rules! each {
     };
 }
 
+/// Номер таблиц в [`Body::KINDS`].
+const SHEET: usize = 1;
+
+/// Документ или таблица, какими они лежат в Google.
+type Letter = <nimi::Text as Body>::Cloud;
+type Table = <leko::Book as Body>::Cloud;
+
+#[derive(Clone, PartialEq)]
+enum Sky {
+    Text(Letter),
+    Sheet(Table),
+}
+
+/// Вкладки файла, прочитанного редактором своего вида.
+fn tabs<C>(o: Opened<C>, wrap: fn(C) -> Sky) -> Opened<Sky> {
+    let tab = |t: Tab<C>| Tab { id: t.id, title: t.title, state: wrap(t.state), notes: t.notes };
+    Opened { title: o.title, tabs: o.tabs.into_iter().map(tab).collect() }
+}
+
+fn pulled<C>(p: Pulled<C>, wrap: fn(C) -> Sky) -> Pulled<Sky> {
+    Pulled { title: p.title, tab: p.tab, state: p.state.map(wrap) }
+}
+
+fn edits<C>(e: Edits<C>, wrap: fn(C) -> Sky) -> Edits<Sky> {
+    Edits { requests: e.requests, after: wrap(e.after), shape: e.shape }
+}
+
+impl Cloud<Any> for Sky {
+    const MIME: &'static str = "";
+    const PRODUCT: &'static str = "Google Drive";
+
+    fn save(&self) -> Value {
+        match self {
+            Self::Text(c) => json!({ "text": c.save() }),
+            Self::Sheet(c) => json!({ "sheet": c.save() }),
+        }
+    }
+
+    fn load(v: &Value) -> Option<Self> {
+        match v.get("text") {
+            Some(v) => Letter::load(v).map(Self::Text),
+            None => Table::load(v.get("sheet")?).map(Self::Sheet),
+        }
+    }
+
+    fn url(file: &str, _: &str) -> String {
+        format!("https://drive.google.com/open?id={}", escape(file))
+    }
+
+    fn address(&self, file: &str, tab: &str) -> String {
+        match self {
+            Self::Text(c) => c.address(file, tab),
+            Self::Sheet(c) => c.address(file, tab),
+        }
+    }
+
+    fn create(api: &Api, title: &str) -> Result<String, ApiError> {
+        Letter::create(api, title)
+    }
+
+    fn create_kind(api: &Api, kind: usize, title: &str) -> Result<String, ApiError> {
+        if kind == SHEET { Table::create(api, title) } else { Letter::create(api, title) }
+    }
+
+    fn open(api: &Api, file: &str) -> Result<Opened<Self>, ApiError> {
+        let mime = api.mime(file)?;
+        if mime == Table::MIME {
+            Table::open(api, file).map(|o| tabs(o, Self::Sheet))
+        } else if mime == Letter::MIME {
+            Letter::open(api, file).map(|o| tabs(o, Self::Text))
+        } else {
+            Err(ApiError::Missing)
+        }
+    }
+
+    fn pull(api: &Api, file: &str, tab: &str, have: &Self) -> Result<Pulled<Self>, ApiError> {
+        match have {
+            Self::Text(c) => Letter::pull(api, file, tab, c).map(|p| pulled(p, Self::Text)),
+            Self::Sheet(c) => Table::pull(api, file, tab, c).map(|p| pulled(p, Self::Sheet)),
+        }
+    }
+
+    fn push(&self, api: &Api, file: &str, requests: Vec<Value>) -> Result<(), ApiError> {
+        match self {
+            Self::Text(c) => c.push(api, file, requests),
+            Self::Sheet(c) => c.push(api, file, requests),
+        }
+    }
+
+    fn body(&self) -> Any {
+        match self {
+            Self::Text(c) => Any::Text(c.body()),
+            Self::Sheet(c) => Any::Sheet(c.body()),
+        }
+    }
+
+    fn attach(&self, body: &mut Any) {
+        match (self, body) {
+            (Self::Text(c), Any::Text(b)) => c.attach(b),
+            (Self::Sheet(c), Any::Sheet(b)) => c.attach(b),
+            _ => {}
+        }
+    }
+
+    fn is_busy(body: &Any) -> bool {
+        match body {
+            Any::Text(b) => Letter::is_busy(b),
+            Any::Sheet(b) => Table::is_busy(b),
+            _ => false,
+        }
+    }
+
+    fn is_whole(&self) -> bool {
+        match self {
+            Self::Text(c) => c.is_whole(),
+            Self::Sheet(c) => c.is_whole(),
+        }
+    }
+
+    fn merge(&self, remote: &Self, body: &mut Any, side: Option<Side>) -> Result<(), Vec<String>> {
+        match (self, remote, body) {
+            (Self::Text(a), Self::Text(b), Any::Text(t)) => a.merge(b, t, side),
+            (Self::Sheet(a), Self::Sheet(b), Any::Sheet(t)) => a.merge(b, t, side),
+            // Вид документа и его связи меняются только вместе.
+            _ => Ok(()),
+        }
+    }
+
+    fn edits(&self, tab: &str, body: &mut Any, put_back: &mut bool) -> Option<Edits<Self>> {
+        match (self, body) {
+            (Self::Text(c), Any::Text(b)) => c.edits(tab, b, put_back).map(|e| edits(e, Self::Text)),
+            (Self::Sheet(c), Any::Sheet(b)) => c.edits(tab, b, put_back).map(|e| edits(e, Self::Sheet)),
+            _ => None,
+        }
+    }
+}
+
 impl Default for Any {
     fn default() -> Self {
         Self::Note(pona::Note::default())
@@ -35,7 +172,7 @@ impl Default for Any {
 }
 
 impl Body for Any {
-    type Cloud = Local;
+    type Cloud = Sky;
     const EXT: &'static str = "md";
     const FORMAT: &'static str = "Document";
     const KINDS: &'static [Kind] = &[
@@ -325,7 +462,7 @@ fn every_command_describes_itself() {
         assert!(f.get("description").unwrap().as_str().unwrap().ends_with('.'), "{}", c.name);
         let params = f.get("parameters").unwrap();
         let fields = params.get("properties").unwrap().as_object().unwrap();
-        assert!(fields.iter().all(|(_, p)| p.get("description").is_some_and(|d| d.as_str().unwrap().ends_with('.'))));
+        assert!(fields.iter().all(|(_, p)| { p.get("description").is_some_and(|d| d.as_str().unwrap().ends_with('.')) }));
         let required = params.get("required").unwrap().as_array().unwrap();
         assert_eq!(required.iter().any(|r| r.as_str() == Some("version")), c.edits, "{}", c.name);
     }
@@ -375,5 +512,82 @@ fn files_of_every_kind_open_in_place_and_go_back() {
     }
     assert!(ui.0.find("file-com~apple~CloudDocs/photo.png").is_none());
     ui.click("doc-sheet");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Ждёт ответов поддельного Google.
+#[track_caller]
+fn until(ui: &mut Ui, ready: impl Fn(&App) -> bool) {
+    for _ in 0..600 {
+        ui.settle();
+        if ready(&ui.0.state) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let lib = &ui.0.state.library;
+    panic!("не дождались: {} {:?}", lib.status_text(), lib.notice.as_ref().map(|n| (&n.title, &n.lines)));
+}
+
+#[test]
+fn google_documents_and_sheets_share_one_window() {
+    let google = fake_google::start(0);
+    google.lock(fake_google::Google::fill_with_samples);
+    let dir = std::env::temp_dir().join(format!("together-google-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut ui = Ui::new();
+    let docs = std::mem::take(&mut ui.0.state.library.docs);
+    ui.0.state.library = Library::open(dir.clone(), || docs).with_local_google("Together", google.port);
+    until(&mut ui, |s| s.library.drive().is_some_and(|d| d.has("brief") && d.has("budget")));
+    for (file, kind) in [("brief", 0), ("budget", SHEET)] {
+        ui.click(&format!("file-{file}"));
+        until(&mut ui, |s| s.library.doc().link.as_ref().is_some_and(|l| l.file == file));
+        assert_eq!(ui.0.state.library.doc().kind(), kind);
+        // О таблицах и картинках документа рассказывает окно поверх остального.
+        ui.0.state.library.notice = None;
+        ui.settle();
+    }
+    // Правка таблицы доходит до Google, а чужая правка до таблицы.
+    ui.type_text("11");
+    ui.enter();
+    until(&mut ui, |s| s.library.status_text() == "Saved in Google Sheets");
+    assert!(google.lock(|g| g.calls["batchUpdate"]) > 0);
+
+    // Свой документ уходит в Google тем видом, каким был, а заметке там места нет.
+    ui.click("doc-text");
+    ui.click(nimi::state::EDITOR);
+    ui.type_text("typed");
+    let send = |ui: &mut Ui| {
+        ui.0.update(|s: &mut App, tx| {
+            let id = s.library.doc().id.clone();
+            s.upload_doc(id, tx);
+        })
+    };
+    send(&mut ui);
+    until(&mut ui, |s| s.library.status_text() == "Saved in Google Docs");
+    assert_eq!(google.lock(|g| (g.docs.len(), g.sheets.len())), (2, 1));
+    ui.click("doc-note");
+    send(&mut ui);
+    let said = ui.0.state.library.notice.take().unwrap();
+    assert_eq!(said.title, "Can’t save to Google");
+
+    // Пока документ правит помощник, в Google ничего не уходит.
+    ui.click("doc-text");
+    ui.0.state.library.hold_back(Some("text".into()));
+    ui.ask("insert", json!({ "after": 1, "html": "<p>asked</p>" }));
+    let sent = google.lock(|g| g.calls["batchUpdate"]);
+    for _ in 0..12 {
+        ui.settle();
+    }
+    assert_eq!(google.lock(|g| g.calls["batchUpdate"]), sent);
+    ui.0.state.library.hold_back(None);
+    until(&mut ui, |s| s.library.status_text() == "Saved in Google Docs");
+    assert!(google.lock(|g| g.calls["batchUpdate"]) > sent);
+
+    // Связь переживает перезапуск.
+    ui.0.update(|s: &mut App, tx| s.quit(tx));
+    let library = Library::<Any>::open(dir.clone(), Vec::new);
+    let linked = |file: &str| library.docs.iter().find(|d| d.link.as_ref().is_some_and(|l| l.file == file)).map(|d| d.kind());
+    assert_eq!((linked("brief"), linked("budget")), (Some(0), Some(SHEET)));
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -149,6 +149,12 @@ impl Api {
         Ok(token)
     }
 
+    /// Тип файла на Диске: по нему окно с документами разных видов узнаёт, чем файл открыть.
+    pub fn mime(&self, file: &str) -> Result<String, ApiError> {
+        let url = format!("{}/drive/v3/files/{}?fields=mimeType&supportsAllDrives=true", self.hosts.drive, escape(file));
+        Ok(self.get(&url)?.get("mimeType").and_then(Value::as_str).unwrap_or_default().to_owned())
+    }
+
     pub fn get(&self, url: &str) -> Result<Value, ApiError> {
         self.call(Method::GET, url, None)
     }

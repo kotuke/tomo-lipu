@@ -217,6 +217,11 @@ it again after visible changes to the interface.
 Installed apps read `update.json` from the latest release and install only what is
 signed with the same Developer ID certificate. See [updates.rs](shelf/src/updates.rs).
 
+An app built on `shelf` can keep its releases on its own server instead, for Windows too:
+the list of versions is signed with an Ed25519 key, and the app installs only a file whose
+size and SHA-256 match that list. See `Feed` in the same file. An app that opens several
+kinds of documents can connect them all to Google at once, as [together](together/src/lib.rs) does.
+
 ## Name
 
 *Tomo lipu* is Toki Pona for a library, literally "a house of documents". *Nimi* means

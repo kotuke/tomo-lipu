@@ -48,6 +48,16 @@ pub trait Shell: Sized + 'static {
         t(Self::NAME)
     }
 
+    /// Политика конфиденциальности на языке интерфейса.
+    fn privacy() -> &'static str {
+        if is_russian() { PRIVACY_RU } else { PRIVACY }
+    }
+
+    /// Куда уходят копии файлов Google. Приложение, которое отправляет их ещё куда-то, обязано это назвать.
+    fn google_copies() -> &'static str {
+        tr!("Copies of these files stay on this Mac so you can work offline. They are sent only to Google.")
+    }
+
     fn theme() -> Theme;
     fn library(&self) -> &Library<Self::Body>;
     fn library_mut(&mut self) -> &mut Library<Self::Body>;
@@ -210,13 +220,15 @@ pub trait Shell: Sized + 'static {
                 .separator()
                 .item(PopupItem::new("reveal", tr!("Show in Finder")))
                 .item(PopupItem::new("unlink", lib.place_name(Spot::Icloud).words("Disconnect from {}", "Disconnect from the Server")));
-        } else if lib.has_google() {
+        } else if let Some(d) = lib.position(id).map(|i| &lib.docs[i])
+            && let Some(name) = d.product().map(t).filter(|_| lib.has_google() || d.link.is_some())
+        {
             menu = menu.separator();
-            menu = if lib.position(id).is_some_and(|i| lib.docs[i].link.is_some()) {
-                menu.item(PopupItem::new("browse", tr!("Open in {}", product::<Self>())))
+            menu = if d.link.is_some() {
+                menu.item(PopupItem::new("browse", tr!("Open in {}", name)))
                     .item(PopupItem::new("unlink", tr!("Disconnect from Google")))
             } else {
-                menu.item(PopupItem::new("upload", tr!("Save to {}", product::<Self>())))
+                menu.item(PopupItem::new("upload", tr!("Save to {}", name)))
             };
         }
         if lib.can_put(id) {
@@ -365,7 +377,7 @@ pub trait Shell: Sized + 'static {
     }
 
     fn show_privacy(&mut self, tx: &mut Tx) {
-        if let Err(e) = tx.open_url_redacted(if is_russian() { PRIVACY_RU } else { PRIVACY }) {
+        if let Err(e) = tx.open_url_redacted(Self::privacy()) {
             self.library_mut().notice = Some(failure(tr!("Can’t open the browser"), &e.to_string()));
         }
     }
@@ -528,9 +540,15 @@ pub trait Shell: Sized + 'static {
             lib.notice = Some(failure(title, line));
             return;
         }
-        if lib.position(&id).is_some_and(|i| lib.docs[i].link.is_some()) {
+        let Some(d) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
+        let Some(name) = d.product().map(t) else {
+            let line = tr!("Only documents and sheets can be kept there.");
+            lib.notice = Some(failure(tr!("Can’t save to Google"), line));
+            return;
+        };
+        if d.link.is_some() {
             let line = tr!("Changes are saved there on their own, a moment after you make them.");
-            lib.notice = Some(failure(&tr!("Already in {}", product::<Self>()), line));
+            lib.notice = Some(failure(&tr!("Already in {}", name), line));
             return;
         }
         lib.wish(Wish::Upload(id));
@@ -546,11 +564,11 @@ pub trait Shell: Sized + 'static {
         let lib = self.library_mut();
         let link = lib.position(id).and_then(|i| lib.docs[i].link.as_ref());
         let Some(l) = link else {
-            let line = tr!("Choose Save to {} first.", product::<Self>());
+            let line = tr!("Choose Save to {} first.", lib.doc().product().map_or(product::<Self>(), t));
             lib.notice = Some(failure(&tr!("This {} isn’t in Google", Self::NOUN.to_lowercase()), &line));
             return;
         };
-        let url = <Self::Body as Body>::Cloud::url(&l.file, &l.tab);
+        let url = l.base.address(&l.file, &l.tab);
         if let Err(e) = tx.open_url_redacted(&url) {
             lib.notice = Some(failure(tr!("Can’t open the browser"), &e.to_string()));
         }
@@ -566,15 +584,11 @@ pub trait Shell: Sized + 'static {
         let lib = self.library();
         let put: Command<Self> = (lib.service().map_or("Save to the Server…", |s| s.save), Self::put_open_doc);
         let mut items: Vec<_> = lib.can_put(&lib.doc().id).then_some(put).into_iter().collect();
-        if !lib.has_google() || lib.doc().file.is_some() {
-            return items;
+        if lib.doc().link.is_some() {
+            items.push(("Open in Browser", Self::open_in_browser));
+        } else if lib.has_google() && lib.doc().file.is_none() && lib.doc().product().is_some() {
+            items.push(("Save to Google", Self::save_to_google));
         }
-        let this: Command<Self> = if lib.doc().link.is_some() {
-            ("Open in Browser", Self::open_in_browser)
-        } else {
-            ("Save to Google", Self::save_to_google)
-        };
-        items.push(this);
         items
     }
 
@@ -645,6 +659,10 @@ pub trait Shell: Sized + 'static {
     fn hold(&mut self, tx: &mut Tx) -> bool {
         self.finish(tx);
         let lib = self.library_mut();
+        if lib.unsaved() {
+            tx.request_poll();
+            return true;
+        }
         if lib.closing.is_some() || !lib.is_unsent() {
             return false;
         }
@@ -733,6 +751,14 @@ pub trait Shell: Sized + 'static {
     }
 
     fn restart_to_update(&mut self, tx: &mut Tx) {
+        // При ошибке записи оставляем окно открытым и показываем причину вместо перезапуска.
+        self.finish(tx);
+        if self.library().unsaved() {
+            if let Some(u) = &mut self.library_mut().updates {
+                u.shown = false;
+            }
+            return;
+        }
         if let Some(u) = &mut self.library_mut().updates {
             if u.restart() {
                 return tx.quit();

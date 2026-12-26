@@ -80,15 +80,24 @@ pub struct Edits<C> {
 /// Состояние файла в Google и всё, что приложение умеет с ним делать. `B` это документ.
 pub trait Cloud<B>: Clone + PartialEq + Send + Sized + 'static {
     const MIME: &'static str;
-    /// «Google Sheets», «Google Docs».
+    /// «Google Sheets», «Google Docs». В окне с документами разных видов это «Google Drive», а типы
+    /// и названия продуктов берутся из [`Body::KINDS`].
     const PRODUCT: &'static str;
 
     fn save(&self) -> Value;
     fn load(v: &Value) -> Option<Self>;
     fn url(file: &str, tab: &str) -> String;
+    /// То же, когда адрес зависит от вида документа.
+    fn address(&self, file: &str, tab: &str) -> String {
+        Self::url(file, tab)
+    }
 
     // В фоновом потоке.
     fn create(api: &Api, title: &str) -> Result<String, ApiError>;
+    /// То же для документа вида `kind` из [`Body::KINDS`].
+    fn create_kind(api: &Api, _kind: usize, title: &str) -> Result<String, ApiError> {
+        Self::create(api, title)
+    }
     fn open(api: &Api, file: &str) -> Result<Opened<Self>, ApiError>;
     fn pull(api: &Api, file: &str, tab: &str, have: &Self) -> Result<Pulled<Self>, ApiError>;
     fn push(&self, api: &Api, file: &str, requests: Vec<Value>) -> Result<(), ApiError>;
@@ -280,9 +289,10 @@ pub struct Status {
 pub(crate) enum Job<C> {
     SignedIn,
     SignOut,
-    List,
+    /// Файлы этих типов, см. [`Body::mimes`].
+    List(Vec<(&'static str, usize)>),
     Open { file: String },
-    Create { doc: String, title: String },
+    Create { doc: String, title: String, kind: usize },
     Pull { doc: String, file: String, tab: String, have: C },
     Push { doc: String, file: String, tab: String, base: C, edits: Edits<C> },
     Rename { doc: String, file: String, title: String },
@@ -351,11 +361,13 @@ fn tell<C>(to: &Sender<Event<C>>, e: Event<C>) -> bool {
     sent
 }
 
-/// Приложение для Google одно на всех пользователей, его кладёт в бандл `bundle.sh`. Скрытым его
-/// `client_secret` не считается: у программ на чужом компьютере Google на это и не рассчитывает.
+/// Приложение для Google одно на всех пользователей, его кладёт в бандл `bundle.sh`. В Windows файл
+/// лежит рядом с программой. Скрытым его `client_secret` не считается: у программ на чужом компьютере
+/// Google на это и не рассчитывает.
 fn built_in(exe: &Path) -> Option<Client> {
-    let file = exe.parent()?.parent()?.join("Resources").join(CLIENT_FILE);
-    Client::parse(&fs::read_to_string(file).ok()?).ok()
+    let folder = exe.parent()?;
+    let folder = if cfg!(windows) { folder.to_owned() } else { folder.parent()?.join("Resources") };
+    Client::parse(&fs::read_to_string(folder.join(CLIENT_FILE)).ok()?).ok()
 }
 
 impl<C> Google<C> {
@@ -367,7 +379,11 @@ impl<C> Google<C> {
             Some(port) => {
                 Self::local(app, port)
             }
-            None => Self::with(app, std::env::current_exe().ok().and_then(|exe| built_in(&exe)), Hosts::google(), Credentials::system()),
+            None => {
+                let memory = std::env::var_os("SHELF_KEYS").is_some_and(|v| v == "memory");
+                let store = if memory { Credentials::memory() } else { Credentials::system() };
+                Self::with(app, std::env::current_exe().ok().and_then(|exe| built_in(&exe)), Hosts::google(), store)
+            }
         }
     }
 
@@ -428,15 +444,13 @@ impl<C> Google<C> {
 impl<C: Send + 'static> Google<C> {
     /// Показывает страницу входа в браузере, а если нужно, и окно выбора файлов. Прежняя
     /// незаконченная попытка отменяется.
-    pub fn sign_in<B>(&mut self, wish: Wish, account: &str)
-    where
-        C: Cloud<B>,
-    {
+    pub fn sign_in(&mut self, wish: Wish, account: &str, mimes: &[(&'static str, usize)]) {
         let Some(client) = self.client.clone() else { return };
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(old) = self.signing.replace(stop.clone()) {
             old.store(true, Ordering::Relaxed);
         }
+        let mime = mimes.iter().map(|(m, _)| *m).collect::<Vec<_>>().join(",");
         let ask = Ask {
             hosts: self.hosts.clone(),
             client,
@@ -444,8 +458,8 @@ impl<C: Send + 'static> Google<C> {
             app: self.app,
             account: account.to_owned(),
             pick: match &wish {
-                Wish::Pick => Some(Pick { mime: C::MIME, files: Vec::new() }),
-                Wish::Again(file) => Some(Pick { mime: C::MIME, files: vec![file.clone()] }),
+                Wish::Pick => Some(Pick { mime, files: Vec::new() }),
+                Wish::Again(file) => Some(Pick { mime, files: vec![file.clone()] }),
                 Wish::Upload(_) | Wish::SignIn => None,
             },
         };
@@ -511,13 +525,13 @@ fn run<B, C: Cloud<B>>(api: &mut Api, job: Job<C>) -> Option<Event<C>> {
             api.sign_out();
             return None;
         }
-        Job::List => Event::Listed(drive::list(api, C::MIME)),
+        Job::List(mimes) => Event::Listed(drive::list(api, &mimes)),
         Job::Open { file } => {
             let found = C::open(api, &file);
             Event::Opened { file, found }
         }
-        Job::Create { doc, title } => {
-            let made = C::create(api, &title).and_then(|file| Ok((file.clone(), C::open(api, &file)?)));
+        Job::Create { doc, title, kind } => {
+            let made = C::create_kind(api, kind, &title).and_then(|file| Ok((file.clone(), C::open(api, &file)?)));
             Event::Created { doc, made }
         }
         Job::Pull { doc, file, tab, have } => Event::Pulled { got: C::pull(api, &file, &tab, &have), doc },
