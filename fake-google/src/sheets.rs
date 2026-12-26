@@ -200,6 +200,44 @@ impl Book {
                     }
                 }
             }
+            "addSheet" => {
+                let (id, title) = (int(r, "properties.sheetId") as i64, text(r, "properties.title"));
+                if self.tabs.iter().any(|t| t.id == id || t.title == title) {
+                    return bad(format!("A sheet with the name \"{title}\" or this id already exists."));
+                }
+                let at = int(r, "properties.index").min(self.tabs.len());
+                self.tabs.insert(at, Tab::new(id, &title));
+            }
+            "deleteSheet" => {
+                let id = int(r, "sheetId") as i64;
+                if self.tabs.len() == 1 {
+                    return bad("You can't remove all the sheets in a document.");
+                }
+                self.tab(r.get("sheetId").unwrap_or(&Value::Null))?;
+                self.tabs.retain(|t| t.id != id);
+            }
+            "updateSheetProperties" => {
+                let id = at(r, "properties.sheetId").cloned().unwrap_or(Value::Null);
+                match text(r, "fields").as_str() {
+                    "title" => {
+                        let title = text(r, "properties.title");
+                        if self.tabs.iter().any(|t| t.title == title) {
+                            return bad(format!("A sheet with the name \"{title}\" already exists."));
+                        }
+                        self.tab(&id)?.title = title;
+                    }
+                    // Место считается до перестановки, поэтому сдвиг вправо стоит на один дальше.
+                    "index" => {
+                        self.tab(&id)?;
+                        let id = id.as_f64().unwrap_or(0.0) as i64;
+                        let from = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+                        let to = int(r, "properties.index");
+                        let t = self.tabs.remove(from);
+                        self.tabs.insert(if to > from { to - 1 } else { to }.min(self.tabs.len()), t);
+                    }
+                    f => return bad(format!("Invalid field: {f}")),
+                }
+            }
             _ => return bad(format!("Unknown request {kind}")),
         }
         Ok(())

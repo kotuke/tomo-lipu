@@ -4,6 +4,7 @@
 //! открытую таблицу.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
@@ -13,7 +14,7 @@ use shelf::commands::{self, Lit};
 
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
-use crate::sheet::{HAlign, Sheet, Style};
+use crate::sheet::{HAlign, PageId, Sheet, Style};
 
 pub const GUTTER: f32 = 44.0;
 pub const HEADER: f32 = 24.0;
@@ -23,19 +24,23 @@ pub const MIN_COL: f32 = 28.0;
 pub const GRID: &str = "grid";
 pub const CELL_FIELD: &str = "cell-field";
 pub const BAR_FIELD: &str = "bar-field";
+pub const NAME_FIELD: &str = "sheet-name";
 
-/// Содержимое документа: лист и ширина его столбцов.
+/// Содержимое документа: книга со всеми листами.
 pub struct Book {
     pub sheet: Sheet,
-    pub widths: [f32; COLS],
+    /// Прочитаны все листы файла. Прежние версии открывали каждый лист отдельным документом.
+    pub whole: bool,
     /// Высота листа, на которой книга прочитана. У старых документов она меньше [`ROWS`]:
     /// о строках ниже такая книга ничего не знает, и в файле они не удалены.
     pub rows: usize,
     /// Книга прочитана версией, которая знает не только доллары. У старых документов суммы в других
     /// валютах записаны обычными числами, а в файле знак есть.
     pub currencies: bool,
+    /// Книгу только что прочитали из файла, где числовой формат бывает лишь у чисел. Нужно для сверки.
+    pub loose: bool,
     /// Что изменил помощник.
-    pub lit: Lit<Pos>,
+    pub lit: Lit<(PageId, Pos)>,
 }
 
 impl Default for Book {
@@ -46,17 +51,26 @@ impl Default for Book {
 
 impl Book {
     pub fn new(sheet: Sheet) -> Self {
-        Self { sheet, widths: [104.0; COLS], rows: ROWS, currencies: true, lit: Lit::default() }
+        Self { sheet, whole: true, rows: ROWS, currencies: true, loose: false, lit: Lit::default() }
+    }
+
+    /// Ширина столбцов открытого листа.
+    pub fn widths(&self) -> &[f32; COLS] {
+        self.sheet.widths()
+    }
+
+    pub fn widths_mut(&mut self) -> &mut [f32; COLS] {
+        self.sheet.widths_mut()
     }
 
     /// Левый край столбца в координатах области ячеек, без полосы с номерами строк.
     pub fn col_x(&self, col: usize) -> f32 {
-        self.widths[..col].iter().sum()
+        self.widths()[..col].iter().sum()
     }
 
     fn col_at(&self, x: f32) -> usize {
         let mut right = 0.0;
-        self.widths
+        self.widths()
             .iter()
             .position(|w| {
                 right += w;
@@ -75,6 +89,8 @@ pub enum Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Editing {
     pub pos: Pos,
+    /// Лист ячейки. Пока формулу набирают, на экране может быть и другой: на нём выбирают ссылку.
+    pub page: PageId,
     pub place: Place,
     /// Правка началась с набора текста: стрелки завершают её, а не двигают курсор.
     pub quick: bool,
@@ -95,6 +111,8 @@ struct Copied {
     cells: Vec<Vec<(String, Style)>>,
     /// Вырезанные формулы переезжают как есть, скопированные сдвигают ссылки.
     cut: bool,
+    /// Имя листа, с которого скопировали.
+    page: (PageId, String),
 }
 
 /// Где стоит курсор и что сейчас правят. Сама таблица лежит у окна.
@@ -114,6 +132,33 @@ pub struct Editor {
     pub scroll: Rc<Cell<ScrollPos>>,
     /// Что скопировано изнутри приложения: по нему вставка сдвигает формулы.
     copied: Option<Copied>,
+    /// Лист, к которому относятся выделение и прокрутка.
+    shown: PageId,
+    /// Где остановились на других листах.
+    spots: HashMap<PageId, Spot>,
+    /// Ссылка, которую только что вписали мышью.
+    pub pointed: Option<Pointed>,
+    /// Лист, который сейчас переименовывают, и поле с именем.
+    pub naming: Option<PageId>,
+    pub name: TextEdit,
+}
+
+/// Ссылка, вписанная в формулу мышью.
+#[derive(Clone)]
+pub struct Pointed {
+    /// Где она в тексте.
+    span: std::ops::Range<usize>,
+    /// Ячейка, с которой начали выделять.
+    from: Pos,
+    pub page: PageId,
+    pub range: Range,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Spot {
+    anchor: Pos,
+    head: Pos,
+    offset: [f32; 2],
 }
 
 /// Окно, в котором открыта таблица.
@@ -177,6 +222,18 @@ impl Editor {
     }
 }
 
+/// К месту ли в формуле ссылка: курсор стоит после знака действия или сразу за вписанной ссылкой.
+pub fn points(e: &Editor) -> bool {
+    let (a, b) = e.field.range();
+    if e.editing.is_none() || !e.field.text.starts_with('=') {
+        return false;
+    }
+    if e.pointed.as_ref().is_some_and(|p| p.span.end == b && a == b) {
+        return true;
+    }
+    e.field.text[..a].trim_end().ends_with(['=', '+', '-', '*', '/', '^', '&', '<', '>', '(', ',', ';', ':'])
+}
+
 /// Клавиши окна, когда ни одно текстовое поле их не забрало.
 pub fn key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.sight().menu.is_some() || tx.text_focused() || s.library().has_dialog() {
@@ -200,6 +257,9 @@ impl Desk<'_> {
 
     /// Показывает в строке формул содержимое активной ячейки.
     pub fn sync_field(&mut self) {
+        if self.shown == 0 {
+            self.shown = self.sheet().here_id();
+        }
         let text = format::shown(self.sheet().input(self.anchor));
         self.field.replace_text(text);
     }
@@ -228,7 +288,7 @@ impl Desk<'_> {
             }
         };
         let doc = &*self.book;
-        if let Some(x) = shift(doc.col_x(p.col), doc.widths[p.col], ox, vw - GUTTER) {
+        if let Some(x) = shift(doc.col_x(p.col), doc.widths()[p.col], ox, vw - GUTTER) {
             tx.scroll_to_x(GRID, x);
         }
         if let Some(y) = shift(p.row as f32 * ROW, ROW, oy, vh - HEADER) {
@@ -238,7 +298,10 @@ impl Desk<'_> {
 
     /// Показывает ячейку, которую помощник поправил последней.
     pub fn follow(&mut self, tx: &mut Tx) {
-        if let Some(p) = commands::here(&*self.book).copied() {
+        if let Some((page, p)) = commands::here(&*self.book).copied() {
+            if let Some(at) = self.sheet().place_of(page).filter(|at| *at != self.sheet().here()) {
+                self.open_page(at, tx);
+            }
             self.reveal(p, tx);
         }
     }
@@ -249,19 +312,109 @@ impl Desk<'_> {
     pub fn leave(&mut self, tx: &mut Tx) {
         self.menu = None;
         self.commit(tx);
+        // Негодное имя при уходе просто не записывается.
+        let _ = self.finish_naming();
     }
 
     /// Открыта другая таблица.
     pub fn enter(&mut self, tx: &mut Tx) {
-        self.anchor = Pos::default();
-        self.head = Pos::default();
+        self.spots.clear();
+        self.naming = None;
+        self.arrive(tx);
+    }
+
+    // --- Листы ----------------------------------------------------------------------------------
+
+    /// Показывает другой лист. У каждого своё место: где остановились, туда и вернёмся.
+    pub fn open_page(&mut self, at: usize, tx: &mut Tx) {
+        // Посреди формулы другой лист открывают, чтобы взять с него ссылку.
+        let picking = self.points();
+        if !picking {
+            self.commit(tx);
+        }
+        if at != self.sheet().here() {
+            if picking && let Some(e) = &mut self.editing {
+                // Ячейки с формулой на этом листе нет, поэтому правка продолжается в строке формул.
+                e.place = Place::Bar;
+                tx.focus_when_shown(BAR_FIELD, false);
+            }
+            self.remember();
+            self.book.sheet.open(at);
+            self.arrive(tx);
+        }
+    }
+
+    fn remember(&mut self) {
+        let id = self.sheet().here_id();
+        let spot = Spot { anchor: self.anchor, head: self.head, offset: self.scroll.get().offset };
+        self.spots.insert(id, spot);
+    }
+
+    /// Открыт другой лист: выделение и прокрутка с прошлого раза.
+    fn arrive(&mut self, tx: &mut Tx) {
+        let id = self.sheet().here_id();
+        self.shown = id;
+        let spot = self.spots.get(&id).copied().unwrap_or_default();
+        (self.anchor, self.head) = (spot.anchor, spot.head);
+        self.filling = None;
+        if self.editing.is_none() {
+            self.sync_field();
+        }
+        tx.scroll_to_instant(GRID, spot.offset[0], spot.offset[1]);
+    }
+
+    pub fn add_page(&mut self, tx: &mut Tx) {
+        self.commit(tx);
+        self.remember();
+        let name = self.sheet().free_name();
+        self.sheet_mut().add_page(name);
+        self.arrive(tx);
+    }
+
+    /// Сдвигает открытый лист вправо или влево.
+    pub fn shift_page(&mut self, at: usize, by: isize, tx: &mut Tx) {
+        self.commit(tx);
+        let to = at.saturating_add_signed(by).min(self.sheet().pages().len() - 1);
+        self.sheet_mut().move_page(at, to);
+    }
+
+    pub fn remove_page(&mut self, at: usize, tx: &mut Tx) {
+        self.commit(tx);
+        self.remember();
+        let was = self.sheet().here_id();
+        self.sheet_mut().remove_page(at);
+        if self.sheet().here_id() != was {
+            self.arrive(tx);
+        }
+    }
+
+    pub fn start_naming(&mut self, at: usize, tx: &mut Tx) {
+        self.open_page(at, tx);
+        let name = self.sheet().pages()[at].name.clone();
+        let end = name.len();
+        self.name.replace_text(name);
+        self.name.set_selection(0, end);
+        self.naming = Some(self.sheet().here_id());
+        tx.focus_when_shown(NAME_FIELD, false);
+    }
+
+    /// Записывает новое имя листа. Ошибка это текст для пользователя.
+    pub fn finish_naming(&mut self) -> Result<(), String> {
+        let Some(id) = self.naming.take() else { return Ok(()) };
+        let name = self.name.text.clone();
+        let Some(at) = self.sheet().place_of(id) else { return Ok(()) };
+        let done = self.sheet_mut().rename_page(at, &name);
         self.sync_field();
-        tx.scroll_to_x(GRID, 0.0);
-        tx.scroll_to_y(GRID, 0.0);
+        done
     }
 
     /// Таблицу изменили не здесь.
     pub fn refreshed(&mut self) {
+        // Лист, на который смотрели, могли удалить.
+        if self.shown != self.sheet().here_id() {
+            self.shown = self.sheet().here_id();
+            (self.anchor, self.head, self.editing) = (Pos::default(), Pos::default(), None);
+        }
         if self.editing.is_none() {
             self.sync_field();
         }
@@ -272,7 +425,7 @@ impl Desk<'_> {
     /// Открывает редактор в ячейке. `typed` заменяет содержимое, `None` правит то, что есть.
     pub fn edit_cell(&mut self, typed: Option<&str>, tx: &mut Tx) {
         self.head = self.anchor;
-        self.editing = Some(Editing { pos: self.anchor, place: Place::Cell, quick: typed.is_some() });
+        self.editing = Some(Editing { pos: self.anchor, page: self.sheet().here_id(), place: Place::Cell, quick: typed.is_some() });
         self.sync_field();
         if let Some(t) = typed {
             self.field.replace_text(t);
@@ -286,32 +439,78 @@ impl Desk<'_> {
     /// Поле строки формул получило фокус.
     pub fn edit_bar(&mut self) {
         if self.editing.is_none() {
-            self.editing = Some(Editing { pos: self.anchor, place: Place::Bar, quick: false });
+            self.editing = Some(Editing { pos: self.anchor, page: self.sheet().here_id(), place: Place::Bar, quick: false });
         }
     }
 
     pub fn commit(&mut self, tx: &mut Tx) {
-        if self.editing.is_some() {
+        if let Some(e) = self.editing {
             self.store();
             tx.blur();
+            self.come_back(e, tx);
+        }
+    }
+
+    /// Возвращается к листу, на котором набирали формулу.
+    fn come_back(&mut self, e: Editing, tx: &mut Tx) {
+        if let Some(at) = self.sheet().place_of(e.page).filter(|at| *at != self.sheet().here()) {
+            self.book.sheet.open(at);
+            self.arrive(tx);
+        }
+    }
+
+    /// Поле `from` потеряло фокус. Правку, которая перешла в другое поле, это не заканчивает.
+    pub fn left(&mut self, from: Place) {
+        if self.editing.is_some_and(|e| e.place == from) {
+            self.store();
         }
     }
 
     /// Записывает правку, не трогая фокус: нужно, когда его уже забрало другое поле.
     pub fn store(&mut self) {
         let Some(e) = self.editing.take() else { return };
-        let text = self.field.text.trim_end();
-        if text != format::shown(self.sheet().input(e.pos)) {
-            let input = format::typed(text);
-            self.sheet_mut().set(e.pos, input);
+        self.pointed = None;
+        let Some(at) = self.sheet().place_of(e.page) else { return };
+        let text = self.field.text.trim_end().to_owned();
+        if text != format::shown(self.sheet().pages()[at].input(e.pos)) {
+            let input = format::typed(&text);
+            self.sheet_mut().on(at, |s| s.set(e.pos, input));
         }
         self.sync_field();
     }
 
     fn cancel(&mut self, tx: &mut Tx) {
-        self.editing = None;
+        let was = self.editing.take();
+        self.pointed = None;
+        if let Some(e) = was {
+            self.come_back(e, tx);
+        }
         self.sync_field();
         tx.blur();
+    }
+
+    // --- Ссылки мышью -----------------------------------------------------------------------------
+
+    /// Набирают формулу, и сейчас в ней к месту ссылка: щелчок по ячейке впишет её адрес.
+    pub fn points(&self) -> bool {
+        points(self.editor)
+    }
+
+    /// Вписывает в формулу адрес ячейки или диапазона, а если его только что вписали, заменяет.
+    fn point(&mut self, from: Pos, to: Pos) {
+        let Some(e) = self.editing else { return };
+        let page = &self.sheet().pages()[self.sheet().here()];
+        let name = if page.id == e.page { String::new() } else { crate::formula::sheet_ref(&page.name) + "!" };
+        let (page, range) = (page.id, Range::new(from, to));
+        let text = format!("{name}{range}");
+        let span = self.pointed.take().map_or_else(|| self.field.range(), |p| (p.span.start, p.span.end));
+        self.field.set_selection(span.0, span.1);
+        self.field.insert(&text);
+        self.pointed = Some(Pointed { span: span.0..span.0 + text.len(), from, page, range });
+        if let Some(e) = &mut self.editing {
+            // Стрелки теперь двигают курсор в тексте, а не заканчивают правку.
+            e.quick = false;
+        }
     }
 
     /// Клавиши внутри поля ввода. `true` значит, что поле эту клавишу не получит.
@@ -368,8 +567,8 @@ impl Desk<'_> {
         let shift = ev.mods.shift;
         let page = ((self.scroll.get().viewport[1] - HEADER) / ROW).max(2.0) as isize - 1;
         match &ev.key {
-            Key::Command('z') if shift => return self.travel(Sheet::redo),
-            Key::Command('z') => return self.travel(Sheet::undo),
+            Key::Command('z') if shift => return self.travel(Sheet::redo, tx),
+            Key::Command('z') => return self.travel(Sheet::undo, tx),
             Key::Command('c') => self.copy(tx),
             Key::Command('x') => {
                 self.copy(tx);
@@ -427,6 +626,12 @@ impl Desk<'_> {
 
     pub fn drag_cells(&mut self, d: &Drag, tx: &mut Tx) {
         let p = self.pos_at(d);
+        match (d.phase, self.pointed.clone()) {
+            (Phase::Down, _) if self.points() => return self.point(p, p),
+            (Phase::Move, Some(was)) if self.editing.is_some() => return self.point(was.from, p),
+            (Phase::Up, Some(_)) if self.editing.is_some() => return,
+            _ => {}
+        }
         match d.phase {
             Phase::Down if d.clicks >= 2 => {
                 self.select(p, p, tx);
@@ -468,11 +673,11 @@ impl Desk<'_> {
 
     pub fn resize_col(&mut self, col: usize, d: &mut Drag) {
         if d.phase == Phase::Down {
-            d.data = self.book.widths[col];
+            d.data = self.book.widths()[col];
         }
         // `dx` считается от точки нажатия в координатах окна, поэтому сам сдвиг края его не меняет.
         let width = if d.cancelled() { d.data } else { d.data + d.dx };
-        self.book.widths[col] = width.max(MIN_COL).round();
+        self.book.widths_mut()[col] = width.max(MIN_COL).round();
     }
 
     /// Маркер заполнения тянет выделение вдоль одной оси, той, где указатель ушёл дальше.
@@ -487,7 +692,7 @@ impl Desk<'_> {
             }
             return;
         }
-        let right = self.book.col_x(sel.hi.col) + self.book.widths[sel.hi.col];
+        let right = self.book.col_x(sel.hi.col) + self.book.widths()[sel.hi.col];
         let bottom = (sel.hi.row + 1) as f32 * ROW;
         let row = ((bottom + d.dy) / ROW).floor().clamp(0.0, (ROWS - 1) as f32) as usize;
         let p = Pos::new(row, self.book.col_at(right + d.dx));
@@ -509,20 +714,23 @@ impl Desk<'_> {
 
     // --- Команды ------------------------------------------------------------------------------
 
-    fn travel(&mut self, f: fn(&mut Sheet) -> bool) -> bool {
+    fn travel(&mut self, f: fn(&mut Sheet) -> bool, tx: &mut Tx) -> bool {
+        self.remember();
+        let was = self.sheet().here_id();
         f(self.sheet_mut());
-        self.sync_field();
+        // Отмена открывает тот лист, где что-то изменилось.
+        if self.sheet().here_id() == was { self.sync_field() } else { self.arrive(tx) }
         true
     }
 
     pub fn undo(&mut self, tx: &mut Tx) {
         self.commit(tx);
-        self.travel(Sheet::undo);
+        self.travel(Sheet::undo, tx);
     }
 
     pub fn redo(&mut self, tx: &mut Tx) {
         self.commit(tx);
-        self.travel(Sheet::redo);
+        self.travel(Sheet::redo, tx);
     }
 
     pub fn clear(&mut self) {
@@ -624,7 +832,9 @@ impl Desk<'_> {
                     .collect()
             })
             .collect();
-        self.copied = Some(Copied { from: r, text: text.clone(), cells, cut: false });
+        let page = &self.sheet().pages()[self.sheet().here()];
+        let page = (page.id, page.name.clone());
+        self.copied = Some(Copied { from: r, text: text.clone(), cells, cut: false, page });
         tx.copy(text);
     }
 
@@ -633,15 +843,19 @@ impl Desk<'_> {
         let inside = |p: &Pos| p.row < ROWS && p.col < COLS;
         // Если в буфере всё ещё наша копия, вставляем формулы и оформление, а не показанный текст.
         let own = self.copied.as_ref().filter(|c| c.text == text);
-        let cells: Vec<(Pos, String, Option<Style>)> = if let Some(Copied { from, cells, cut, .. }) = own {
+        let cells: Vec<(Pos, String, Option<Style>)> = if let Some(Copied { from, cells, cut, page, .. }) = own {
+            let moved = *cut && page.0 != self.sheet().here_id();
             let (dr, dc) = (
                 o.row as isize - from.lo.row as isize,
                 o.col as isize - from.lo.col as isize,
             );
             grid(o, cells.iter().map(|r| r.iter().cloned()))
                 .map(|(p, (input, style))| {
-                    let input =
-                        if input.starts_with('=') && !cut { crate::formula::shift(&input, dr, dc) } else { input };
+                    let input = match input.starts_with('=') {
+                        true if moved => crate::formula::qualify(&input, &page.1),
+                        true if !cut => crate::formula::shift(&input, dr, dc),
+                        _ => input,
+                    };
                     (p, input, Some(style))
                 })
                 .collect()

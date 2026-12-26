@@ -57,7 +57,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     for (p, ..) in body.sheet.cells() {
         longest[p.col] = longest[p.col].max(body.sheet.display(p).chars().count());
     }
-    for (w, n) in body.widths.iter_mut().zip(longest).filter(|(_, n)| *n > 0) {
+    for (w, n) in body.widths_mut().iter_mut().zip(longest).filter(|(_, n)| *n > 0) {
         *w = (n as f32 * LETTER + PADDING).round().clamp(WIDTH.0, WIDTH.1);
     }
     Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])

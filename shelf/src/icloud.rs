@@ -478,15 +478,18 @@ pub(crate) fn extension(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+/// Расширения и программы iWork, чьи документы бывают папками.
+const IWORK: [(&str, &str); 2] = [("numbers", "Numbers"), ("pages", "Pages")];
+
 /// Обходит папки. `takes` узнаёт файлы, которые приложение открывает само, `foreign` — форматы iWork.
 fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     let mut queue = vec![(DRIVE.to_owned(), ROOT.to_owned(), 0)];
-    for f in foreign {
+    for (ext, app) in IWORK {
         // Документы Pages и Numbers по умолчанию лежат в папках этих программ, а не в iCloud Drive.
-        let own = format!("com~apple~{}/Documents", f.app);
-        if base.join(&own).is_dir() {
-            out.push(Item::new(own.clone(), f.app.to_owned(), ROOT.to_owned(), true));
+        let own = format!("com~apple~{app}/Documents");
+        if (takes(ext) || foreign.iter().any(|f| f.ext == ext)) && base.join(&own).is_dir() {
+            out.push(Item::new(own.clone(), app.to_owned(), ROOT.to_owned(), true));
             queue.push((own.clone(), own, 0));
         }
     }
@@ -511,7 +514,8 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
             let path = format!("{folder}/{name}");
             let ext = extension(&name);
             // Документ iWork бывает и папкой.
-            let ours = foreign.iter().any(|f| f.ext == ext) || kind.is_file() && takes(&ext);
+            let iwork = IWORK.iter().any(|(e, _)| *e == ext);
+            let ours = foreign.iter().any(|f| f.ext == ext) || (kind.is_file() || iwork) && takes(&ext);
             if kind.is_dir() && !PACKAGES.contains(&ext.as_str()) {
                 if depth < DEEPEST {
                     out.push(Item::new(path.clone(), name, id.clone(), true));
@@ -529,6 +533,11 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
 fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     // Сведения берём до чтения: если файл сменится посередине, следующий взгляд это заметит.
     let m = fs::metadata(path)?;
+    if m.is_dir() {
+        return Err(io::Error::other(tr!(
+            "This document is saved as a folder. In Numbers, choose File, Advanced, Change File Type, Single File, and open it again."
+        )));
+    }
     let bytes = fs::read(path)?;
     Ok((Stamp::new(&m, &bytes), bytes))
 }
@@ -727,8 +736,14 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
         return Ok(stamp);
     }
     // Перечитываем то, что получилось: в файл попадает только то, что видно в окне.
-    let back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?.into_iter().find(|d| d.place == s.place);
-    if !body.is_same(&back.map(|d| d.body).unwrap_or_default()) {
+    let mut back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?;
+    let at = back.iter().position(|d| d.place == s.place);
+    let back = match at {
+        Some(i) => Some(back.swap_remove(i).body),
+        None if back.len() == 1 => back.pop().map(|d| d.body.part(&s.place)),
+        None => None,
+    };
+    if !body.is_same(&back.unwrap_or_default()) {
         return Err(Fail::Refused(tr!("This change can’t be saved in this file without damaging it.").into()));
     }
     if !s.kept {
@@ -772,7 +787,7 @@ fn rename(from: &Path, title: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// Просит Pages или Numbers перевести копию файла в формат Office. Сам файл не открывается.
+/// Просит Pages перевести копию файла в формат Office. Сам файл не открывается.
 fn convert(file: &Path, f: Foreign, ext: &str) -> Result<Vec<u8>, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let stem = format!("copy-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
@@ -810,8 +825,6 @@ fn convert(file: &Path, f: Foreign, ext: &str) -> Result<Vec<u8>, String> {
 fn script(f: Foreign) -> String {
     let (id, format) = (f.bundle, f.format);
     let failed = tr!("{} didn’t open the file.", f.app);
-    // Иначе первым листом стало бы оглавление, которое Numbers добавляет от себя.
-    let options = if f.app == "Numbers" { " with properties {exclude summary worksheet:true}" } else { "" };
     format!(
         r#"on run argv
 	set {{source, target, stem}} to argv
@@ -833,7 +846,7 @@ fn script(f: Foreign) -> String {
 			end repeat
 			if found is missing value then error "{failed}"
 			try
-				export found to (POSIX file target) as {format}{options}
+				export found to (POSIX file target) as {format}
 			on error why number n
 				close found saving no
 				error why number n
@@ -1191,7 +1204,9 @@ impl<B: Body> Library<B> {
         let current = i == self.current;
         let d = &mut self.docs[i];
         let Some(l) = &mut d.file else { return };
-        let one = found.docs.len() == 1 && l.sole;
+        // Файл, чьи листы прежние версии открывали отдельными документами, теперь один документ.
+        let joined = found.docs.len() == 1 && !l.sole;
+        let one = found.docs.len() == 1;
         let Some(s) = found.docs.into_iter().find(|s| one || s.place == l.place) else {
             l.fail(Trouble::NoPlace, t);
             return;
@@ -1211,6 +1226,21 @@ impl<B: Body> Library<B> {
             d.modified = now;
         }
         d.dirty = true;
+        if joined {
+            l.sole = true;
+            l.name = stem(&l.path);
+            d.title.clone_from(&l.name);
+            let (id, path) = (d.id.clone(), l.path.clone());
+            // Соседние листы того же файла уже внутри. Те, где есть неотправленные правки, сначала
+            // отправят их и придут сюда сами.
+            let twin = |d: &Doc<B>| {
+                d.id != id && d.file.as_ref().is_some_and(|l| l.path == path && l.clean == Some(d.seen))
+            };
+            let gone: Vec<String> = self.docs.iter().filter(|d| twin(d)).map(|d| d.id.clone()).collect();
+            for id in gone {
+                self.discard(&id, now);
+            }
+        }
         self.refreshed |= current;
         self.due.get_or_insert(t);
     }

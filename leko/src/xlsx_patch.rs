@@ -16,9 +16,9 @@ fn unknown() -> String {
 }
 
 /// Содержимое без разницы в записи: для Excel `sum(a1)` и `SUM(A1)` одно и то же.
-fn content_of(book: &Book, p: Pos) -> Entry {
-    match book.sheet.entry(p) {
-        Entry::Formula(s) => match foreign_formula(s.trim_start_matches('=')) {
+pub(super) fn content_of(page: &Page, names: &Names, p: Pos) -> Entry {
+    match page.entry(p) {
+        Entry::Formula(s) => match foreign_formula(s.trim_start_matches('='), names) {
             Some(f) => Entry::Formula(f),
             // Такая формула уходит в файл текстом.
             None => Entry::Const(Value::Text(s)),
@@ -28,14 +28,14 @@ fn content_of(book: &Book, p: Pos) -> Entry {
     }
 }
 
-fn near(a: &Value, b: &Value) -> bool {
+pub(super) fn near(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(a), Value::Num(b)) => (a - b).abs() <= 1e-12 * b.abs().max(1.0),
         _ => a == b,
     }
 }
 
-fn same_content(a: &Entry, b: &Entry) -> bool {
+pub(super) fn same_content(a: &Entry, b: &Entry) -> bool {
     match (a, b) {
         (Entry::Const(a), Entry::Const(b)) => near(a, b),
         _ => a == b,
@@ -43,50 +43,71 @@ fn same_content(a: &Entry, b: &Entry) -> bool {
 }
 
 /// Пометки «меньше нуля» и «больше единицы» живут в файле отдельно, правилами.
-fn look(book: &Book, p: Pos) -> Style {
-    Style { alert: None, ..book.sheet.style(p) }
+pub(super) fn look(page: &Page, p: Pos) -> Style {
+    Style { alert: None, ..page.style(p) }
 }
 
-fn positions(a: &Book, b: &Book) -> BTreeSet<Pos> {
-    a.sheet.cells().chain(b.sheet.cells()).map(|(p, ..)| p).collect()
+pub(super) fn positions(a: &Page, b: &Page) -> BTreeSet<Pos> {
+    a.cells().chain(b.cells()).map(|(p, ..)| p).collect()
 }
 
-/// Книга прежней версии вместе с тем в файле, чего та не видела: строками ниже её листа и знаками
-/// валют. Без них правка выглядела бы как их удаление. `None`, если книга видела всё.
-fn grown(now: &Book, file: &Book) -> Option<Book> {
-    if now.rows >= file.rows && now.currencies {
+/// Лист прежней версии вместе с тем в файле, чего та не видела: строками ниже её листа и знаками
+/// валют. Без них правка выглядела бы как их удаление. Формулу с другого листа та версия тоже не знала
+/// и держала вместо неё число. `None`, если версия видела всё.
+fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
+    if book.whole {
         return None;
     }
+    let now = book.sheet.pages().first()?;
+    let file = all.get(at)?;
     let mut cells: BTreeMap<Pos, (String, Style)> = BTreeMap::new();
-    for (p, input, style) in file.sheet.cells().filter(|(p, ..)| p.row >= now.rows) {
+    for (p, input, style) in file.cells().filter(|(p, ..)| p.row >= book.rows) {
         cells.insert(p, (input.to_owned(), style));
     }
-    for (p, input, mut style) in now.sheet.cells() {
-        let theirs = file.sheet.style(p).format;
-        if !now.currencies && style.format == Format::Number && matches!(theirs, Format::Currency(_)) {
+    for (p, input, mut style) in now.cells() {
+        let theirs = file.style(p).format;
+        if !book.currencies && style.format == Format::Number && matches!(theirs, Format::Currency(_)) {
             style.format = theirs;
         }
-        let formula = file.sheet.input(p);
+        let formula = file.input(p);
         // Сумма всего столбца на коротком листе не сходилась с файлом, и чтение оставляло вместо неё число.
-        let swapped = !input.starts_with('=') && near(&now.sheet.value(p), &file.sheet.value(p));
-        let same = formula.starts_with('=') && (swapped || taller(input, now.rows) == formula);
+        let swapped = !input.starts_with('=') && near(&now.value(p), &file.value(p));
+        let same = formula.starts_with('=') && (swapped || taller(input, book.rows) == formula);
         cells.insert(p, (if same { formula } else { input }.to_owned(), style));
     }
-    let mut book = Book::new(Sheet::from_cells(cells.into_iter().map(|(p, (input, style))| (p, input, style))));
-    book.widths = now.widths;
-    Some(book)
+    let mut page = Page::new(file.id, file.name.clone());
+    page.fill(cells.into_iter().map(|(p, (input, style))| (p, input, style)));
+    page.widths = now.widths;
+    let mut pages = all.to_vec();
+    pages[at] = page;
+    Some(Book::new(Sheet::from_pages(pages)))
 }
 
 /// Совпадает ли то, что попадает в файл.
 pub fn is_same(a: &Book, b: &Book) -> bool {
-    let whole = grown(a, b);
+    let single = !a.whole || !b.whole;
+    let loose = a.loose || b.loose;
+    let whole = grown(a, b.sheet.pages(), 0);
     let a = whole.as_ref().unwrap_or(a);
+    let (x, y) = (Names::of(&a.sheet), Names::of(&b.sheet));
+    let (from, to) = (a.sheet.pages(), b.sheet.pages());
+    if single {
+        return from.first().zip(to.first()).is_some_and(|(p, q)| same_page(p, &x, q, &y, loose));
+    }
+    from.len() == to.len()
+        && from.iter().zip(to).all(|(p, q)| p.name == q.name && same_page(p, &x, q, &y, loose))
+}
+
+fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool) -> bool {
     positions(a, b).into_iter().all(|p| {
-        let (x, y) = (content_of(a, p), content_of(b, p));
+        let (x, y) = (content_of(a, x, p), content_of(b, y, p));
         // Формулу, которую Leko считает иначе, чтение заменяет её значением.
         let swapped = matches!((&x, &y), (Entry::Formula(_), Entry::Const(_)) | (Entry::Const(_), Entry::Formula(_)));
-        look(a, p) == look(b, p)
-            && (same_content(&x, &y) || swapped && near(&a.sheet.value(p), &b.sheet.value(p)))
+        let same_look = || {
+            let (l, r) = (look(a, p), look(b, p));
+            l == r || loose && !matches!(a.value(p), Value::Num(_)) && Style { format: r.format, ..l } == r
+        };
+        same_look() && (same_content(&x, &y) || swapped && near(&a.value(p), &b.value(p)))
     })
 }
 
@@ -365,31 +386,65 @@ fn locked(pkg: &mut Package, path: &str, root: &Node) -> Result<Vec<(Range, &'st
 }
 
 pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String> {
-    let mut file = Opened::new(original)?;
+    let mut file = Opened::new(original.clone())?;
     if file.pkg.is_signed() {
         return Err(tr!("The file is digitally signed, and any change would break the signature.").into());
     }
-    let at = file.sheets(&mut Losses::default()).into_iter().find(|s| s.name == place);
-    let at = at.ok_or_else(|| tr!("The sheet “{}” is no longer in the file.", place))?;
-    let (was, _) = read_sheet(&mut file.pkg, &at.path, &file.cx)?;
-    let whole = grown(now, &was);
-    let now = whole.as_ref().unwrap_or(now);
+    let was = file.read(&mut Losses::default())?;
+    if !now.whole {
+        // Документ прежней версии: в нём один лист из файла.
+        let at = was.pages().iter().position(|p| p.name == place);
+        let at = at.ok_or_else(|| tr!("The sheet “{}” is no longer in the file.", place))?;
+        let old = &was.pages()[at];
+        let whole = grown(now, was.pages(), at).ok_or_else(unknown)?;
+        return patch_page(&whole.sheet.pages()[at], old, &Names::of(&was), Opened::new(claim(original)?)?);
+    }
+    let (mut bytes, was) = match reshape(now, &mut file)? {
+        None => (original.clone(), was),
+        Some(changes) => {
+            let bytes = claim(file.pkg.rebuild(changes)?)?;
+            let was = Opened::new(bytes.clone())?.read(&mut Losses::default())?;
+            (bytes, was)
+        }
+    };
+    let (names, old_names) = (Names::of(&now.sheet), Names::of(&was));
+    for page in now.sheet.pages() {
+        let old = was.pages().iter().find(|p| p.id == page.id).ok_or_else(unknown)?;
+        let still = |a: &f32, b: &f32| (a - b).abs() < 0.5;
+        let values = |p: Pos| !matches!(page.entry(p), Entry::Formula(_)) || near(&page.value(p), &old.value(p));
+        let same = positions(page, old).into_iter().all(|p| {
+            look(page, p) == look(old, p) && values(p) && same_content(&content_of(page, &names, p), &content_of(old, &old_names, p))
+        });
+        if same && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b)) {
+            continue;
+        }
+        if bytes == original {
+            bytes = claim(bytes)?;
+        }
+        bytes = patch_page(page, old, &names, Opened::new(bytes)?)?;
+    }
+    Ok(bytes)
+}
+
+/// Вносит правки одного листа.
+fn patch_page(now: &Page, was: &Page, names: &Names, mut file: Opened) -> Result<Vec<u8>, String> {
+    let at = file.sheets(&mut Losses::default()).into_iter().find(|s| s.id == was.id).ok_or_else(unknown)?;
     let xml = file.pkg.text(&at.path)?.ok_or_else(unknown)?;
     let root = parse(&xml)?;
     // Префиксы имён встречаются у редких программ, а новые элементы мы пишем без них.
     if !xml[root.range.clone()].starts_with("<worksheet") {
         return Err(unknown());
     }
-    if root.child("sheetProtection").is_some_and(|p| is_on(p, "sheet")) {
-        return Err(tr!("The sheet is protected from changes in Excel.").into());
-    }
     let mut changes = BTreeMap::new();
     let mut edits = Splices::default();
     let mut formulas = false;
-    let touched = cells(now, &was, &mut file, &at.path, &xml, &root, &mut edits, &mut formulas, &mut changes)?;
-    widths(now, &was, &xml, &root, &mut edits);
+    let touched = cells(now, was, names, &mut file, &at.path, &xml, &root, &mut edits, &mut formulas, &mut changes)?;
+    widths(now, was, &xml, &root, &mut edits);
     if edits.is_empty() {
         return file.pkg.rebuild(changes);
+    }
+    if root.child("sheetProtection").is_some_and(|p| is_on(p, "sheet")) {
+        return Err(tr!("The sheet is protected from changes in Excel.").into());
     }
     let text = edits.apply(&xml)?;
     parse(&text)?;
@@ -400,13 +455,243 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
     file.pkg.rebuild(changes)
 }
 
+// ── Состав листов ───────────────────────────────────────────────────────────────────────────────
+
+/// Элементы, в которых Excel держит формулы и ссылки на ячейки.
+const FORMULAS: [&str; 7] = ["f", "formula", "formula1", "formula2", "definedName", "calculatedColumnFormula", "totalsRowFormula"];
+
+/// Переписывает имена листов во всём, что на них ссылается: в формулах, правилах, именах, графиках,
+/// сводных таблицах и ссылках.
+fn rename_refs(xml: &str, new: &HashMap<String, Option<String>>) -> Result<Option<String>, String> {
+    fn walk(n: &Node, xml: &str, new: &HashMap<String, Option<String>>, e: &mut Splices) {
+        let target = |name: &str| Some(new.get(&name.to_lowercase())?.as_ref().map_or("#REF!".into(), |n| sheet_ref(n) + "!"));
+        if FORMULAS.contains(&n.name.as_str()) && n.nodes().next().is_none() {
+            let old = n.text();
+            let text = map_sheets(&old, target);
+            if text != old {
+                e.replace(n.inner.clone(), esc(&text));
+            }
+        }
+        let mut set = |key: &str, value: String| {
+            let tag = n.range.start..n.inner.start;
+            e.replace(tag.clone(), retag(&xml[tag], &[(key, Some(&value))]));
+        };
+        if n.name == "worksheetSource"
+            && let Some(Some(name)) = n.attr("sheet").and_then(|s| new.get(&s.to_lowercase()))
+        {
+            set("sheet", name.clone());
+        }
+        if n.name == "hyperlink"
+            && let Some(old) = n.attr("location")
+        {
+            let text = map_sheets(old, target);
+            if text != old {
+                set("location", text);
+            }
+        }
+        n.nodes().for_each(|c| walk(c, xml, new, e));
+    }
+    let mut e = Splices::default();
+    walk(&parse(xml)?, xml, new, &mut e);
+    if e.is_empty() { Ok(None) } else { e.apply(xml).map(Some) }
+}
+
+/// Приводит список листов файла к здешнему: имена, порядок, новые и удалённые. `None`, если он такой же.
+fn reshape(now: &Book, file: &mut Opened) -> Result<Option<Changes>, String> {
+    let known = file.sheets(&mut Losses::default());
+    let pages = now.sheet.pages();
+    if known.len() == pages.len() && known.iter().zip(pages).all(|(s, p)| s.id == p.id && s.name == p.name) {
+        return Ok(None);
+    }
+    let main = file.main.clone();
+    let xml = file.pkg.text(&main)?.ok_or_else(unknown)?;
+    if !xml[file.book.range.clone()].starts_with("<workbook") {
+        return Err(unknown());
+    }
+    if file.book.child("workbookProtection").is_some_and(|p| is_on(p, "lockStructure")) {
+        return Err(tr!("The list of sheets is protected from changes in Excel.").into());
+    }
+    let mut changes: Changes = BTreeMap::new();
+    let page = |id: PageId| pages.iter().find(|p| p.id == id);
+
+    // Сначала ссылки: старое имя ещё говорит, о каком листе речь.
+    let renamed: HashMap<String, Option<String>> = known
+        .iter()
+        .filter(|s| page(s.id).is_none_or(|p| p.name != s.name))
+        .map(|s| (s.name.to_lowercase(), page(s.id).map(|p| p.name.clone())))
+        .collect();
+    if !renamed.is_empty() {
+        for path in file.pkg.paths() {
+            let folder = path.strip_prefix("xl/").and_then(|p| p.split('/').next()).unwrap_or_default();
+            let ours = ["worksheets", "charts", "chartsheets", "drawings", "pivotCache", "tables"].contains(&folder);
+            if !(ours && path.ends_with(".xml") && !path.contains("/_rels/")) {
+                continue;
+            }
+            let Some(text) = file.pkg.text(&path)? else { continue };
+            if let Some(new) = rename_refs(&text, &renamed)? {
+                changes.insert(path, Some(new));
+            }
+        }
+    }
+    let xml = rename_refs(&xml, &renamed)?.unwrap_or(xml);
+    let root = parse(&xml)?;
+    let sheets = root.child("sheets").ok_or_else(unknown)?;
+    let nodes: Vec<&Node> = sheets.all("sheet").collect();
+    let raw = |n: &Node| xml[n.range.clone()].to_owned();
+    let visible = |n: &&Node| n.attr("name").and_then(|name| known.iter().find(|s| s.name == name));
+
+    let folder = main.rsplit_once('/').map_or("", |(f, _)| f);
+    let rels_path = format!("{folder}/_rels/{}.rels", main.rsplit('/').next().unwrap_or_default()).trim_start_matches('/').to_owned();
+    let types_path = "[Content_Types].xml";
+    let rels_xml = file.pkg.text(&rels_path)?.ok_or_else(unknown)?;
+    let types_xml = file.pkg.text(types_path)?.ok_or_else(unknown)?;
+    let (rels_root, types_root) = (parse(&rels_xml)?, parse(&types_xml)?);
+    let (mut rels, mut types) = (Splices::default(), Splices::default());
+    let paths = file.pkg.paths();
+    let mut drop_part = |target: &str, changes: &mut Changes| {
+        let part = format!("/{target}");
+        for n in types_root.all("Override").filter(|n| n.attr("PartName") == Some(&part)) {
+            types.replace(n.range.clone(), "");
+        }
+        changes.insert(target.to_owned(), None);
+    };
+    for s in known.iter().filter(|s| page(s.id).is_none()) {
+        for rel in file.rels.iter().filter(|r| r.target == s.path) {
+            rels_root.all("Relationship").filter(|n| n.attr("Id") == Some(&rel.id)).for_each(|n| rels.replace(n.range.clone(), ""));
+        }
+        drop_part(&s.path, &mut changes);
+        let (dir, name) = s.path.rsplit_once('/').unwrap_or(("", &s.path));
+        let own = format!("{dir}/_rels/{name}.rels");
+        if paths.contains(&own) {
+            changes.insert(own, None);
+        }
+    }
+    // Порядок расчёта называет листы по номерам, и теперь они другие.
+    if let Some(chain) = file.rels.iter().find(|r| r.kind == "calcChain" && !r.external) {
+        rels_root.all("Relationship").filter(|n| n.attr("Id") == Some(&chain.id)).for_each(|n| rels.replace(n.range.clone(), ""));
+        drop_part(&chain.target, &mut changes);
+    }
+
+    // Новые листы пока пустые: ячейки впишет обычная правка.
+    let id_attr = nodes.first().and_then(|n| {
+        let tag = &xml[n.range.start..n.inner.start];
+        let end = tag.find(":id=")?;
+        Some(tag[..end].rsplit(' ').next()?.to_owned() + ":id")
+    });
+    let mut fresh: HashMap<PageId, String> = HashMap::new();
+    for (n, p) in pages.iter().filter(|p| known.iter().all(|s| s.id != p.id)).enumerate() {
+        let free = (1..).map(|i| format!("xl/worksheets/sheet{i}.xml")).find(|path| {
+            !paths.contains(path) && !changes.contains_key(path)
+        });
+        let path = free.ok_or_else(unknown)?;
+        let rel = format!("rIdNew{}x{n}", p.id);
+        let target = path.strip_prefix("xl/").filter(|_| folder == "xl").map_or(format!("/{path}"), str::to_owned);
+        append(&rels_xml, &rels_root, &format!(r#"<Relationship Id="{rel}" Type="{RELS}/worksheet" Target="{target}"/>"#), &mut rels);
+        let kind = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+        append(&types_xml, &types_root, &format!(r#"<Override PartName="/{path}" ContentType="{kind}"/>"#), &mut types);
+        changes.insert(path, Some(format!(r#"<worksheet xmlns="{NS}"><sheetFormatPr defaultRowHeight="15"/><sheetData></sheetData></worksheet>"#)));
+        let attr = id_attr.as_ref().ok_or_else(unknown)?;
+        fresh.insert(p.id, format!(r#"<sheet name="{}" sheetId="{}" {attr}="{rel}"/>"#, esc(&p.name), p.id));
+    }
+
+    // Скрытые листы и листы диаграмм остаются на своих местах между видимыми.
+    let entry = |p: &Page| match fresh.get(&p.id) {
+        Some(new) => new.clone(),
+        None => {
+            let old = known.iter().find(|s| s.id == p.id).and_then(|s| nodes.iter().find(|n| n.attr("name") == Some(&s.name)));
+            old.map_or(String::new(), |n| retag(&raw(n), &[("name", Some(&p.name))]))
+        }
+    };
+    let mut queue = pages.iter();
+    let last = nodes.iter().rposition(|n| visible(n).is_some()).unwrap_or(0);
+    let mut list: Vec<(String, Option<usize>)> = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if visible(n).is_none() {
+            list.push((raw(n), Some(i)));
+        } else if let Some(p) = queue.next() {
+            let old = known.iter().find(|s| s.id == p.id).and_then(|s| nodes.iter().position(|n| n.attr("name") == Some(&s.name)));
+            list.push((entry(p), old));
+        }
+        if i == last {
+            list.extend(queue.by_ref().map(|p| {
+                let old = known.iter().find(|s| s.id == p.id).and_then(|s| nodes.iter().position(|n| n.attr("name") == Some(&s.name)));
+                (entry(p), old)
+            }));
+        }
+    }
+    let place = |old: usize| list.iter().position(|(_, from)| *from == Some(old));
+    let mut e = Splices::default();
+    e.replace(sheets.inner.clone(), list.iter().map(|(x, _)| x.as_str()).collect::<String>());
+    for n in root.child("definedNames").iter().flat_map(|d| d.all("definedName")) {
+        let Some(old) = n.attr_as::<usize>("localSheetId") else { continue };
+        match place(old) {
+            Some(new) if new == old => {}
+            Some(new) => {
+                let tag = n.range.start..n.inner.start;
+                e.replace(tag.clone(), retag(&xml[tag], &[("localSheetId", Some(&new.to_string()))]));
+            }
+            None => e.replace(n.range.clone(), ""),
+        }
+    }
+    for n in root.child("bookViews").iter().flat_map(|v| v.all("workbookView")) {
+        let open = n.attr_as::<usize>("activeTab").and_then(place).unwrap_or(0).to_string();
+        let tag = n.range.start..n.inner.start;
+        e.replace(tag.clone(), retag(&xml[tag], &[("activeTab", Some(&open)), ("firstSheet", None)]));
+    }
+    let text = e.apply(&xml)?;
+    parse(&text)?;
+    changes.insert(main, Some(text));
+    for (path, xml, e) in [(rels_path.as_str(), &rels_xml, rels), (types_path, &types_xml, types)] {
+        if !e.is_empty() {
+            changes.insert(path.to_owned(), Some(e.apply(xml)?));
+        }
+    }
+    Ok(Some(changes))
+}
+
 type Changes = BTreeMap<String, Option<String>>;
+
+/// Ставит на файле наше имя: оно означает, что значениям в нём можно верить, хотя мы и просим Excel о
+/// пересчёте. Чужой просьбе о пересчёте имя не ответ, поэтому такой файл остаётся как был.
+fn claim(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    const PROPS: &str = "docProps/app.xml";
+    const OF: &str = "http://schemas.openxmlformats.org/officeDocument/2006";
+    let mut file = Opened::new(bytes.clone())?;
+    if file.cx.stale {
+        return Ok(bytes);
+    }
+    let line = format!("<Application>{APP}</Application>");
+    let mut changes = Changes::new();
+    if let Some((path, xml, _)) = saved_by(&mut file.pkg)? {
+        let root = parse(&xml)?;
+        let mut e = Splices::default();
+        match root.child("Application") {
+            Some(a) if xml[a.range.clone()].starts_with("<Application") => e.replace(a.range.clone(), line),
+            None if xml[root.range.clone()].starts_with("<Properties") => append(&xml, &root, &line, &mut e),
+            _ => {}
+        }
+        changes.insert(path, Some(e.apply(&xml)?));
+    } else if !file.pkg.paths().iter().any(|p| p == PROPS) {
+        let rel = format!(r#"<Relationship Id="rIdLekoApp" Type="{OF}/relationships/extended-properties" Target="{PROPS}"/>"#);
+        let kind = "application/vnd.openxmlformats-officedocument.extended-properties+xml";
+        let part = format!(r#"<Override PartName="/{PROPS}" ContentType="{kind}"/>"#);
+        for (path, what) in [("_rels/.rels", rel), ("[Content_Types].xml", part)] {
+            let xml = file.pkg.text(path)?.ok_or_else(unknown)?;
+            let mut e = Splices::default();
+            append(&xml, &parse(&xml)?, &what, &mut e);
+            changes.insert(path.to_owned(), Some(e.apply(&xml)?));
+        }
+        changes.insert(PROPS.to_owned(), Some(format!(r#"<Properties xmlns="{OF}/extended-properties">{line}</Properties>"#)));
+    }
+    file.pkg.rebuild(changes)
+}
 
 /// Правит ячейки. `true`, если изменилось содержимое хотя бы одной.
 #[allow(clippy::too_many_arguments)]
 fn cells(
-    now: &Book,
-    was: &Book,
+    now: &Page,
+    was: &Page,
+    names: &Names,
     file: &mut Opened,
     path: &str,
     xml: &str,
@@ -446,21 +731,21 @@ fn cells(
     let all = positions(now, was);
     // Одно и то же число у нас и в Excel означает разные дни, поэтому с форматом даты меняется и запись.
     let redated = |p: Pos| {
-        let date = |b: &Book| look(b, p).format == Format::Date;
+        let date = |b: &Page| look(b, p).format == Format::Date;
         let formula = raw.get(&p).is_some_and(|(_, c)| c.child("f").is_some());
-        date(now) != date(was) && !formula && matches!(now.sheet.value(p), Value::Num(_))
+        date(now) != date(was) && !formula && matches!(now.value(p), Value::Num(_))
     };
     let moved: BTreeSet<Pos> = all
         .iter()
         .copied()
-        .filter(|p| !same_content(&content_of(now, *p), &content_of(was, *p)) || redated(*p))
+        .filter(|p| !same_content(&content_of(now, names, *p), &content_of(was, names, *p)) || redated(*p))
         .collect();
     for p in &moved {
         if let Some((_, why)) = locked.iter().find(|(a, _)| a.contains(*p)) {
             return Err(format!("{p}: {why}"));
         }
         let hidden = |m: &&Range| m.contains(*p) && m.lo != *p;
-        if merged.iter().any(|m| hidden(&m)) && content_of(now, *p) != Entry::Empty {
+        if merged.iter().any(|m| hidden(&m)) && content_of(now, names, *p) != Entry::Empty {
             return Err(tr!("{}: Excel hides this cell, because it is part of a merged area.", p));
         }
         let Some((_, c)) = raw.get(p) else { continue };
@@ -493,11 +778,11 @@ fn cells(
         };
         let to = look(now, p);
         let content_changed = moved.contains(&p);
-        let known = matches!(now.sheet.entry(p), Entry::Formula(_));
+        let known = matches!(now.entry(p), Entry::Formula(_));
         let has_formula = node.is_some_and(|(_, c)| c.child("f").is_some());
-        let value = now.sheet.value(p);
+        let value = now.value(p);
         // У файла, который просит пересчёта, прежние значения могут быть пустыми или неверными.
-        let redone = file.cx.stale || !near(&value, &was.sheet.value(p)) || (to.format == Format::Date) != (from.format == Format::Date);
+        let redone = file.cx.stale || !near(&value, &was.value(p)) || (to.format == Format::Date) != (from.format == Format::Date);
         let recount = known && has_formula && !content_changed && redone;
         let restyled = look(was, p) != to;
         if !(content_changed || recount || restyled) {
@@ -505,7 +790,7 @@ fn cells(
         }
         let time = file.cx.styles.cells.get(style).is_some_and(|(_, k)| matches!(k, Kind::Time { .. }));
         // Стили дописываются, только если файл устроен привычно.
-        let reformat = time && content_changed && content_of(now, p) != Entry::Empty;
+        let reformat = time && content_changed && content_of(now, names, p) != Entry::Empty;
         if (from != to || reformat) && !plain {
             return Err(unknown());
         }
@@ -513,7 +798,7 @@ fn cells(
         touched |= content_changed || recount;
         let text = if content_changed {
             *formulas |= known;
-            let (kind, inside) = content(&value, now.sheet.input(p), to.format, since_1904);
+            let (kind, inside) = content(&value, now.input(p), to.format, since_1904, names);
             cell_xml(p, style, kind, &inside)
         } else if let Some((_, c)) = node {
             let tag = &xml[c.range.start..c.inner.start];
@@ -608,7 +893,7 @@ fn own_formula((from, src): &(Pos, String), p: Pos) -> Result<String, String> {
 }
 
 /// Ширина столбцов. Столбцы с одной шириной записаны вместе, поэтому группу приходится делить.
-fn widths(now: &Book, was: &Book, xml: &str, root: &Node, edits: &mut Splices) {
+fn widths(now: &Page, was: &Page, xml: &str, root: &Node, edits: &mut Splices) {
     let changed: Vec<usize> = (0..COLS).filter(|i| (now.widths[*i] - was.widths[*i]).abs() >= 0.5).collect();
     if changed.is_empty() {
         return;
@@ -673,20 +958,6 @@ fn recalculate(file: &mut Opened, formulas: bool, changes: &mut Changes) -> Resu
         }
     }
     changes.insert(main.clone(), Some(e.apply(&xml)?));
-    // Наше имя означает, что значениям в файле можно верить. Чужой просьбе о пересчёте оно не ответ.
-    if !file.cx.stale
-        && let Some((path, xml, _)) = saved_by(&mut file.pkg)?
-    {
-        let root = parse(&xml)?;
-        let mut e = Splices::default();
-        let line = format!("<Application>{APP}</Application>");
-        match root.child("Application") {
-            Some(a) if xml[a.range.clone()].starts_with("<Application") => e.replace(a.range.clone(), line),
-            None if xml[root.range.clone()].starts_with("<Properties") => append(&xml, &root, &line, &mut e),
-            _ => {}
-        }
-        changes.insert(path, Some(e.apply(&xml)?));
-    }
     // Порядок расчёта называет ячейки с формулами поимённо. Без него Excel составит новый.
     let chain = file.rels.iter().find(|r| r.kind == "calcChain" && !r.external).cloned();
     if let Some(chain) = chain.filter(|_| formulas) {

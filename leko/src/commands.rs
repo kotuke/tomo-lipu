@@ -6,8 +6,8 @@
 use rune::rune_json::{Value as Json, json};
 use shelf::commands::{Args, Command, Commands, FIND, Kind, Lit, Param};
 
-use crate::formula::{COLS, Pos, ROWS, Range, Value};
-use crate::sheet::{HAlign, Sheet};
+use crate::formula::{COLS, Pos, ROWS, Range, Value, sheet_ref};
+use crate::sheet::{HAlign, Page, PageId, Sheet};
 use crate::state::Book;
 use crate::store::{load_style, save_style};
 
@@ -16,11 +16,13 @@ const MOST: usize = 2000;
 
 const RANGE: &str = "Cells such as B2, B2:D10, whole columns B:C or rows 2:5.";
 
-static ALL: [Command; 6] = [
+const SHEET: &str = "The name of the sheet. The one that is open if omitted.";
+
+static ALL: [Command; 7] = [
     Command {
         name: "read",
-        about: "Read the filled cells of the sheet. A plain cell is just its input. Others also have `shown` if that differs, the number `format` and looks such as `bold` and `fill`. Large sheets come in parts: `next` is the row to continue from.",
-        params: &[Param::may("range", Kind::Text, "Cells such as B2:D10, B:C or 2:5. The whole sheet if omitted.")],
+        about: "Read the filled cells of a sheet. `sheets` lists all sheets of the workbook. Formulas reach another sheet as =Budget!B2 or ='Next year'!B2. A plain cell is just its input. Others also have `shown` if that differs, the number `format` and looks such as `bold` and `fill`. Large sheets come in parts: `next` is the row to continue from.",
+        params: &[Param::may("range", Kind::Text, "Cells such as B2:D10, B:C or 2:5. The whole sheet if omitted."), Param::may("sheet", Kind::Text, SHEET)],
         edits: false,
     },
     FIND,
@@ -30,6 +32,7 @@ static ALL: [Command; 6] = [
         params: &[
             Param::must("at", Kind::Text, "The top left cell, such as B2."),
             Param::must("rows", Kind::Cells, "Rows of cells. null leaves a cell as it is, an empty string clears it."),
+            Param::may("sheet", Kind::Text, SHEET),
         ],
         edits: true,
     },
@@ -39,13 +42,14 @@ static ALL: [Command; 6] = [
         params: &[
             Param::must("from", Kind::Text, "The cells to copy, such as D2."),
             Param::must("to", Kind::Text, "The block to fill, `from` included, such as D2:D20."),
+            Param::may("sheet", Kind::Text, SHEET),
         ],
         edits: true,
     },
     Command {
         name: "clear",
         about: "Clear the contents of cells and keep their formatting.",
-        params: &[Param::must("range", Kind::Text, RANGE)],
+        params: &[Param::must("range", Kind::Text, RANGE), Param::may("sheet", Kind::Text, SHEET)],
         edits: true,
     },
     Command {
@@ -59,6 +63,17 @@ static ALL: [Command; 6] = [
             Param::may("color", Kind::Text, "Text color as #rrggbb, or none."),
             Param::may("fill", Kind::Text, "Fill color as #rrggbb, or none."),
             Param::may("align", Kind::OneOf(&["left", "center", "right", "auto"]), "Horizontal alignment."),
+            Param::may("sheet", Kind::Text, SHEET),
+        ],
+        edits: true,
+    },
+    Command {
+        name: "sheet",
+        about: "Add, rename or remove a sheet of the workbook. Renaming also updates the formulas that use the sheet.",
+        params: &[
+            Param::must("action", Kind::OneOf(&["add", "rename", "remove"]), "What to do."),
+            Param::must("name", Kind::Text, "The name of the new sheet, or of the sheet to rename or remove."),
+            Param::may("to", Kind::Text, "The new name when renaming."),
         ],
         edits: true,
     },
@@ -88,7 +103,7 @@ fn range(s: &str) -> Result<Range, String> {
     }
 }
 
-fn cell(sheet: &Sheet, p: Pos) -> Json {
+fn cell(sheet: &Page, p: Pos) -> Json {
     let (input, shown) = (sheet.input(p), sheet.display(p));
     // Оформление нужно, чтобы новые ячейки сделать такими же, как соседние.
     let looks = save_style(sheet.style(p));
@@ -108,7 +123,7 @@ fn cell(sheet: &Sheet, p: Pos) -> Json {
     Json::Object(out.into_iter().collect())
 }
 
-fn read(sheet: &Sheet, args: &Args) -> Result<Json, String> {
+fn read(sheet: &Page, args: &Args) -> Result<Json, String> {
     let r = match args.text("range") {
         Some(s) => range(s)?,
         None => Range::new(Pos::default(), Pos::new(ROWS - 1, COLS - 1)),
@@ -154,11 +169,11 @@ fn write(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
     }
     let places: Vec<Pos> = edits.iter().map(|(p, _)| *p).collect();
     sheet.set_many(edits);
-    Ok(broken(sheet, places))
+    Ok(broken(&sheet.pages()[sheet.here()], places))
 }
 
 /// Ячейки с ошибкой: по ним модель поправит формулу сама.
-fn broken(sheet: &Sheet, places: impl IntoIterator<Item = Pos>) -> Json {
+fn broken(sheet: &Page, places: impl IntoIterator<Item = Pos>) -> Json {
     let bad = places.into_iter().filter(|p| matches!(sheet.value(*p), Value::Err(_)));
     let bad: Vec<(String, Json)> = bad.take(50).map(|p| (p.to_string(), sheet.display(p).into())).collect();
     json!({ "errors": Json::Object(bad.into_iter().collect()) })
@@ -211,24 +226,62 @@ fn fill(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
         return Err(format!("Fill at most {ROWS} cells at a time."));
     }
     sheet.fill(from, to);
-    Ok(broken(sheet, to.cells()))
+    Ok(broken(&sheet.pages()[sheet.here()], to.cells()))
 }
 
+/// Ищет на всех листах. У ячеек с других листов в адресе стоит имя листа.
 fn find(sheet: &Sheet, args: &Args) -> Result<Json, String> {
     let what = args.text("text").unwrap_or_default().to_lowercase();
     if what.is_empty() {
         return Err("“text” is empty.".into());
     }
-    let has = |p: Pos, input: &str| input.to_lowercase().contains(&what) || sheet.display(p).to_lowercase().contains(&what);
-    let mut found = sheet.cells().filter(|(p, input, _)| has(*p, input)).map(|(p, _, _)| (p.to_string(), cell(sheet, p)));
+    let has = |page: &Page, p: Pos, input: &str| input.to_lowercase().contains(&what) || page.display(p).to_lowercase().contains(&what);
+    let mut found = sheet.pages().iter().enumerate().flat_map(|(i, page)| {
+        let name = if i == sheet.here() { String::new() } else { sheet_ref(&page.name) + "!" };
+        page.cells().filter(move |(p, input, _)| has(page, *p, input)).map(move |(p, _, _)| (format!("{name}{p}"), cell(page, p)))
+    });
     let cells: Vec<_> = found.by_ref().take(50).collect();
     Ok(json!({ "cells": Json::Object(cells.into_iter().collect()), "more": found.next().is_some() }))
+}
+
+/// Лист с таким именем.
+fn page_at(sheet: &Sheet, name: &str) -> Result<usize, String> {
+    let lower = name.trim().to_lowercase();
+    let all = || sheet.pages().iter().map(|p| format!("“{}”", p.name)).collect::<Vec<_>>().join(", ");
+    sheet.pages().iter().position(|p| p.name.to_lowercase() == lower).ok_or_else(|| format!("There is no sheet “{name}”. The sheets are {}.", all()))
+}
+
+/// Добавляет, переименовывает и убирает листы.
+fn arrange(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
+    let name = args.text("name").unwrap_or_default();
+    match args.text("action").unwrap_or_default() {
+        "add" => {
+            let name = sheet.check_name(name, None)?;
+            sheet.add_page(name);
+        }
+        "rename" => {
+            let at = page_at(sheet, name)?;
+            sheet.rename_page(at, args.text("to").ok_or("“to” is the new name.")?)?;
+        }
+        _ => {
+            let at = page_at(sheet, name)?;
+            if sheet.pages().len() == 1 {
+                return Err("This is the only sheet, it can't be removed.".into());
+            }
+            sheet.remove_page(at);
+        }
+    }
+    Ok(json!({ "sheets": names(sheet) }))
+}
+
+fn names(sheet: &Sheet) -> Vec<Json> {
+    sheet.pages().iter().map(|p| p.name.as_str().into()).collect()
 }
 
 impl Commands for Book {
     /// Глубина отмены.
     type Mark = usize;
-    type Place = Pos;
+    type Place = (PageId, Pos);
 
     fn commands() -> &'static [Command] {
         &ALL
@@ -236,17 +289,26 @@ impl Commands for Book {
 
     fn perform(&mut self, name: &str, args: &Args) -> Result<Json, String> {
         let sheet = &mut self.sheet;
+        let at = args.text("sheet").map_or(Ok(sheet.here()), |name| page_at(sheet, name))?;
         match name {
-            "read" => read(sheet, args),
-            "find" => find(sheet, args),
-            "write" => write(sheet, args),
-            "fill" => fill(sheet, args),
-            "format" => format(sheet, args),
-            "clear" => {
-                let r = sheet.used(range(args.text("range").unwrap_or_default())?);
-                sheet.clear(r);
-                Ok(json!({ "range": r.to_string() }))
+            "read" => {
+                let mut answer = read(&sheet.pages()[at], args)?;
+                if let Some(o) = answer.as_object_mut() {
+                    o.insert(0, ("sheet".to_owned(), sheet.pages()[at].name.as_str().into()));
+                    o.insert(1, ("sheets".to_owned(), Json::Array(names(sheet))));
+                }
+                Ok(answer)
             }
+            "find" => find(sheet, args),
+            "sheet" => arrange(sheet, args),
+            "write" => sheet.on(at, |s| write(s, args)),
+            "fill" => sheet.on(at, |s| fill(s, args)),
+            "format" => sheet.on(at, |s| format(s, args)),
+            "clear" => sheet.on(at, |s| {
+                let r = s.used(range(args.text("range").unwrap_or_default())?);
+                s.clear(r);
+                Ok(json!({ "range": r.to_string() }))
+            }),
             _ => Err(format!("There is no command “{name}”.")),
         }
     }
@@ -259,15 +321,15 @@ impl Commands for Book {
         self.sheet.join(mark);
     }
 
-    fn changed(&self, mark: &usize) -> Vec<Pos> {
+    fn changed(&self, mark: &usize) -> Vec<(PageId, Pos)> {
         self.sheet.changed(*mark)
     }
 
-    fn lit(&self) -> &Lit<Pos> {
+    fn lit(&self) -> &Lit<(PageId, Pos)> {
         &self.lit
     }
 
-    fn lit_mut(&mut self) -> &mut Lit<Pos> {
+    fn lit_mut(&mut self) -> &mut Lit<(PageId, Pos)> {
         &mut self.lit
     }
 }
@@ -402,12 +464,30 @@ mod tests {
         turn.run(&mut b, "write", &json!({ "at": "F9", "rows": [["1", "2"]], "version": now })).unwrap();
         let now = version(&b);
         turn.run(&mut b, "clear", &json!({ "range": "F9", "version": now })).unwrap();
-        assert_eq!(shelf::commands::lit(&b), [Pos::new(8, 6)]);
+        assert_eq!(shelf::commands::lit(&b), [(1, Pos::new(8, 6))]);
         assert!(turn.finish(&mut b));
-        assert_eq!(shelf::commands::lit(&b), [Pos::new(8, 6)]);
+        assert_eq!(shelf::commands::lit(&b), [(1, Pos::new(8, 6))]);
         b.sheet.set(Pos::new(0, 0), "x");
         assert!(shelf::commands::lit(&b).is_empty());
         let turn = Turn::begin(&mut b);
         assert!(!turn.finish(&mut b));
+    }
+
+    #[test]
+    fn sheets_are_listed_changed_and_reached_from_each_other() {
+        let mut b = Book::default();
+        ask(&mut b, "write", json!({ "at": "A1", "rows": [["5"], ["7"]] })).unwrap();
+        let list = ask(&mut b, "sheet", json!({ "action": "add", "name": "Итоги 2027" })).unwrap();
+        assert_eq!(list.get("sheets").unwrap().to_string(), r#"["Sheet1","Итоги 2027"]"#);
+        ask(&mut b, "write", json!({ "at": "B1", "rows": [["=SUM(Sheet1!A1:A2)"]], "sheet": "итоги 2027" })).unwrap();
+        ask(&mut b, "sheet", json!({ "action": "rename", "name": "Sheet1", "to": "Расходы" })).unwrap();
+        let got = ask(&mut b, "read", json!({ "sheet": "Итоги 2027" })).unwrap().to_string();
+        assert!(got.contains("=SUM(Расходы!A1:A2)") && got.contains("\"12\"") && got.contains(r#""sheets":["Расходы","Итоги 2027"]"#), "{got}");
+        assert!(ask(&mut b, "find", json!({ "text": "7" })).unwrap().to_string().contains("Расходы!A2"));
+        assert!(ask(&mut b, "read", json!({ "sheet": "Нет" })).unwrap_err().contains("“Расходы”"));
+        assert!(ask(&mut b, "sheet", json!({ "action": "add", "name": "расходы" })).is_err());
+        ask(&mut b, "sheet", json!({ "action": "remove", "name": "Расходы" })).unwrap();
+        assert!(ask(&mut b, "sheet", json!({ "action": "remove", "name": "Итоги 2027" })).unwrap_err().contains("only sheet"));
+        assert_eq!(b.sheet.display(Pos::new(0, 1)), "#REF!");
     }
 }

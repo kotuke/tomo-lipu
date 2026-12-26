@@ -7,7 +7,7 @@ use rune::{Tx, WakeKey};
 use crate::google::drive::{AGAIN, EVERY, SOON};
 use crate::google::{ApiError, Cloud, Drive, Event, Google, IDLE, Job, LONGEST, Link, Opened, Side, Status, Trouble, Wish, full_name};
 use crate::lang::{find, is_russian};
-use crate::library::{Body, Library, Notice};
+use crate::library::{Body, Doc, Library, Notice};
 
 const SYNC: WakeKey = WakeKey::new(0x5359_4E43);
 /// Перед отправкой смотрим, что в Google. Более старый взгляд уже не считается.
@@ -296,6 +296,23 @@ impl<B: Body> Library<B> {
         }
     }
 
+    /// Документ был одной вкладкой файла, а теперь в нём все: соседние больше не нужны.
+    fn join(&mut self, i: usize, now: i64) {
+        let d = &mut self.docs[i];
+        let Some(l) = &mut d.link else { return };
+        l.tab.clear();
+        l.sole = true;
+        // Название станет именем файла при следующем взгляде. Своё имя вкладки файл не переименует.
+        d.title.clone_from(&l.name);
+        let (id, file) = (d.id.clone(), l.file.clone());
+        // Те, где есть неотправленные правки, сначала отправят их и придут сюда сами.
+        let twin = |d: &Doc<B>| d.id != id && d.link.as_ref().is_some_and(|l| l.file == file && !l.busy && l.clean == Some(d.seen));
+        let gone: Vec<String> = self.docs.iter().filter(|d| twin(d)).map(|d| d.id.clone()).collect();
+        for id in gone {
+            self.discard(&id, now);
+        }
+    }
+
     fn keep_soon(&mut self, i: usize, t: f64) {
         self.docs[i].dirty = true;
         self.due.get_or_insert(t + 0.3);
@@ -343,7 +360,11 @@ impl<B: Body> Library<B> {
                 }
                 l.clean = was_clean.then_some(seen);
                 self.refreshed |= current;
+                let joined = !l.tab.is_empty() && l.base.is_whole();
                 self.keep_soon(i, t);
+                if joined {
+                    self.join(i, now);
+                }
             }
             Err(lines) => {
                 l.held = Some((state, lines));

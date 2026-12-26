@@ -31,11 +31,15 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 | App | Opens and saves | Opens as a copy | Works with |
 | --- | --- | --- | --- |
 | **Nimi** | `.docx` | `.pages` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Docs |
-| **Leko** | `.xlsx` | `.csv`, `.numbers` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Sheets |
+| **Leko** | `.xlsx`, `.numbers` | `.csv` | iCloud Drive, WebDAV, Google Sheets |
 | **Pona** | `.md`, `.markdown`, `.mdown`; `.txt`, `.log`, `.json`, `.xml` and other plain text | – | iCloud Drive, WebDAV |
 
-Pages and Numbers files are converted by Apple's own apps, so Pages or Numbers
-must be installed. A CSV file can't hold formatting or formulas, so Leko opens it
+Leko reads and edits Numbers files by itself, Apple's app isn't needed. Every table
+becomes a sheet. Some things can only be changed in Numbers: formulas that use other
+tables or whole columns, the list of sheets, and the size of tables with totals,
+filters or categories. Leko says so instead of saving a damaged file.
+
+Pages files are converted by Pages, so it must be installed. A CSV file can't hold formatting or formulas, so Leko opens it
 as a copy, and File → **Export…** saves a sheet back as `.csv`. `.xls` and `.doc`
 files aren't supported.
 
@@ -59,7 +63,7 @@ files aren't supported.
   sync both ways, and those made offline are sent later. If the same place was
   changed here and in Google, the app asks which version to keep.
   Sign-in is [limited to test users](#google) for now.
-- **Leaves the rest of the file alone.** In Word and Excel files opened from
+- **Leaves the rest of the file alone.** In Word, Excel and Numbers files opened from
   iCloud Drive or a server, only what you edited changes. If an edit would damage something
   the app doesn't show, such as a picture or a footnote, it isn't saved and the
   app tells you why.
@@ -83,6 +87,9 @@ A word count and the reading time are always in view.
 
 Spreadsheets with formulas and number, percent, date and currency formats,
 from dollars to rubles and yen.
+A workbook has as many sheets as you need, with tabs below the grid, and formulas
+reach across them: `=SUM(Budget!B2:B9)`. Type `=` and click a cell on any sheet to
+put its address in. Rename a sheet, and the formulas follow.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
 cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 26 columns. Leko says so when a file has more.

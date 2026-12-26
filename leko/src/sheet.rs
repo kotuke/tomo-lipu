@@ -3,10 +3,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+use shelf::tr;
+
 use crate::format::{self, Format};
-use crate::formula::{COLS, CalcError, Expr, Lookup, Pos, ROWS, Range, Value, shift};
+use crate::formula::{COLS, CalcError, Expr, Lookup, Pos, ROWS, Range, Value, rename_sheet, shift};
 
 const UNDO_LIMIT: usize = 100;
+/// Ширина нового столбца.
+pub const WIDTH: f32 = 104.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HAlign {
@@ -112,9 +116,24 @@ impl Patch {
 
 type Cells = BTreeMap<Pos, Cell>;
 
+/// Номер листа. Не меняется, когда лист переименовали или передвинули; в файле Excel он тоже есть.
+pub type PageId = u32;
+
 /// Шаг отмены: какими были ячейки, которые он изменил. `None`, если ячейки не было.
 /// Копия всего листа на каждый шаг не годится: на десяти тысячах строк это сотни мегабайт.
-type Step = BTreeMap<Pos, Option<Cell>>;
+#[derive(Default)]
+struct Step {
+    cells: BTreeMap<(PageId, Pos), Option<Cell>>,
+    /// Прежний состав листов, если шаг его менял.
+    shape: Option<Shape>,
+}
+
+/// Состав листов: порядок и имена, а также листы, которых сейчас в книге нет.
+struct Shape {
+    order: Vec<(PageId, String)>,
+    gone: Vec<Page>,
+    here: PageId,
+}
 
 /// То же ли в ячейке, что видел Google.
 fn is_same(cell: Option<&Cell>, entry: Option<&Entry>) -> bool {
@@ -147,18 +166,60 @@ impl Cell {
     }
 }
 
-#[derive(Default)]
-pub struct Sheet {
+/// Лист книги.
+#[derive(Clone)]
+pub struct Page {
+    pub id: PageId,
+    pub name: String,
+    pub widths: [f32; COLS],
     cells: Cells,
     values: HashMap<Pos, Value>,
     /// Что показывает Google, если лист связан с ним.
     given: HashMap<Pos, Given>,
+}
+
+/// Книга: её листы, пересчёт и отмена. Правки идут в открытый лист, а формулы видят все.
+pub struct Sheet {
+    /// Никогда не пуст.
+    pages: Vec<Page>,
+    /// Место открытого листа.
+    here: usize,
     undo: Vec<Step>,
     redo: Vec<Step>,
     /// Глубина отмены. В отличие от `undo.len()` не упирается в предел, когда старые шаги выпадают.
     depth: usize,
-    /// Растёт с каждой правкой: по нему автосохранение узнаёт, что лист изменился.
+    /// Растёт с каждой правкой: по нему автосохранение узнаёт, что книга изменилась.
     revision: u64,
+    /// Номера до этого заняты: в файле бывают листы, которых здесь не видно.
+    taken: PageId,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Self::from_pages(vec![Page::new(1, first_name())])
+    }
+}
+
+/// Имя первого листа новой книги.
+pub fn first_name() -> String {
+    tr!("Sheet{}", 1)
+}
+
+/// Листы, какими их видит формула с листа `here`.
+struct World<'a> {
+    pages: &'a [Page],
+    names: &'a HashMap<String, usize>,
+    here: usize,
+}
+
+impl Lookup for World<'_> {
+    fn value(&self, p: Pos) -> Value {
+        self.pages[self.here].values.value(p)
+    }
+
+    fn far(&self, name: &str) -> Option<&dyn Lookup> {
+        Some(&self.pages[*self.names.get(&name.to_lowercase())?].values)
+    }
 }
 
 impl Lookup for HashMap<Pos, Value> {
@@ -176,7 +237,11 @@ pub struct Summary {
     pub format: Format,
 }
 
-impl Sheet {
+impl Page {
+    pub fn new(id: PageId, name: impl Into<String>) -> Self {
+        Self { id, name: name.into(), widths: [WIDTH; COLS], cells: Cells::new(), values: HashMap::new(), given: HashMap::new() }
+    }
+
     pub fn input(&self, p: Pos) -> &str {
         self.cells.get(&p).map_or("", |c| &c.input)
     }
@@ -231,12 +296,291 @@ impl Sheet {
         texts.join(", ")
     }
 
+    /// Правый нижний угол занятой области.
+    pub fn last_used(&self) -> Pos {
+        self.cells.keys().fold(Pos::default(), |a, b| Range::new(a, *b).hi)
+    }
+
+    pub fn contains_text(&self, lower: &str) -> bool {
+        self.cells.values().any(|c| c.input.to_lowercase().contains(lower))
+    }
+
+    /// Ячейки, в которых есть ввод или оформление.
+    pub fn cells(&self) -> impl Iterator<Item = (Pos, &str, Style)> {
+        self.cells.iter().map(|(p, c)| (*p, c.input.as_str(), c.style))
+    }
+
+    /// Содержимое ячейки для сравнения с Google.
+    pub fn entry(&self, p: Pos) -> Entry {
+        match self.cells.get(&p) {
+            None | Some(Cell { content: Content::Empty, .. }) => Entry::Empty,
+            Some(Cell { content: Content::Const(v), .. }) => Entry::Const(v.clone()),
+            Some(c) => Entry::Formula(c.input.clone()),
+        }
+    }
+
+    /// Наполняет новый лист сохранёнными ячейками.
+    pub fn fill(&mut self, cells: impl IntoIterator<Item = (Pos, String, Style)>) {
+        for (p, input, style) in cells {
+            let cell = self.cells.entry(p).or_default();
+            cell.write(input);
+            // После записи: иначе «$5» вернуло бы денежный формат ячейке, где его сняли.
+            cell.style = style;
+        }
+    }
+
+    /// Есть ли на листе формулы, которые смотрят на другие листы.
+    fn looks_away(&self) -> bool {
+        let mut refs = Vec::new();
+        self.cells.values().any(|c| {
+            refs.clear();
+            if let Content::Formula(e) = &c.content {
+                e.refs(&mut refs);
+            }
+            refs.iter().any(|(name, _)| name.is_some())
+        })
+    }
+}
+
+impl Sheet {
+    fn page(&self) -> &Page {
+        &self.pages[self.here]
+    }
+
+    pub fn input(&self, p: Pos) -> &str {
+        self.page().input(p)
+    }
+
+    pub fn style(&self, p: Pos) -> Style {
+        self.page().style(p)
+    }
+
+    pub fn value(&self, p: Pos) -> Value {
+        self.page().value(p)
+    }
+
+    pub fn display(&self, p: Pos) -> String {
+        self.page().display(p)
+    }
+
+    pub fn align(&self, p: Pos) -> HAlign {
+        self.page().align(p)
+    }
+
+    pub fn is_alert(&self, p: Pos) -> bool {
+        self.page().is_alert(p)
+    }
+
+    pub fn preview(&self) -> String {
+        self.pages.iter().map(Page::preview).find(|t| !t.is_empty()).unwrap_or_default()
+    }
+
+    pub fn cells(&self) -> impl Iterator<Item = (Pos, &str, Style)> {
+        self.page().cells()
+    }
+
+    pub fn entry(&self, p: Pos) -> Entry {
+        self.page().entry(p)
+    }
+
+    pub fn last_used(&self) -> Pos {
+        self.page().last_used()
+    }
+
+    pub fn contains_text(&self, lower: &str) -> bool {
+        self.pages.iter().any(|p| p.name.to_lowercase().contains(lower) || p.contains_text(lower))
+    }
+
+    // --- Листы ----------------------------------------------------------------------------------
+
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+
+    /// Место открытого листа.
+    pub fn here(&self) -> usize {
+        self.here
+    }
+
+    pub fn here_id(&self) -> PageId {
+        self.page().id
+    }
+
+    pub fn place_of(&self, id: PageId) -> Option<usize> {
+        self.pages.iter().position(|p| p.id == id)
+    }
+
+    pub fn open(&mut self, at: usize) {
+        self.here = at.min(self.pages.len() - 1);
+    }
+
+    pub fn widths(&self) -> &[f32; COLS] {
+        &self.page().widths
+    }
+
+    pub fn widths_mut(&mut self) -> &mut [f32; COLS] {
+        &mut self.pages[self.here].widths
+    }
+
+    /// Делает что-то с другим листом и возвращается на открытый.
+    pub fn on<T>(&mut self, at: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let here = std::mem::replace(&mut self.here, at);
+        let out = f(self);
+        self.here = here;
+        out
+    }
+
+    /// Имя листа без запрещённых знаков, или почему такое не годится. `except` это сам лист.
+    pub fn check_name(&self, name: &str, except: Option<PageId>) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(tr!("A sheet needs a name.").into());
+        }
+        if name.encode_utf16().count() > 31 {
+            return Err(tr!("A sheet name can’t be longer than 31 characters.").into());
+        }
+        if name.contains(['[', ']', ':', '*', '?', '/', '\\']) || name.starts_with('\'') || name.ends_with('\'') || name.chars().any(char::is_control) {
+            return Err(tr!("A sheet name can’t contain brackets, slashes or : * ?, and can’t begin or end with an apostrophe.").into());
+        }
+        if name.eq_ignore_ascii_case("history") {
+            return Err(tr!("Excel keeps this name for itself. Choose another one.").into());
+        }
+        let lower = name.to_lowercase();
+        if self.pages.iter().any(|p| Some(p.id) != except && p.name.to_lowercase() == lower) {
+            return Err(tr!("There is already a sheet named “{}”.", name));
+        }
+        Ok(name.to_owned())
+    }
+
+    /// Свободное имя вида «Лист3».
+    pub fn free_name(&self) -> String {
+        let taken = |name: &String| self.pages.iter().any(|p| p.name.to_lowercase() == name.to_lowercase());
+        (self.pages.len() + 1..).map(|n| tr!("Sheet{}", n)).find(|name| !taken(name)).unwrap_or_default()
+    }
+
+    fn shape(&self) -> Shape {
+        Shape { order: self.pages.iter().map(|p| (p.id, p.name.clone())).collect(), gone: Vec::new(), here: self.here_id() }
+    }
+
+    fn next_id(&self) -> PageId {
+        /// Больше Excel не принимает.
+        const MOST: PageId = 65_534;
+        let old = self.undo.iter().chain(&self.redo).filter_map(|s| s.shape.as_ref());
+        let old = old.flat_map(|s| s.order.iter().map(|(id, _)| *id).chain(s.gone.iter().map(|p| p.id)));
+        let used: HashSet<PageId> = self.pages.iter().map(|p| p.id).chain(old).chain([self.taken]).collect();
+        let next = used.iter().max().map_or(1, |n| n.saturating_add(1));
+        if next <= MOST { next } else { (1..).find(|n| !used.contains(n)).unwrap_or(1) }
+    }
+
+    /// Даёт листу номер, под которым его знает файл. Если он занят другим листом, тому достаётся новый.
+    pub fn number(&mut self, at: usize, id: PageId) {
+        if self.pages[at].id == id {
+            return;
+        }
+        if let Some(other) = self.place_of(id) {
+            self.renumber(other, self.next_id());
+        }
+        self.renumber(at, id);
+    }
+
+    /// Освобождает номер листа.
+    pub fn yield_number(&mut self, at: usize) {
+        self.renumber(at, self.next_id());
+    }
+
+    fn renumber(&mut self, at: usize, new: PageId) {
+        let old = self.pages[at].id;
+        self.pages[at].id = new;
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            let cells = std::mem::take(&mut step.cells);
+            step.cells = cells.into_iter().map(|((id, p), c)| ((if id == old { new } else { id }, p), c)).collect();
+            if let Some(s) = &mut step.shape {
+                s.order.iter_mut().filter(|(id, _)| *id == old).for_each(|(id, _)| *id = new);
+                s.gone.iter_mut().filter(|p| p.id == old).for_each(|p| p.id = new);
+            }
+        }
+    }
+
+    /// Номера листов до `last` заняты.
+    pub fn reserve(&mut self, last: PageId) {
+        self.taken = self.taken.max(last);
+    }
+
+    pub fn reserved(&self) -> PageId {
+        self.taken
+    }
+
+    /// Добавляет пустой лист после открытого и открывает его.
+    pub fn add_page(&mut self, name: String) {
+        let shape = self.shape();
+        self.checkpoint();
+        self.step().shape = Some(shape);
+        let page = Page::new(self.next_id(), name);
+        self.here += 1;
+        self.pages.insert(self.here, page);
+        self.recalc_all();
+    }
+
+    /// Убирает лист. Последний остаётся всегда.
+    pub fn remove_page(&mut self, at: usize) {
+        if self.pages.len() < 2 || at >= self.pages.len() {
+            return;
+        }
+        let mut shape = self.shape();
+        self.checkpoint();
+        shape.gone.push(self.pages.remove(at));
+        self.step().shape = Some(shape);
+        if self.here > at || self.here == self.pages.len() {
+            self.here -= 1;
+        }
+        self.recalc_all();
+    }
+
+    pub fn move_page(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.pages.len() || to >= self.pages.len() {
+            return;
+        }
+        let shape = self.shape();
+        let open = shape.here;
+        self.checkpoint();
+        self.step().shape = Some(shape);
+        let page = self.pages.remove(from);
+        self.pages.insert(to, page);
+        self.here = self.place_of(open).unwrap_or(0);
+    }
+
+    /// Переименовывает лист и ссылки на него во всех формулах.
+    pub fn rename_page(&mut self, at: usize, name: &str) -> Result<(), String> {
+        let name = self.check_name(name, Some(self.pages[at].id))?;
+        let old = self.pages[at].name.clone();
+        if name == old {
+            return Ok(());
+        }
+        let shape = self.shape();
+        self.checkpoint();
+        self.step().shape = Some(shape);
+        self.pages[at].name.clone_from(&name);
+        for i in 0..self.pages.len() {
+            let moved: Vec<(Pos, String)> = self.pages[i]
+                .cells
+                .iter()
+                .filter(|(_, c)| c.input.starts_with('=') && c.input.contains('!'))
+                .map(|(p, c)| (*p, rename_sheet(&c.input, &old, &name)))
+                .filter(|(p, new)| self.pages[i].input(*p) != new)
+                .collect();
+            self.on(i, |s| moved.into_iter().for_each(|(p, input)| s.write(p, input)));
+        }
+        self.recalc_all();
+        Ok(())
+    }
+
     pub fn summary(&self, r: Range) -> Option<Summary> {
         let nums: Vec<(Pos, f64)> = self
+            .page()
             .cells
             .range(Pos::new(r.lo.row, 0)..=Pos::new(r.hi.row, usize::MAX))
             .filter(|(p, _)| r.contains(**p))
-            .filter_map(|(p, _)| match self.values.get(p) {
+            .filter_map(|(p, _)| match self.page().values.get(p) {
                 Some(Value::Num(n)) => Some((*p, *n)),
                 _ => None,
             })
@@ -325,7 +669,7 @@ impl Sheet {
         }
         let nums: Option<Vec<f64>> = line
             .iter()
-            .map(|p| match self.cells.get(p).map(|c| &c.content) {
+            .map(|p| match self.page().cells.get(p).map(|c| &c.content) {
                 Some(Content::Const(Value::Num(n))) => Some(*n),
                 _ => None,
             })
@@ -368,11 +712,6 @@ impl Sheet {
         self.recalc();
     }
 
-    /// Правый нижний угол занятой области.
-    pub fn last_used(&self) -> Pos {
-        self.cells.keys().fold(Pos::default(), |a, b| Range::new(a, *b).hi)
-    }
-
     /// Выделение целых столбцов не должно заводить по тысяче пустых ячеек на столбец: оформляем
     /// до последней заполненной строки, но не меньше одной.
     pub fn used(&self, r: Range) -> Range {
@@ -382,10 +721,6 @@ impl Sheet {
         let last = self.last_used();
         let hi = Pos::new(r.hi.row.min(last.row).max(r.lo.row), r.hi.col.min(last.col).max(r.lo.col));
         Range::new(r.lo, hi)
-    }
-
-    pub fn contains_text(&self, lower: &str) -> bool {
-        self.cells.values().any(|c| c.input.to_lowercase().contains(lower))
     }
 
     pub fn undo(&mut self) -> bool {
@@ -404,20 +739,40 @@ impl Sheet {
         true
     }
 
-    /// Возвращает ячейки к записанному в шаге и отдаёт обратный шаг.
+    /// Возвращает книгу к записанному в шаге и отдаёт обратный шаг. Открывает лист, где это видно.
     fn travel(&mut self, step: Step) -> Step {
-        let back = step
-            .into_iter()
-            .map(|(p, old)| {
-                let now = match old {
-                    Some(cell) => self.cells.insert(p, cell),
-                    None => self.cells.remove(&p),
-                };
-                (p, now)
-            })
-            .collect();
+        let open = self.here_id();
+        let shape = step.shape.map(|shape| {
+            let back = self.shape();
+            let mut all: Vec<Page> = self.pages.drain(..).chain(shape.gone).collect();
+            for (id, name) in shape.order {
+                if let Some(i) = all.iter().position(|p| p.id == id) {
+                    let mut page = all.swap_remove(i);
+                    page.name = name;
+                    self.pages.push(page);
+                }
+            }
+            self.here = self.place_of(shape.here).or(self.place_of(open)).unwrap_or(0);
+            Shape { gone: all, ..back }
+        });
+        let mut back = Step { cells: BTreeMap::new(), shape };
+        for ((id, p), old) in step.cells {
+            // Лист, которого больше нет, сохранил свои ячейки сам.
+            let Some(page) = self.pages.iter_mut().find(|page| page.id == id) else { continue };
+            let now = match old {
+                Some(cell) => page.cells.insert(p, cell),
+                None => page.cells.remove(&p),
+            };
+            back.cells.insert((id, p), now);
+        }
+        if back.shape.is_none()
+            && !back.cells.keys().any(|(id, _)| *id == open)
+            && let Some(i) = back.cells.keys().next().and_then(|(id, _)| self.place_of(*id))
+        {
+            self.here = i;
+        }
         self.revision += 1;
-        self.recalc();
+        self.recalc_all();
         back
     }
 
@@ -432,21 +787,20 @@ impl Sheet {
         self.revision
     }
 
-    /// Ячейки, в которых есть ввод или оформление.
-    pub fn cells(&self) -> impl Iterator<Item = (Pos, &str, Style)> {
-        self.cells.iter().map(|(p, c)| (*p, c.input.as_str(), c.style))
-    }
-
     /// Собирает лист из сохранённых ячеек, без истории отмены.
     pub fn from_cells(cells: impl IntoIterator<Item = (Pos, String, Style)>) -> Self {
-        let mut s = Self::default();
-        for (p, input, style) in cells {
-            let cell = s.cells.entry(p).or_default();
-            cell.write(input);
-            // После записи: иначе «$5» вернуло бы денежный формат ячейке, где его сняли.
-            cell.style = style;
+        let mut page = Page::new(1, first_name());
+        page.fill(cells);
+        Self::from_pages(vec![page])
+    }
+
+    /// Собирает книгу. Пустой она не бывает.
+    pub fn from_pages(mut pages: Vec<Page>) -> Self {
+        if pages.is_empty() {
+            pages.push(Page::new(1, first_name()));
         }
-        s.recalc();
+        let mut s = Self { pages, here: 0, undo: Vec::new(), redo: Vec::new(), depth: 0, revision: 0, taken: 0 };
+        s.recalc_all();
         s
     }
 
@@ -457,25 +811,38 @@ impl Sheet {
         if self.undo.len() == UNDO_LIMIT {
             self.undo.remove(0);
         }
-        self.undo.push(Step::new());
+        self.undo.push(Step::default());
         self.depth += 1;
+    }
+
+    fn step(&mut self) -> &mut Step {
+        if self.undo.is_empty() {
+            self.checkpoint();
+        }
+        let last = self.undo.len() - 1;
+        &mut self.undo[last]
     }
 
     pub fn depth(&self) -> usize {
         self.depth
     }
 
-    /// Ячейки, изменённые после глубины `depth`, по строкам.
-    pub fn changed(&self, depth: usize) -> Vec<Pos> {
+    /// Ячейки, изменённые после глубины `depth`, по листам и строкам.
+    pub fn changed(&self, depth: usize) -> Vec<(PageId, Pos)> {
         let steps = self.depth.saturating_sub(depth).min(self.undo.len());
-        let mut was = Step::new();
-        for (p, old) in self.undo[self.undo.len() - steps..].iter().flatten() {
-            was.entry(*p).or_insert_with(|| old.clone());
+        let mut was: BTreeMap<(PageId, Pos), &Option<Cell>> = BTreeMap::new();
+        for (at, old) in self.undo[self.undo.len() - steps..].iter().flat_map(|s| &s.cells) {
+            was.entry(*at).or_insert(old);
         }
         let look = |c: Option<&Cell>| c.map(|c| (c.input.clone(), c.style)).unwrap_or_default();
-        let mut out: Vec<Pos> = was.iter().filter(|(p, old)| look(old.as_ref()) != look(self.cells.get(p))).map(|(p, _)| *p).collect();
-        out.sort_by_key(|p| (p.row, p.col));
-        out
+        let now = |(id, p): &(PageId, Pos)| self.pages.iter().find(|page| page.id == *id).map(|page| page.cells.get(p));
+        was.into_iter().filter(|(at, old)| now(at).is_some_and(|now| look(old.as_ref()) != look(now))).map(|(at, _)| at).collect()
+    }
+
+    /// Менялся ли после глубины `depth` состав листов.
+    pub fn reshaped(&self, depth: usize) -> bool {
+        let steps = self.depth.saturating_sub(depth).min(self.undo.len());
+        self.undo[self.undo.len() - steps..].iter().any(|s| s.shape.is_some())
     }
 
     /// Склеивает в один шаги отмены, сделанные глубже `depth`.
@@ -484,11 +851,19 @@ impl Sheet {
         if steps < 2 {
             return;
         }
-        let mut whole = Step::new();
+        let mut whole = Step::default();
         for step in self.undo.drain(self.undo.len() - steps..) {
-            for (p, old) in step {
+            for (p, old) in step.cells {
                 // Прежнее содержимое знает самый ранний шаг.
-                whole.entry(p).or_insert(old);
+                whole.cells.entry(p).or_insert(old);
+            }
+            match (&mut whole.shape, step.shape) {
+                // Лист, который за это время и появился, и пропал, возвращать незачем.
+                (Some(first), Some(next)) => {
+                    let known = |p: &Page| first.order.iter().any(|(id, _)| *id == p.id);
+                    first.gone.extend(next.gone.into_iter().filter(known));
+                }
+                (first, next) => *first = first.take().or(next),
             }
         }
         self.undo.push(whole);
@@ -497,100 +872,147 @@ impl Sheet {
 
     /// Ячейка для правки. Прежнее содержимое попадает в текущий шаг отмены.
     fn cell_mut(&mut self, p: Pos) -> &mut Cell {
+        let page = &mut self.pages[self.here];
         if let Some(step) = self.undo.last_mut() {
-            step.entry(p).or_insert_with(|| self.cells.get(&p).cloned());
+            step.cells.entry((page.id, p)).or_insert_with(|| page.cells.get(&p).cloned());
         }
-        self.cells.entry(p).or_default()
+        page.cells.entry(p).or_default()
     }
 
     fn write(&mut self, p: Pos, input: String) {
         self.cell_mut(p).write(input);
     }
 
-    /// Содержимое ячейки для сравнения с Google.
-    pub fn entry(&self, p: Pos) -> Entry {
-        match self.cells.get(&p) {
-            None | Some(Cell { content: Content::Empty, .. }) => Entry::Empty,
-            Some(Cell { content: Content::Const(v), .. }) => Entry::Const(v.clone()),
-            Some(c) => Entry::Formula(c.input.clone()),
-        }
-    }
-
     /// Принимает чужие правки и свежие результаты Google. В историю они не попадают, но и прежние
     /// состояния получают их же: иначе отмена своей правки откатила бы чужую.
     pub fn adopt(&mut self, patches: &[(Pos, Patch)], given: HashMap<Pos, Given>) {
+        let page = &mut self.pages[self.here];
         for (p, patch) in patches {
-            patch.apply(self.cells.entry(*p).or_default());
+            patch.apply(page.cells.entry(*p).or_default());
             // Шаг, который ячейку не трогал, вернёт её уже с чужой правкой.
-            for old in self.undo.iter_mut().chain(&mut self.redo).filter_map(|step| step.get_mut(p)) {
+            for old in self.undo.iter_mut().chain(&mut self.redo).filter_map(|step| step.cells.get_mut(&(page.id, *p))) {
                 patch.apply(old.get_or_insert_default());
             }
         }
+        page.given = given;
         self.revision += u64::from(!patches.is_empty());
-        self.given = given;
         self.recalc();
     }
 
-    /// Полный пересчёт в порядке зависимостей (алгоритм Кана). Обход итеративный, поэтому длинная
-    /// цепочка ссылок не упирается в стек, а всё, что осталось после обхода, стоит в цикле или
-    /// ссылается на него.
+    /// Принимает чужой состав листов: порядок, имена, новые и удалённые. Отменить это нельзя, а шаги,
+    /// которые сами меняли состав, забываются: возвращать им нечего.
+    pub fn adopt_pages(&mut self, order: Vec<(PageId, String)>) {
+        let open = self.here_id();
+        let mut all: Vec<Page> = std::mem::take(&mut self.pages);
+        for (id, name) in order {
+            let mut page = all.iter().position(|p| p.id == id).map_or_else(|| Page::new(id, ""), |i| all.swap_remove(i));
+            page.name = name;
+            self.pages.push(page);
+        }
+        if self.pages.is_empty() {
+            self.pages.push(Page::new(1, first_name()));
+        }
+        self.here = self.place_of(open).unwrap_or(0);
+        let keep = |steps: &mut Vec<Step>| steps.iter().rposition(|s| s.shape.is_some()).map(|i| steps.drain(..=i).count());
+        keep(&mut self.undo);
+        if self.redo.iter().any(|s| s.shape.is_some()) {
+            self.redo.clear();
+        }
+        self.revision += 1;
+        self.recalc_all();
+    }
+
+    /// Пересчитывает открытый лист, а если листы ссылаются друг на друга, то все.
     fn recalc(&mut self) {
-        self.values.clear();
+        if self.pages.len() > 1 && self.pages.iter().any(Page::looks_away) {
+            self.recalc_all();
+        } else {
+            self.calc(&[self.here]);
+        }
+    }
+
+    fn recalc_all(&mut self) {
+        self.calc(&(0..self.pages.len()).collect::<Vec<_>>());
+    }
+
+    /// Полный пересчёт листов `which` в порядке зависимостей (алгоритм Кана). Обход итеративный,
+    /// поэтому длинная цепочка ссылок не упирается в стек, а всё, что осталось после обхода, стоит в
+    /// цикле или ссылается на него.
+    fn calc(&mut self, which: &[usize]) {
+        type At = (usize, Pos);
+        let names: HashMap<String, usize> = self.pages.iter().enumerate().map(|(i, p)| (p.name.to_lowercase(), i)).collect();
         // Ячейки, которые в Google отличаются: результатам, что зависят от них, верить уже нельзя.
-        let mut stale: HashSet<Pos> = HashSet::new();
-        if !self.given.is_empty() {
-            let differs = |p: &&Pos| !is_same(self.cells.get(p), self.given.get(p).map(|g| &g.entry));
-            stale.extend(self.cells.keys().chain(self.given.keys()).filter(differs));
+        let mut stale: HashSet<At> = HashSet::new();
+        for i in which.iter().copied() {
+            let Page { cells, values, given, .. } = &mut self.pages[i];
+            values.clear();
+            if given.is_empty() {
+                continue;
+            }
+            let differs = |p: &&Pos| !is_same(cells.get(p), given.get(p).map(|g| &g.entry));
+            stale.extend(cells.keys().chain(given.keys()).filter(differs).map(|p| (i, *p)));
             // Результаты формул массива лежат в пустых ячейках.
-            for (p, g) in self.given.iter().filter(|(p, g)| g.entry == Entry::Empty && !stale.contains(p)) {
-                self.values.insert(*p, g.value.clone());
+            for (p, g) in given.iter().filter(|(p, g)| g.entry == Entry::Empty && !stale.contains(&(i, **p))) {
+                values.insert(*p, g.value.clone());
             }
         }
         let changed = stale.clone();
-        let mut waiting: HashMap<Pos, usize> = HashMap::new();
-        let mut users: HashMap<Pos, Vec<Pos>> = HashMap::new();
-        for (p, cell) in &self.cells {
-            match &cell.content {
-                Content::Empty => {}
-                Content::Const(v) => {
-                    self.values.insert(*p, v.clone());
-                }
-                Content::Broken(e) => {
-                    // Формулу, которую здесь не разобрать, посчитал Google.
-                    let given = self.given.get(p).filter(|_| !stale.contains(p));
-                    self.values.insert(*p, given.map_or(Value::Err(*e), |g| g.value.clone()));
-                }
-                Content::Formula(e) => {
-                    let mut refs = Vec::new();
-                    e.refs(&mut refs);
-                    let mut n = 0;
-                    for dep in refs.into_iter().flat_map(Range::cells) {
-                        if matches!(self.cells.get(&dep), Some(Cell { content: Content::Formula(_), .. })) {
-                            users.entry(dep).or_default().push(*p);
-                            n += 1;
-                        } else if changed.contains(&dep) {
-                            stale.insert(*p);
-                        }
+        let mut waiting: HashMap<At, usize> = HashMap::new();
+        let mut users: HashMap<At, Vec<At>> = HashMap::new();
+        for i in which.iter().copied() {
+            let mut values = std::mem::take(&mut self.pages[i].values);
+            let page = &self.pages[i];
+            for (p, cell) in &page.cells {
+                let at = (i, *p);
+                match &cell.content {
+                    Content::Empty => {}
+                    Content::Const(v) => {
+                        values.insert(*p, v.clone());
                     }
-                    waiting.insert(*p, n);
+                    Content::Broken(e) => {
+                        // Формулу, которую здесь не разобрать, посчитал Google.
+                        let given = page.given.get(p).filter(|_| !stale.contains(&at));
+                        values.insert(*p, given.map_or(Value::Err(*e), |g| g.value.clone()));
+                    }
+                    Content::Formula(e) => {
+                        let mut refs = Vec::new();
+                        e.refs(&mut refs);
+                        let mut n = 0;
+                        for (name, range) in refs {
+                            let there = name.map_or(Some(i), |name| names.get(&name.to_lowercase()).copied());
+                            let Some(there) = there else { continue };
+                            for dep in range.cells() {
+                                if matches!(self.pages[there].cells.get(&dep), Some(Cell { content: Content::Formula(_), .. })) {
+                                    users.entry((there, dep)).or_default().push(at);
+                                    n += 1;
+                                } else if changed.contains(&(there, dep)) {
+                                    stale.insert(at);
+                                }
+                            }
+                        }
+                        waiting.insert(at, n);
+                    }
                 }
             }
+            self.pages[i].values = values;
         }
-        let mut ready: Vec<Pos> = waiting.iter().filter(|(_, n)| **n == 0).map(|(p, _)| *p).collect();
-        while let Some(p) = ready.pop() {
-            waiting.remove(&p);
-            if let Some(Cell { content: Content::Formula(e), .. }) = self.cells.get(&p) {
-                let given = self.given.get(&p).filter(|g| g.entry != Entry::Empty);
+        let mut ready: Vec<At> = waiting.iter().filter(|(_, n)| **n == 0).map(|(at, _)| *at).collect();
+        while let Some(at) = ready.pop() {
+            waiting.remove(&at);
+            let (i, p) = at;
+            let page = &self.pages[i];
+            if let Some(Cell { content: Content::Formula(e), .. }) = page.cells.get(&p) {
+                let given = page.given.get(&p).filter(|g| g.entry != Entry::Empty);
                 let v = match given {
-                    Some(g) if !stale.contains(&p) => g.value.clone(),
+                    Some(g) if !stale.contains(&at) => g.value.clone(),
                     // Устаревший результат полезнее ошибки: Google скоро пришлёт новый.
-                    Some(g) if !changed.contains(&p) && !e.supported() => g.value.clone(),
-                    _ => e.eval(&self.values),
+                    Some(g) if !changed.contains(&at) && !e.supported() => g.value.clone(),
+                    _ => e.eval(&World { pages: &self.pages, names: &names, here: i }),
                 };
-                self.values.insert(p, v);
+                self.pages[i].values.insert(p, v);
             }
-            for user in users.remove(&p).unwrap_or_default() {
-                if stale.contains(&p) {
+            for user in users.remove(&at).unwrap_or_default() {
+                if stale.contains(&at) {
                     stale.insert(user);
                 }
                 if let Some(n) = waiting.get_mut(&user) {
@@ -601,8 +1023,8 @@ impl Sheet {
                 }
             }
         }
-        for p in waiting.into_keys() {
-            self.values.insert(p, Value::Err(CalcError::Cycle));
+        for (i, p) in waiting.into_keys() {
+            self.pages[i].values.insert(p, Value::Err(CalcError::Cycle));
         }
     }
 }

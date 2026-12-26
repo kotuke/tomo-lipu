@@ -1,0 +1,254 @@
+use super::*;
+use crate::formula::Range;
+
+fn at(s: &str) -> Pos {
+    Pos::parse(s).unwrap()
+}
+
+/// Файл из двух листов. На первом таблица с шапкой, ценами и суммой, на втором две таблицы.
+fn file() -> Vec<u8> {
+    let mut doc = Document::new_spreadsheet("Budget", "Costs", 5, 3).unwrap();
+    {
+        let mut t = doc.table_mut("Costs").unwrap();
+        t.set_block("A1", &[vec!["Item", "Price", "Share"]]).unwrap();
+        for (i, (name, price)) in [("Rent", 1200.0), ("Paint", 85.5)].into_iter().enumerate() {
+            t.set((i + 1, 0), name).unwrap();
+            t.set((i + 1, 1), Decimal::from_f64(price)).unwrap();
+        }
+        t.set("A4", "Total").unwrap();
+        t.formula("B4", "=SUM(B2:B3)", Decimal::from_f64(1285.5)).unwrap();
+        t.formula("C2", "=B2/$B$4", Decimal::from_f64(1200.0 / 1285.5)).unwrap();
+        t.format("C2", &There::Percent { decimals: Some(1) }).unwrap();
+        t.column_width(0, Some(150.0)).unwrap();
+    }
+    doc.add_sheet("Notes", "Left", 3, 2).unwrap();
+    doc.sheet_mut("Notes").unwrap().add(iwork::Table::new("Right", 3, 2).at(400.0, 0.0)).unwrap();
+    saved(&doc).unwrap()
+}
+
+fn open(bytes: &[u8]) -> Book {
+    <Book as shelf::Body>::import(bytes.to_vec()).unwrap().remove(0).body
+}
+
+/// Правит файл и проверяет, что в нём ровно то, что в книге.
+fn edit(bytes: &[u8], f: impl FnOnce(&mut Sheet)) -> Result<Vec<u8>, String> {
+    let mut b = open(bytes);
+    f(&mut b.sheet);
+    let out = shelf::Body::update(&b, bytes.to_vec(), "")?;
+    let back = open(&out);
+    let formula = |x: &Page, p: Pos| Some(x.input(p).to_owned()).filter(|i| i.starts_with('='));
+    for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
+        for p in positions(x, y) {
+            assert_eq!((formula(x, p), x.display(p)), (formula(y, p), y.display(p)), "{} {p}", x.name);
+        }
+    }
+    assert!(shelf::Body::is_same(&b, &back));
+    Ok(out)
+}
+
+#[test]
+fn every_table_becomes_a_sheet() {
+    let b = open(&file());
+    let names: Vec<&str> = b.sheet.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Budget", "Notes – Left", "Notes – Right"]);
+    let s = &b.sheet;
+    assert_eq!((s.input(at("B4")), s.display(at("B4")).as_str()), ("=SUM(B2:B3)", "1285.5"));
+    assert_eq!((s.input(at("C2")), s.display(at("C2")).as_str()), ("=B2/$B$4", "93.3%"));
+    assert!(s.style(at("A1")).bold && s.style(at("C1")).fill.is_some(), "шапка выделена");
+    assert_eq!(b.widths()[0], 150.0);
+}
+
+#[test]
+fn values_formulas_and_looks_are_written() {
+    // Новое значение попадает и в формулы, которые от него зависят.
+    let out = edit(&file(), |s| s.set(at("B3"), "100")).unwrap();
+    let there = Opened::new(&out).unwrap();
+    let CellValue::Number(total) = there.tables[0].value(3, 1) else { panic!() };
+    assert_eq!(total.to_f64(), 1300.0);
+    assert!(there.tables[0].formula(3, 1).is_some());
+
+    let out = edit(&out, |s| {
+        s.set(at("B4"), "=SUM(B2:B3)*2");
+        s.set(at("C2"), "");
+        s.set(at("C3"), "=IF(B3>50,\"много\",\"мало\")");
+        for (p, v) in [("A6", "Срок"), ("B6", "Apr 10, 2027"), ("A7", "12.5%"), ("B7", "9 ₽"), ("C7", "TRUE"), ("A5", "Имя & <co>")] {
+            s.set(at(p), v);
+        }
+        s.restyle(Range::new(at("A2"), at("B3")), |st| {
+            st.bold = true;
+            st.italic = true;
+            st.fill = Some(0xFFEEAA);
+            st.color = Some(0xCC0000);
+            st.align = Some(HAlign::Center);
+        });
+        s.restyle(Range::new(at("A1"), at("A1")), |st| (st.bold, st.fill) = (false, None));
+        s.widths_mut()[1] = 90.0;
+    })
+    .unwrap();
+    assert_eq!(open(&out).sheet.display(at("B7")), "9.00\u{A0}₽");
+    let out = edit(&out, |s| s.on(2, |s| s.set(at("B2"), "7"))).unwrap();
+    let t = &Opened::new(&out).unwrap().tables;
+    assert_eq!((t[0].rows, t[2].value(1, 1).to_text().as_str()), (7, "7"), "таблица выросла");
+    // Формула, которую заменили значением, уходит отовсюду, и файл остаётся исправным.
+    edit(&out, |s| s.set(at("B4"), "5")).unwrap();
+}
+
+#[test]
+fn what_numbers_must_do_itself_is_refused() {
+    let no = |f: fn(&mut Sheet)| edit(&file(), f).unwrap_err();
+    assert!(no(|s| s.add_page("New".into())).contains("only be added"));
+    assert!(no(|s| s.set(at("A2"), "='Notes – Left'!A1")).contains("other tables"));
+    assert!(no(|s| s.set(at("A2"), "=1/0")).contains("error"));
+    assert!(no(|s| s.set(at("A900"), "far")).contains("C5"));
+    assert!(read(b"PK Index/Document.iwa".to_vec()).is_err());
+}
+
+/// Проходит по всем шаблонам Numbers из `$OFFICE`: читает, правит и сверяет с тем, что записалось.
+#[test]
+#[ignore = "нужны файлы Numbers"]
+fn real_spreadsheets() {
+    let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
+    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "numbers")).collect();
+    files.sort();
+    for path in files {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).unwrap();
+        let d = match read(bytes.clone()) {
+            Ok(mut d) => d.remove(0),
+            Err(e) => {
+                println!("{name}: НЕ ЧИТАЕТСЯ: {e}");
+                continue;
+            }
+        };
+        let formulas = d.body.sheet.pages().iter().flat_map(|p| p.cells().filter(|(_, i, _)| i.starts_with('=')).collect::<Vec<_>>()).count();
+        println!("{name}: листов {}, формул {formulas}, {:?}", d.body.sheet.pages().len(), d.notes.clone().into_notes());
+        assert!(super::super::is_same(&d.body, &read(patch(&d.body, bytes.clone()).unwrap()).unwrap()[0].body), "{name}");
+        // Число побольше в первой числовой ячейке каждого листа.
+        let mut b = d.body;
+        for i in 0..b.sheet.pages().len() {
+            let page = &b.sheet.pages()[i];
+            let found = page.cells().find(|(p, input, _)| !input.starts_with('=') && matches!(page.value(*p), Value::Num(n) if n > 0.0)).map(|(p, ..)| p);
+            let Some(p) = found else { continue };
+            let Value::Num(n) = page.value(p) else { continue };
+            let format = page.style(p).format;
+            b.sheet.on(i, |s| s.set(p, format::exact(n + 1.0, format)));
+        }
+        let started = std::time::Instant::now();
+        let done = patch(&b, bytes);
+        if started.elapsed().as_secs_f32() > 0.5 {
+            println!("    {:?}", started.elapsed());
+        }
+        match done {
+            Err(e) => println!("    отказ: {e}"),
+            Ok(out) => {
+                let back = read(out.clone()).unwrap().remove(0).body;
+                println!("    запись {}", if super::super::is_same(&b, &back) { "верна" } else { "РАЗОШЛАСЬ" });
+                for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
+                    for p in positions(x, y).into_iter().filter(|p| x.display(*p) != y.display(*p)).take(5) {
+                        println!("      {} {p}: {:?} {:?} / {:?} {:?}", x.name, x.input(p), x.display(p), y.input(p), y.display(p));
+                    }
+                }
+                std::fs::create_dir_all(dir.join("out")).unwrap();
+                std::fs::write(dir.join("out").join(format!("{name}.numbers")), out).unwrap();
+            }
+        }
+    }
+}
+
+/// Тяжёлые правки тех же шаблонов: формулы, новые строки, форматы и оформление.
+#[test]
+#[ignore = "нужны файлы Numbers"]
+fn real_spreadsheets_take_heavy_edits() {
+    let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
+    std::fs::create_dir_all(dir.join("rich")).unwrap();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        if path.extension().is_none_or(|e| e != "numbers") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).unwrap();
+        let file = Opened::new(&bytes).unwrap();
+        let mut b = read(bytes.clone()).unwrap().remove(0).body;
+        let mut now = bytes;
+        let mut step = |what: &str, i: usize, b: &mut Book, f: &mut dyn FnMut(&mut Sheet)| {
+            let before = b.sheet.revision();
+            b.sheet.on(i, |s| f(s));
+            if b.sheet.revision() == before {
+                return;
+            }
+            match patch(b, now.clone()) {
+                Err(e) => {
+                    println!("{name}: {what}: отказ: {e}");
+                    b.sheet.undo();
+                }
+                Ok(out) => {
+                    let back = read(out.clone()).unwrap().remove(0).body;
+                    if !super::super::is_same(b, &back) {
+                        println!("{name}: {what}: РАЗОШЛОСЬ");
+                        for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
+                            for p in positions(x, y).into_iter().filter(|p| x.display(*p) != y.display(*p) || look(x, *p) != look(y, *p)).take(4) {
+                                println!("   {} {p}: {:?} {:?} {:?}\n      {:?} {:?} {:?}", x.name, x.input(p), x.display(p), look(x, p), y.input(p), y.display(p), look(y, p));
+                            }
+                        }
+                    }
+                    now = out;
+                }
+            }
+        };
+        for i in 0..b.sheet.pages().len().min(3) {
+            let t = &file.tables[i];
+            let formulas: Vec<(Pos, String)> =
+                b.sheet.pages()[i].cells().filter(|(_, i, _)| i.starts_with('=')).map(|(p, i, _)| (p, i.to_owned())).collect();
+            if let Some((p, src)) = formulas.first() {
+                step("другая формула", i, &mut b, &mut |s| s.set(*p, format!("{src}+1")));
+            }
+            if let Some((p, _)) = formulas.get(1) {
+                step("формула стёрта", i, &mut b, &mut |s| s.clear(Range::new(*p, *p)));
+            }
+            if let Some((p, _)) = formulas.get(2) {
+                step("число вместо формулы", i, &mut b, &mut |s| s.set(*p, "77"));
+            }
+            let last = t.rows;
+            let at = |c: usize| Pos::new(last, c.min(t.columns - 1));
+            for (c, v) in ["Новое", "12.5", "$99.5", "Apr 10, 2027", "50%", "TRUE"].into_iter().enumerate().take(t.columns) {
+                step(&format!("новая строка: {v}"), i, &mut b, &mut |s| s.set(at(c), v));
+            }
+            step("новая формула", i, &mut b, &mut |s| s.set(Pos::new(last + 1, 0), format!("=SUM(A{0}:C{0})*2", last + 1)));
+            step("оформление", i, &mut b, &mut |s| {
+                s.restyle(Range::new(at(0), at(2)), |st| {
+                    st.bold = true;
+                    st.fill = Some(0xFFEEAA);
+                    st.color = Some(0xCC0000);
+                    st.align = Some(HAlign::Center);
+                });
+            });
+        }
+        std::fs::write(dir.join("rich").join(format!("{name}.numbers")), now).unwrap();
+    }
+}
+
+/// Сравнивает файлы `$OFFICE/rich` с тем, что после них сохранил сам Numbers в `$OFFICE/y`.
+#[test]
+#[ignore = "нужны файлы Numbers"]
+fn numbers_itself_agrees() {
+    let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
+    let (mut cells, mut wrong) = (0, 0);
+    for e in std::fs::read_dir(dir.join("y")).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let open = |path: &std::path::Path| read(std::fs::read(path).unwrap()).unwrap().remove(0).body.sheet;
+        let (ours, theirs) = (open(&dir.join("rich").join(&name)), open(&path));
+        assert_eq!(ours.pages().len(), theirs.pages().len(), "{name}");
+        for (a, b) in ours.pages().iter().zip(theirs.pages()) {
+            for p in positions(a, b) {
+                cells += 1;
+                if !near(&a.value(p), &b.value(p)) || look(a, p) != look(b, p) || a.input(p).starts_with('=') != b.input(p).starts_with('=') {
+                    wrong += 1;
+                    println!("{name}: {} {p} {:?} {:?} / {:?} {:?} {}", a.name, a.input(p), a.value(p), b.input(p), b.value(p), look(a, p) == look(b, p));
+                }
+            }
+        }
+    }
+    println!("ячеек {cells}, расхождений {wrong}");
+}

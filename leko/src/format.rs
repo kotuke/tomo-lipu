@@ -325,12 +325,27 @@ fn parse_date_ru(s: &str) -> Option<f64> {
     parse_date(&format!("{y}-{m}-{d}"))
 }
 
+/// Кавычки формулы: двойные у строк, одинарные у имён листов. Внутри них запятые и точки свои.
+#[derive(Default)]
+struct Quotes(Option<char>);
+
+impl Quotes {
+    fn inside(&mut self, c: char) -> bool {
+        match self.0 {
+            Some(q) if q == c => self.0 = None,
+            None if matches!(c, '"' | '\'') => self.0 = Some(c),
+            _ => {}
+        }
+        self.0.is_some()
+    }
+}
+
 /// `=IF(A1>0.5,1,2)` это `=ЕСЛИ` без перевода имени: `=IF(A1>0,5;1;2)`.
 fn formula_shown(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
-    let mut quoted = false;
+    let mut quotes = Quotes::default();
     for c in src.chars() {
-        quoted ^= c == '"';
+        let quoted = quotes.inside(c);
         match c {
             ',' if !quoted => out.push(';'),
             '.' if !quoted => {
@@ -348,10 +363,10 @@ fn formula_shown(src: &str) -> String {
 /// Запятая между цифрами числа десятичная, остальные разделяют аргументы.
 fn formula_typed(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
-    let mut quoted = false;
+    let mut quotes = Quotes::default();
     let mut chars = src.chars().peekable();
     while let Some(c) = chars.next() {
-        quoted ^= c == '"';
+        let quoted = quotes.inside(c);
         match c {
             ';' if !quoted => out.push(','),
             ',' if !quoted => {
@@ -405,6 +420,14 @@ mod tests {
             assert_eq!(number(n, Format::Date), s);
         }
         assert_eq!(parse_input("2027-04-10").0, parse_input("4/10/2027").0);
+    }
+
+    #[test]
+    fn sheet_names_keep_their_signs_in_russian_formulas() {
+        let src = "=SUM('Q1, 2.5'!A1:B2,0.5)&\"it's, ok\"";
+        let shown = formula_shown(src);
+        assert_eq!(shown, "=SUM('Q1, 2.5'!A1:B2;0,5)&\"it's, ok\"");
+        assert_eq!(formula_typed(&shown), src);
     }
 
     #[test]

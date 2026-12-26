@@ -218,20 +218,15 @@ fn a_mac_without_icloud_drive_is_explained() {
     assert!(d.lib.notice.is_none(), "напоминать об этом каждую минуту незачем");
 }
 
-/// Просит Numbers и Pages перевести `$OFFICE/budget.numbers` и `$OFFICE/plan.pages`.
+/// Просит Pages перевести `$OFFICE/plan.pages`.
 #[test]
-#[ignore = "нужны Numbers и Pages"]
+#[ignore = "нужен Pages"]
 fn apple_formats_are_converted() {
     let dir = PathBuf::from(std::env::var("OFFICE").unwrap());
-    for (file, ext, app, format, to) in [
-        ("budget.numbers", "numbers", "Numbers", "Microsoft Excel", "xlsx"),
-        ("plan.pages", "pages", "Pages", "Microsoft Word", "docx"),
-    ] {
-        let bundle = if app == "Numbers" { "com.apple.Numbers" } else { "com.apple.Pages" };
-        let got = convert(&dir.join(file), Foreign { ext, app, bundle, format }, to).unwrap();
-        fs::write(dir.join(format!("{app}.{to}")), &got).unwrap();
-        assert!(got.starts_with(b"PK"));
-    }
+    let pages = Foreign { ext: "pages", app: "Pages", bundle: "com.apple.Pages", format: "Microsoft Word" };
+    let got = convert(&dir.join("plan.pages"), pages, "docx").unwrap();
+    fs::write(dir.join("Pages.docx"), &got).unwrap();
+    assert!(got.starts_with(b"PK"));
     let gone = Foreign { ext: "x", app: "Nothing", bundle: "com.example.nothing", format: "Microsoft Word" };
     let why = convert(&dir.join("plan.pages"), gone, "docx").unwrap_err();
     assert!(why.contains("Install Nothing"), "{why}");

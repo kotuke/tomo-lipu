@@ -43,7 +43,7 @@ pub fn all(now: i64) -> Vec<Doc<Book>> {
     let doc = |id: &str, title: &str, days: i64, sheet: Sheet, widths: &[(usize, f32)]| {
         let mut book = Book::new(sheet);
         for (col, w) in widths {
-            book.widths[*col] = *w;
+            book.widths_mut()[*col] = *w;
         }
         Doc::new(id, title, now - days * DAY, book)
     };
