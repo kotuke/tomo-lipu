@@ -32,7 +32,7 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 | --- | --- | --- | --- |
 | **Nimi** | `.docx` | `.pages` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Docs |
 | **Leko** | `.xlsx` | `.csv`, `.numbers` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Sheets |
-| **Pona** | `.md`, `.markdown`, `.mdown`, `.txt` | – | iCloud Drive, WebDAV |
+| **Pona** | `.md`, `.markdown`, `.mdown`; `.txt`, `.log`, `.json`, `.xml` and other plain text | – | iCloud Drive, WebDAV |
 
 Pages and Numbers files are converted by Apple's own apps, so Pages or Numbers
 must be installed. A CSV file can't hold formatting or formulas, so Leko opens it
@@ -102,6 +102,10 @@ Notes in Markdown. The signs show only while the caret is inside them, and the
 text stays exactly as you typed it. Tables are shown as tables: click a cell to edit
 it, press Tab to move on, right-click to add or delete rows and columns. In the reading
 view (`⌘E`) tasks can be checked off.
+
+Plain text files open without Markdown and are saved in the encoding they came in:
+UTF-8, UTF-16, Windows-1251, Windows-1252, CP866 or KOI8-R. If Pona guessed the
+encoding wrong, pick another one in the toolbar.
 
 <p align="center">
   <picture>

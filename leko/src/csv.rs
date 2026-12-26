@@ -4,6 +4,7 @@
 //! страны. Поэтому числом становится только то, что вернётся в файл без потерь. `007`, длинные номера
 //! и `03/04/2026`, где неясно, что здесь месяц, остаются текстом.
 
+use shelf::encoding::Encoding;
 use shelf::Imported;
 use shelf::ooxml::Losses;
 use shelf::tr;
@@ -103,55 +104,10 @@ fn quote(s: &str) -> String {
 
 /// Текст файла. Вторым идёт название старой кодировки, если её пришлось угадывать.
 fn decode(bytes: &[u8]) -> Result<(String, Option<&'static str>), String> {
-    let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = rest.as_chunks().0.iter().map(|b| unit(*b)).collect();
-        String::from_utf16(&units).map_err(|_| tr!("The file isn’t readable text.").to_owned())
-    };
-    match bytes {
-        [0xFF, 0xFE, rest @ ..] => return Ok((wide(rest, u16::from_le_bytes)?, None)),
-        [0xFE, 0xFF, rest @ ..] => return Ok((wide(rest, u16::from_be_bytes)?, None)),
-        _ => {}
-    }
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if body.contains(&0) {
-        return Err(tr!("The file isn’t readable text.").into());
-    }
-    if let Ok(s) = std::str::from_utf8(body) {
-        return Ok((s.to_owned(), None));
-    }
-    // В кириллице буквы старше 0xC0 идут подряд, а в западных языках они стоят поодиночке.
-    let letter = |b: &u8| *b >= 0xC0;
-    let letters = body.iter().filter(|b| letter(b)).count();
-    let paired: usize = body.chunk_by(|a, b| letter(a) == letter(b)).filter(|r| r.len() > 1 && letter(&r[0])).map(<[u8]>::len).sum();
-    let (table, name) =
-        if paired * 2 > letters { (&CYRILLIC, "Windows Cyrillic") } else { (&WESTERN, "Windows Western") };
-    let text = body.iter().map(|b| if *b < 0x80 { char::from(*b) } else { table(*b) }).collect();
-    Ok((text, Some(name)))
+    let e = Encoding::of(bytes);
+    let text = e.and_then(|e| e.decode(bytes)).ok_or(tr!("The file isn’t readable text."))?;
+    Ok((text, e.filter(|e| e.is_old()).map(Encoding::name)))
 }
-
-type Table = fn(u8) -> char;
-
-/// Windows-1251.
-const CYRILLIC: Table = |b| {
-    const HIGH: [char; 64] = [
-        'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ', 'ђ', '‘', '’', '“', '”', '•', '–',
-        '—', '\u{FFFD}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ', '\u{A0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«',
-        '¬', '\u{AD}', '®', 'Ї', '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
-    ];
-    match HIGH.get(usize::from(b) - 0x80) {
-        Some(c) => *c,
-        None => char::from_u32(0x410 + u32::from(b) - 0xC0).unwrap_or('\u{FFFD}'),
-    }
-};
-
-/// Windows-1252. От 0xA0 совпадает с Unicode.
-const WESTERN: Table = |b| {
-    const HIGH: [char; 32] = [
-        '€', '\u{FFFD}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{FFFD}', 'Ž', '\u{FFFD}', '\u{FFFD}', '‘',
-        '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{FFFD}', 'ž', 'Ÿ',
-    ];
-    HIGH.get(usize::from(b) - 0x80).copied().unwrap_or(char::from(b))
-};
 
 // ── Строки и поля ───────────────────────────────────────────────────────────────────────────────
 
@@ -312,10 +268,10 @@ mod tests {
         let cyrillic = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, b';', 0xB9, b'1', b'\n', 0xB8, b';', b'2', b'\n'];
         let (b, notes) = open(&cyrillic);
         assert_eq!(shown(&b, 2, 2), [["Привет", "№1"], ["ё", "2"]]);
-        assert!(notes[0].contains("Windows Cyrillic"));
+        assert!(notes[0].contains("Windows-1251"));
         let (b, notes) = open(b"caf\xE9,na\xEFve \x80\n");
         assert_eq!(shown(&b, 1, 2), [["café", "naïve €"]]);
-        assert!(notes[0].contains("Windows Western"));
+        assert!(notes[0].contains("Windows-1252"));
         let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain("а\tб".encode_utf16().flat_map(u16::to_le_bytes)).collect();
         assert_eq!(shown(&open(&wide).0, 1, 2), [["а", "б"]]);
         assert!(open("\u{FEFF}да,нет".as_bytes()).1.is_empty());

@@ -354,7 +354,24 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Table of contents", "Оглавление"),
     ("Section break", "Разрыв раздела"),
     ("Suggestion: {}", "Предложенная правка: {}"),
-    ("The file isn’t UTF-8 text.", "Это не текст в кодировке UTF-8."),
+    ("The file is too large to edit as text.", "Файл слишком большой, чтобы править его как текст."),
+    (
+        "The file is in {}, which has no “{}”. Convert it to UTF-8 in the encoding menu.",
+        "Файл в кодировке {}, а в ней нет знака «{}». Переведите файл в UTF-8 в меню кодировки.",
+    ),
+    ("Plain Text", "Простой текст"),
+    ("Text Encoding", "Кодировка"),
+    ("Convert to UTF-8", "Перевести в UTF-8"),
+    // Названия кодировок одинаковы на всех языках.
+    ("UTF-8", "UTF-8"),
+    ("UTF-16", "UTF-16"),
+    ("Windows-1251", "Windows-1251"),
+    ("DOS (CP866)", "DOS (CP866)"),
+    ("KOI8-R", "KOI8-R"),
+    ("Windows-1252", "Windows-1252"),
+    ("Lines", "Строки"),
+    ("Can’t read the file in this encoding", "В этой кодировке файл не читается"),
+    ("The text has been edited since, or the file is damaged.", "Текст уже изменён, и прежние байты не восстановить."),
 
     // Таблицы
     ("Number Format", "Формат числа"),

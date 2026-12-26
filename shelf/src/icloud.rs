@@ -1391,7 +1391,7 @@ impl<B: Body> Library<B> {
         let Some(i) = self.position(id) else { return };
         let d = &self.docs[i];
         let (doc, title, body, seen) = (d.id.clone(), d.title.clone(), d.body.save(), d.body.revision());
-        let (folder, ext) = (folder.trim_end_matches('/').to_owned(), B::KINDS[d.kind()].ext);
+        let (folder, ext) = (folder.trim_end_matches('/').to_owned(), d.body.format().0);
         let Some(c) = &mut self.server else { return };
         let Place::Server(Some(s)) = c.place.clone() else { return };
         if self.sending.contains(&doc) {

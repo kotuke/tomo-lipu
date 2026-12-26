@@ -12,6 +12,6 @@ pub mod state;
 pub mod table;
 mod view;
 
-pub use note::Note;
+pub use note::{Note, PLAIN, Plain};
 pub use state::{Desk, Editor, Host, Sight};
 pub use view::view;

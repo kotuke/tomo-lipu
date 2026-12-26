@@ -1,6 +1,7 @@
 //! Детали окна, одинаковые во всех приложениях. Цвета продукта приходят из `Theme`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cx, El, Icon, KeyEvent, Side, TextEdit, Tx, col, el, icon, row, text, text_input};
@@ -52,6 +53,21 @@ palette! {
     edited = Color::srgba(0xFFC83D47);
 }
 
+/// В окне документы разных видов. Тогда редакторы не красят каждый себя, а выглядят одинаково серыми.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn go_plain() {
+    PLAIN.store(true, Ordering::Relaxed);
+}
+
+/// Свой цвет редактора или серый, если он в окне не один.
+pub fn tone(own: u32, plain: u32) -> Color {
+    Color::srgb(if PLAIN.load(Ordering::Relaxed) { plain } else { own })
+}
+
+/// Акцент серой гаммы.
+pub const GRAPHITE: u32 = 0x3A3A3C;
+
 /// Цвет продукта: зелёный у таблиц, синий у текстов, фиолетовый у заметок.
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -61,6 +77,18 @@ pub struct Theme {
     /// Нажатая кнопка панели и значок на ней.
     pub pressed: Color,
     pub pressed_ink: Color,
+}
+
+impl Theme {
+    /// Одна гамма на все виды документов.
+    pub fn plain() -> Self {
+        Self {
+            accent: Color::srgb(GRAPHITE),
+            selected: Color::srgb(0xE1E1E5),
+            pressed: Color::srgb(0xE7E7EA),
+            pressed_ink: ink(),
+        }
+    }
 }
 
 pub fn font(size: f32, weight: f32) -> TextStyle {
@@ -863,7 +891,7 @@ pub fn menu_item<S: 'static>(
 ) -> El {
     // Ключ одинаков на всех языках: по нему пункт находят тесты и снимки.
     let shown = if is_russian() { find(name).unwrap_or(name) } else { name };
-    debug_assert!(!is_russian() || shown.chars().any(|c| matches!(c, 'А'..='я')), "нет перевода: {name}");
+    debug_assert!(!is_russian() || find(name).is_some() || shown.chars().any(|c| matches!(c, 'А'..='я')), "нет перевода: {name}");
     let dot = dot.map(|c| el().size(14.0, 14.0).radius(7.0).fill(c).border(1.0, Color::srgba(0x00000026)));
     row()
         .key(format!("item-{name}"))

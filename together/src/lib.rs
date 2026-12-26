@@ -5,7 +5,7 @@
 #![cfg(test)]
 
 use rune::rune_json::{Value, json};
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Runtime, Tx};
+use rune::{Cx, El, Env, Key, KeyEvent, Runtime, Tx};
 use shelf::commands::{self, Commands, Turn, version};
 use shelf::google::Local;
 use shelf::ui::Theme;
@@ -170,8 +170,7 @@ impl Shell for App {
     }
 
     fn theme() -> Theme {
-        let c = Color::srgb(0x333333);
-        Theme { accent: c, selected: c, pressed: c, pressed_ink: c }
+        Theme::plain()
     }
 
     fn library(&self) -> &Library<Any> {
