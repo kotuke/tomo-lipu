@@ -903,7 +903,7 @@ impl Sheet {
     /// которые сами меняли состав, забываются: возвращать им нечего.
     pub fn adopt_pages(&mut self, order: Vec<(PageId, String)>) {
         let open = self.here_id();
-        let mut all: Vec<Page> = self.pages.drain(..).collect();
+        let mut all: Vec<Page> = std::mem::take(&mut self.pages);
         for (id, name) in order {
             let mut page = all.iter().position(|p| p.id == id).map_or_else(|| Page::new(id, ""), |i| all.swap_remove(i));
             page.name = name;

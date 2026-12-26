@@ -478,15 +478,18 @@ pub(crate) fn extension(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+/// Расширения и программы iWork, чьи документы бывают папками.
+const IWORK: [(&str, &str); 2] = [("numbers", "Numbers"), ("pages", "Pages")];
+
 /// Обходит папки. `takes` узнаёт файлы, которые приложение открывает само, `foreign` — форматы iWork.
 fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();
     let mut queue = vec![(DRIVE.to_owned(), ROOT.to_owned(), 0)];
-    for f in foreign {
+    for (ext, app) in IWORK {
         // Документы Pages и Numbers по умолчанию лежат в папках этих программ, а не в iCloud Drive.
-        let own = format!("com~apple~{}/Documents", f.app);
-        if base.join(&own).is_dir() {
-            out.push(Item::new(own.clone(), f.app.to_owned(), ROOT.to_owned(), true));
+        let own = format!("com~apple~{app}/Documents");
+        if (takes(ext) || foreign.iter().any(|f| f.ext == ext)) && base.join(&own).is_dir() {
+            out.push(Item::new(own.clone(), app.to_owned(), ROOT.to_owned(), true));
             queue.push((own.clone(), own, 0));
         }
     }
@@ -511,7 +514,8 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
             let path = format!("{folder}/{name}");
             let ext = extension(&name);
             // Документ iWork бывает и папкой.
-            let ours = foreign.iter().any(|f| f.ext == ext) || kind.is_file() && takes(&ext);
+            let iwork = IWORK.iter().any(|(e, _)| *e == ext);
+            let ours = foreign.iter().any(|f| f.ext == ext) || (kind.is_file() || iwork) && takes(&ext);
             if kind.is_dir() && !PACKAGES.contains(&ext.as_str()) {
                 if depth < DEEPEST {
                     out.push(Item::new(path.clone(), name, id.clone(), true));
@@ -529,6 +533,11 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
 fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     // Сведения берём до чтения: если файл сменится посередине, следующий взгляд это заметит.
     let m = fs::metadata(path)?;
+    if m.is_dir() {
+        return Err(io::Error::other(tr!(
+            "This document is saved as a folder. In Numbers, choose File, Advanced, Change File Type, Single File, and open it again."
+        )));
+    }
     let bytes = fs::read(path)?;
     Ok((Stamp::new(&m, &bytes), bytes))
 }
@@ -778,7 +787,7 @@ fn rename(from: &Path, title: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// Просит Pages или Numbers перевести копию файла в формат Office. Сам файл не открывается.
+/// Просит Pages перевести копию файла в формат Office. Сам файл не открывается.
 fn convert(file: &Path, f: Foreign, ext: &str) -> Result<Vec<u8>, String> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let stem = format!("copy-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
@@ -816,8 +825,6 @@ fn convert(file: &Path, f: Foreign, ext: &str) -> Result<Vec<u8>, String> {
 fn script(f: Foreign) -> String {
     let (id, format) = (f.bundle, f.format);
     let failed = tr!("{} didn’t open the file.", f.app);
-    // Иначе первым листом стало бы оглавление, которое Numbers добавляет от себя.
-    let options = if f.app == "Numbers" { " with properties {exclude summary worksheet:true}" } else { "" };
     format!(
         r#"on run argv
 	set {{source, target, stem}} to argv
@@ -839,7 +846,7 @@ fn script(f: Foreign) -> String {
 			end repeat
 			if found is missing value then error "{failed}"
 			try
-				export found to (POSIX file target) as {format}{options}
+				export found to (POSIX file target) as {format}
 			on error why number n
 				close found saving no
 				error why number n

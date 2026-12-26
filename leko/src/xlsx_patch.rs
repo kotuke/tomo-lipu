@@ -16,7 +16,7 @@ fn unknown() -> String {
 }
 
 /// Содержимое без разницы в записи: для Excel `sum(a1)` и `SUM(A1)` одно и то же.
-fn content_of(page: &Page, names: &Names, p: Pos) -> Entry {
+pub(super) fn content_of(page: &Page, names: &Names, p: Pos) -> Entry {
     match page.entry(p) {
         Entry::Formula(s) => match foreign_formula(s.trim_start_matches('='), names) {
             Some(f) => Entry::Formula(f),
@@ -28,14 +28,14 @@ fn content_of(page: &Page, names: &Names, p: Pos) -> Entry {
     }
 }
 
-fn near(a: &Value, b: &Value) -> bool {
+pub(super) fn near(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(a), Value::Num(b)) => (a - b).abs() <= 1e-12 * b.abs().max(1.0),
         _ => a == b,
     }
 }
 
-fn same_content(a: &Entry, b: &Entry) -> bool {
+pub(super) fn same_content(a: &Entry, b: &Entry) -> bool {
     match (a, b) {
         (Entry::Const(a), Entry::Const(b)) => near(a, b),
         _ => a == b,
@@ -43,11 +43,11 @@ fn same_content(a: &Entry, b: &Entry) -> bool {
 }
 
 /// Пометки «меньше нуля» и «больше единицы» живут в файле отдельно, правилами.
-fn look(page: &Page, p: Pos) -> Style {
+pub(super) fn look(page: &Page, p: Pos) -> Style {
     Style { alert: None, ..page.style(p) }
 }
 
-fn positions(a: &Page, b: &Page) -> BTreeSet<Pos> {
+pub(super) fn positions(a: &Page, b: &Page) -> BTreeSet<Pos> {
     a.cells().chain(b.cells()).map(|(p, ..)| p).collect()
 }
 
@@ -86,23 +86,28 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
 /// Совпадает ли то, что попадает в файл.
 pub fn is_same(a: &Book, b: &Book) -> bool {
     let single = !a.whole || !b.whole;
+    let loose = a.loose || b.loose;
     let whole = grown(a, b.sheet.pages(), 0);
     let a = whole.as_ref().unwrap_or(a);
     let (x, y) = (Names::of(&a.sheet), Names::of(&b.sheet));
     let (from, to) = (a.sheet.pages(), b.sheet.pages());
     if single {
-        return from.first().zip(to.first()).is_some_and(|(p, q)| same_page(p, &x, q, &y));
+        return from.first().zip(to.first()).is_some_and(|(p, q)| same_page(p, &x, q, &y, loose));
     }
     from.len() == to.len()
-        && from.iter().zip(to).all(|(p, q)| p.name == q.name && same_page(p, &x, q, &y))
+        && from.iter().zip(to).all(|(p, q)| p.name == q.name && same_page(p, &x, q, &y, loose))
 }
 
-fn same_page(a: &Page, x: &Names, b: &Page, y: &Names) -> bool {
+fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool) -> bool {
     positions(a, b).into_iter().all(|p| {
         let (x, y) = (content_of(a, x, p), content_of(b, y, p));
         // Формулу, которую Leko считает иначе, чтение заменяет её значением.
         let swapped = matches!((&x, &y), (Entry::Formula(_), Entry::Const(_)) | (Entry::Const(_), Entry::Formula(_)));
-        look(a, p) == look(b, p) && (same_content(&x, &y) || swapped && near(&a.value(p), &b.value(p)))
+        let same_look = || {
+            let (l, r) = (look(a, p), look(b, p));
+            l == r || loose && !matches!(a.value(p), Value::Num(_)) && Style { format: r.format, ..l } == r
+        };
+        same_look() && (same_content(&x, &y) || swapped && near(&a.value(p), &b.value(p)))
     })
 }
 

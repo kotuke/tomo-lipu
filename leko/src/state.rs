@@ -37,6 +37,8 @@ pub struct Book {
     /// Книга прочитана версией, которая знает не только доллары. У старых документов суммы в других
     /// валютах записаны обычными числами, а в файле знак есть.
     pub currencies: bool,
+    /// Книгу только что прочитали из файла, где числовой формат бывает лишь у чисел. Нужно для сверки.
+    pub loose: bool,
     /// Что изменил помощник.
     pub lit: Lit<(PageId, Pos)>,
 }
@@ -49,7 +51,7 @@ impl Default for Book {
 
 impl Book {
     pub fn new(sheet: Sheet) -> Self {
-        Self { sheet, whole: true, rows: ROWS, currencies: true, lit: Lit::default() }
+        Self { sheet, whole: true, rows: ROWS, currencies: true, loose: false, lit: Lit::default() }
     }
 
     /// Ширина столбцов открытого листа.

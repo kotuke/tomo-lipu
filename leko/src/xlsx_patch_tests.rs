@@ -60,7 +60,7 @@ fn old(b: &Book) -> Book {
     let mut old = <Book as shelf::Body>::load(&page).unwrap();
     // Ссылок на другие листы та версия не знала и держала вместо них числа.
     let far: Vec<(Pos, String)> = b.sheet.pages()[0].cells().filter(|(_, i, _)| i.contains('!')).map(|(p, ..)| (p, b.sheet.pages()[0].display(p))).collect();
-    old.sheet.set_many(far.into_iter());
+    old.sheet.set_many(far);
     old.currencies = true;
     old.rows = ROWS;
     assert!(!old.whole && shelf::Body::is_outdated(&old));

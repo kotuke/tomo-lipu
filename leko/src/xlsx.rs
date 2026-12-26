@@ -17,6 +17,8 @@ use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, map_sheets,
 use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, WIDTH};
 use crate::state::{Book, MIN_COL};
 
+#[path = "numbers.rs"]
+pub mod numbers;
 #[path = "xlsx_patch.rs"]
 mod patch;
 
@@ -1042,9 +1044,13 @@ fn sheet_name(title: &str) -> String {
 
 /// Имена листов, которые примет Excel: разные и без запрещённых знаков.
 fn file_names(sheet: &Sheet) -> Vec<String> {
+    unique(sheet.pages().iter().map(|p| p.name.as_str()))
+}
+
+fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for p in sheet.pages() {
-        let name = sheet_name(&p.name);
+    for name in names {
+        let name = sheet_name(name);
         let taken = |n: &str| out.iter().any(|x| x.to_lowercase() == n.to_lowercase());
         let numbered = |n: usize| {
             let tail = format!(" {n}");

@@ -47,8 +47,11 @@ bundle() {
     type=$4
     # Имя в русской macOS: в Dock, Finder и строке меню.
     russian=$5
-    # Второй формат есть у Leko и Pona.
-    also=${7:+"<string>$7</string>"}
+    # Другие форматы есть у Leko и Pona.
+    also=
+    for other in ${7:-}; do
+        also="$also<string>$other</string>"
+    done
     russian_format=$6
     app="dist/$name.app"
     rm -rf "$app"
@@ -95,7 +98,7 @@ bundle() {
         </dict>
     </array>
     <key>NSAppleEventsUsageDescription</key>
-    <string>$name asks Pages or Numbers to convert a copy of their files so it can open them.</string>
+    <string>$name asks Pages to convert a copy of its files so it can open them.</string>
     <key>NSFileProviderDomainUsageDescription</key>
     <string>$name shows your documents in iCloud Drive and saves changes to the ones you open.</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -112,7 +115,7 @@ STRINGS
 "CFBundleName" = "$russian";
 "CFBundleDisplayName" = "$russian";
 "$format" = "$russian_format";
-"NSAppleEventsUsageDescription" = "$russian просит Pages или Numbers преобразовать копию файла, чтобы открыть её.";
+"NSAppleEventsUsageDescription" = "$russian просит Pages преобразовать копию файла, чтобы открыть её.";
 "NSFileProviderDomainUsageDescription" = "$russian показывает ваши документы в iCloud Drive и сохраняет правки в тех, которые вы открыли.";
 STRINGS
     plutil -lint -s "$app/Contents/Resources/"*.lproj/InfoPlist.strings
@@ -121,7 +124,7 @@ STRINGS
     echo "$app $version"
 }
 
-bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко "Таблица" public.comma-separated-values-text
+bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко "Таблица" "public.comma-separated-values-text com.apple.iwork.numbers.sffnumbers"
 bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними "Документ Word"
 bundle Pona pona "Markdown Document" net.daringfireball.markdown Пона "Документ Markdown" public.plain-text
 

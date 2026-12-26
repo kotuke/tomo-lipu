@@ -3,7 +3,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use rune::rune_json::{Value, json};
-use shelf::{Body, Foreign, Imported};
+use shelf::{Body, Imported};
 
 use crate::csv;
 use crate::currency::Currency;
@@ -12,7 +12,7 @@ use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
 use crate::sheets::Grids;
 use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, first_name};
 use crate::state::{Book, MIN_COL};
-use crate::xlsx;
+use crate::xlsx::{self, numbers};
 
 impl Book {
     /// Таблица ли это среди сохранённых документов. Прежние версии хранили один лист.
@@ -104,10 +104,11 @@ impl Body for Book {
     }
 
     const EXT: &'static str = "xlsx";
+    const ALSO: &'static [&'static str] = &["numbers"];
     const FORMAT: &'static str = "Excel Workbook";
 
     fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
-        xlsx::read(bytes)
+        if numbers::is(&bytes) { numbers::read(bytes) } else { xlsx::read(bytes) }
     }
 
     fn export(&self, _title: &str) -> Result<Vec<u8>, String> {
@@ -124,15 +125,8 @@ impl Body for Book {
         Ok(csv::write(self))
     }
 
-    const FOREIGN: Option<Foreign> = Some(Foreign {
-        ext: "numbers",
-        app: "Numbers",
-        bundle: "com.apple.Numbers",
-        format: "Microsoft Excel",
-    });
-
     fn update(&self, original: Vec<u8>, place: &str) -> Result<Vec<u8>, String> {
-        xlsx::patch(self, original, place)
+        if numbers::is(&original) { numbers::patch(self, original) } else { xlsx::patch(self, original, place) }
     }
 
     fn part(mut self, place: &str) -> Self {

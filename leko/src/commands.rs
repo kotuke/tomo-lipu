@@ -472,4 +472,22 @@ mod tests {
         let turn = Turn::begin(&mut b);
         assert!(!turn.finish(&mut b));
     }
+
+    #[test]
+    fn sheets_are_listed_changed_and_reached_from_each_other() {
+        let mut b = Book::default();
+        ask(&mut b, "write", json!({ "at": "A1", "rows": [["5"], ["7"]] })).unwrap();
+        let list = ask(&mut b, "sheet", json!({ "action": "add", "name": "Итоги 2027" })).unwrap();
+        assert_eq!(list.get("sheets").unwrap().to_string(), r#"["Sheet1","Итоги 2027"]"#);
+        ask(&mut b, "write", json!({ "at": "B1", "rows": [["=SUM(Sheet1!A1:A2)"]], "sheet": "итоги 2027" })).unwrap();
+        ask(&mut b, "sheet", json!({ "action": "rename", "name": "Sheet1", "to": "Расходы" })).unwrap();
+        let got = ask(&mut b, "read", json!({ "sheet": "Итоги 2027" })).unwrap().to_string();
+        assert!(got.contains("=SUM(Расходы!A1:A2)") && got.contains("\"12\"") && got.contains(r#""sheets":["Расходы","Итоги 2027"]"#), "{got}");
+        assert!(ask(&mut b, "find", json!({ "text": "7" })).unwrap().to_string().contains("Расходы!A2"));
+        assert!(ask(&mut b, "read", json!({ "sheet": "Нет" })).unwrap_err().contains("“Расходы”"));
+        assert!(ask(&mut b, "sheet", json!({ "action": "add", "name": "расходы" })).is_err());
+        ask(&mut b, "sheet", json!({ "action": "remove", "name": "Расходы" })).unwrap();
+        assert!(ask(&mut b, "sheet", json!({ "action": "remove", "name": "Итоги 2027" })).unwrap_err().contains("only sheet"));
+        assert_eq!(b.sheet.display(Pos::new(0, 1)), "#REF!");
+    }
 }
