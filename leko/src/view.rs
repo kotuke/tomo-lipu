@@ -3,7 +3,7 @@
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
 use shelf::{Notice, commands, icons as ic, tr};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, Phase, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
@@ -400,11 +400,8 @@ fn tabs<H: Host>(s: Sight) -> El {
             .role("tab")
             .checked(on)
             .label(p.name.clone())
-            .on_drag(move |s: &mut H, d, tx| {
-                if d.phase == Phase::Down {
-                    if d.clicks >= 2 { s.desk().start_naming(i, tx) } else { s.desk().open_page(i, tx) }
-                }
-            })
+            .on_press(move |s: &mut H, tx: &mut Tx| s.desk().open_page(i, tx))
+            .on_double_press(move |s: &mut H, tx: &mut Tx| s.desk().start_naming(i, tx))
             .on_secondary_press(move |s: &mut H, at, tx| page_menu(s, i, at, tx))
             .child(text(p.name.clone()).font(font(13.0, if on { 600.0 } else { 400.0 })).color(if on { ink() } else { muted() }).min_w(0.0).truncate())
     };

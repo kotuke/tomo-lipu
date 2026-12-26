@@ -593,6 +593,11 @@ impl Desk<'_> {
                 let p = Pos::new(self.anchor.row, 0);
                 self.select(p, p, tx);
             }
+            // Соседний лист, как в Excel.
+            Key::PageUp | Key::PageDown if ev.mods.ctrl => {
+                let at = self.sheet().here().saturating_add_signed(if ev.key == Key::PageUp { -1 } else { 1 });
+                self.open_page(at.min(self.sheet().pages().len() - 1), tx);
+            }
             Key::PageUp => self.step(-page, 0, shift, tx),
             Key::PageDown => self.step(page, 0, shift, tx),
             Key::Up => self.arrow(-1, 0, ev, tx),
