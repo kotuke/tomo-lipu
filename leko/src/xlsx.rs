@@ -19,10 +19,38 @@ use crate::state::{Book, MIN_COL};
 
 #[path = "numbers.rs"]
 pub mod numbers;
+#[path = "ods.rs"]
+mod ods;
+#[path = "xls.rs"]
+mod xls;
+#[path = "xls_lock.rs"]
+mod xls_lock;
 #[path = "xlsx_patch.rs"]
 mod patch;
 
 pub use patch::{is_same, patch};
+
+fn widened(mut docs: Vec<Imported<Book>>) -> Vec<Imported<Book>> {
+    docs.iter_mut().for_each(|d| crate::csv::roomy(&mut d.body));
+    docs
+}
+
+/// Таблица прежней программы: `.xls` и `.ods`. Расширению верить нельзя: под именем `.xls` часто лежит
+/// новая книга, веб-страница или просто текст с табуляциями.
+pub fn read_old(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
+    if shelf::cfb::is(&bytes) {
+        return xls::read(&bytes).map(widened);
+    }
+    if bytes.starts_with(b"PK") {
+        let pkg = Package::open(bytes.clone())?;
+        return if pkg.has("content.xml") { ods::read(pkg).map(widened) } else { read(bytes) };
+    }
+    if crate::html::is(&bytes) {
+        return crate::html::read(&bytes);
+    }
+    let text = !bytes.contains(&0) && !bytes.trim_ascii_start().starts_with(b"<");
+    if text { crate::csv::read(&bytes) } else { Err(tr!("The file isn’t an Excel workbook.").into()) }
+}
 
 /// Ширина столбца в файле измеряется цифрами основного шрифта. И в Calibri 11, и в Arial 10, с которым
 /// пишем мы, цифра занимает 7 точек.

@@ -53,6 +53,26 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
         lost.say(tr!("The file isn’t Unicode, so its text was read as {}. Check that it looks right.", name));
     }
     let mut body = Book::new(Sheet::from_cells(cells));
+    fit(&mut body);
+    Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])
+}
+
+/// Расширяет столбцы, где числа не помещаются: наш шрифт крупнее, а обрезанную сумму легко принять за
+/// другую. Годится только для копии: в свой файл такая ширина не вернётся.
+pub(crate) fn roomy(body: &mut Book) {
+    for i in 0..body.sheet.pages().len() {
+        let page = &body.sheet.pages()[i];
+        let mut widths = page.widths;
+        for (p, ..) in page.cells().filter(|(p, ..)| matches!(page.value(*p), Value::Num(_))) {
+            let need = page.display(p).chars().count() as f32 * LETTER + PADDING;
+            widths[p.col] = widths[p.col].max(need.round().min(WIDTH.1));
+        }
+        body.sheet.on(i, |s| *s.widths_mut() = widths);
+    }
+}
+
+/// Ширина столбцов по самому длинному содержимому: в самом файле о ней ничего нет.
+pub(crate) fn fit(body: &mut Book) {
     let mut longest = [0; COLS];
     for (p, ..) in body.sheet.cells() {
         longest[p.col] = longest[p.col].max(body.sheet.display(p).chars().count());
@@ -60,7 +80,6 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     for (w, n) in body.widths_mut().iter_mut().zip(longest).filter(|(_, n)| *n > 0) {
         *w = (n as f32 * LETTER + PADDING).round().clamp(WIDTH.0, WIDTH.1);
     }
-    Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])
 }
 
 /// Значения листа без оформления: числа без округления, даты в виде `2027-04-10`.
@@ -167,7 +186,7 @@ pub fn records(text: &str, delimiter: char, limit: usize) -> Vec<Vec<String>> {
 }
 
 /// Ввод и формат, которые дают ровно то, что стоит в поле.
-fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
+pub(crate) fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
     let text = || (format::literal(field), Format::General);
     let s = field.trim();
     let bare = s.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');

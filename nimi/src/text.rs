@@ -113,6 +113,11 @@ impl Body for Text {
 
     const EXT: &'static str = "docx";
     const FORMAT: &'static str = "Word Document";
+    const OLD: &'static [(&'static str, &'static str)] = &[("doc", "Word 97–2003"), ("rtf", "RTF"), ("odt", "OpenDocument")];
+
+    fn import_copy(_ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        crate::old::read(bytes)
+    }
 
     fn import(bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
         docx::read(bytes)

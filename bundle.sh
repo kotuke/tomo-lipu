@@ -47,7 +47,7 @@ bundle() {
     type=$4
     # Имя в русской macOS: в Dock, Finder и строке меню.
     russian=$5
-    # Другие форматы есть у Leko и Pona.
+    # Другие форматы.
     also=
     for other in ${7:-}; do
         also="$also<string>$other</string>"
@@ -124,8 +124,8 @@ STRINGS
     echo "$app $version"
 }
 
-bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко "Таблица" "public.comma-separated-values-text com.apple.iwork.numbers.sffnumbers"
-bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними "Документ Word"
+bundle Leko leko "Spreadsheet" org.openxmlformats.spreadsheetml.sheet Леко "Таблица" "public.comma-separated-values-text com.apple.iwork.numbers.sffnumbers com.microsoft.excel.xls org.oasis-open.opendocument.spreadsheet"
+bundle Nimi nimi "Word Document" org.openxmlformats.wordprocessingml.document Ними "Документ Word" "com.microsoft.word.doc public.rtf org.oasis-open.opendocument.text"
 bundle Pona pona "Markdown Document" net.daringfireball.markdown Пона "Документ Markdown" public.plain-text
 
 [ -n "$install" ] || exit 0

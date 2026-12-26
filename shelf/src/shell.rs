@@ -316,7 +316,8 @@ pub trait Shell: Sized + 'static {
         let doc = self.library().docs.iter().find(|d| d.id == id);
         let doc = doc.ok_or_else(|| tr!("The {} no longer exists.", Self::NOUN.to_lowercase()))?;
         let ext = path.extension().unwrap_or_default().to_string_lossy();
-        let bytes = if Self::Body::copy_format(&ext).is_some() { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };
+        let copy = Self::Body::KINDS[doc.kind()].copies.iter().any(|(e, _)| e.eq_ignore_ascii_case(&ext));
+        let bytes = if copy { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };
         ooxml::write_file(path, &bytes).map_err(|e| e.to_string())
     }
 

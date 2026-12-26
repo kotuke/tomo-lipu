@@ -4,8 +4,13 @@
 //! [`view`].
 
 pub mod commands;
+mod doc;
 mod docs;
 mod docx;
+mod draft;
+mod odt;
+mod old;
+mod rtf;
 pub mod samples;
 pub mod state;
 mod text;

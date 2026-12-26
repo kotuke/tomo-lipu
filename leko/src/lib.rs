@@ -8,6 +8,7 @@ mod csv;
 mod currency;
 pub mod format;
 pub mod formula;
+mod html;
 pub mod samples;
 pub mod sheet;
 mod sheets;

@@ -6,11 +6,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use rune::{Block, Mark, MarkRange, TextEdit};
+use rune::{Block, Mark, MarkRange};
 use shelf::Imported;
 use shelf::ooxml::{self, Child, Losses, Node, Package, Part, RELS, RelMap, esc, hex_color};
 use shelf::tr;
 
+use crate::draft::{Draft, LEVELS, Look, Piece, field_link, is_monospaced, plain_name, safe_url, text_color};
 use crate::text::Text;
 
 #[path = "docx_patch.rs"]
@@ -19,72 +20,19 @@ mod patch;
 pub use patch::{is_same, patch};
 use patch::{Seg, Unit, is_plain_run};
 
-const LEVELS: usize = rune::MAX_LIST_LEVEL as usize + 1;
-const MONOSPACED: [&str; 8] =
-    ["courier", "courier new", "consolas", "menlo", "monaco", "sf mono", "cascadia code", "cascadia mono"];
-
 // ── Чтение: стили и списки ──────────────────────────────────────────────────────────────────────
 
-/// Начертание. `None` значит, что его задаёт стиль уровнем выше.
-#[derive(Clone, Debug, Default)]
-struct Look {
-    bold: Option<bool>,
-    italic: Option<bool>,
-    underline: Option<bool>,
-    strike: Option<bool>,
-    code: Option<bool>,
-    hidden: Option<bool>,
-    /// Внутренний `None` это цвет «авто».
-    color: Option<Option<u32>>,
-}
-
-impl Look {
-    fn read(rpr: Option<&Node>) -> Self {
-        let Some(n) = rpr else { return Self::default() };
-        let font = n.child("rFonts").and_then(|f| f.attr("ascii").or_else(|| f.attr("hAnsi")));
-        Self {
-            bold: n.flag("b"),
-            italic: n.flag("i"),
-            underline: n.flag("u"),
-            strike: n.flag("strike").or_else(|| n.flag("dstrike")),
-            code: font.map(|f| MONOSPACED.contains(&f.to_lowercase().as_str())),
-            hidden: n.flag("vanish"),
-            // Почти белый текст стоял на тёмной заливке, а её у нас нет: на странице он бы пропал.
-            color: n.val("color").map(|c| {
-                hex_color(c).filter(|c| *c != 0 && ![16, 8, 0].iter().all(|s| c >> s & 0xFF > 0xE0))
-            }),
-        }
-    }
-
-    /// Дополняет незаданное из `under`.
-    fn over(self, under: &Self) -> Self {
-        Self {
-            bold: self.bold.or(under.bold),
-            italic: self.italic.or(under.italic),
-            underline: self.underline.or(under.underline),
-            strike: self.strike.or(under.strike),
-            code: self.code.or(under.code),
-            hidden: self.hidden.or(under.hidden),
-            color: self.color.or(under.color),
-        }
-    }
-
-    fn marks(&self, link: Option<&str>) -> Vec<Mark> {
-        let on = |f: Option<bool>| f == Some(true);
-        let mut out = Vec::new();
-        out.extend(on(self.bold).then_some(Mark::Bold));
-        out.extend(on(self.italic).then_some(Mark::Italic));
-        out.extend(on(self.strike).then_some(Mark::Strike));
-        out.extend(on(self.code).then_some(Mark::Code));
-        match link {
-            // Подчёркивание и цвет ссылки рисует само приложение.
-            Some(url) => out.push(Mark::Link(url.into())),
-            None => {
-                out.extend(on(self.underline).then_some(Mark::Underline));
-                out.extend(self.color.flatten().map(|c| Mark::Color(format!("#{c:06x}"))));
-            }
-        }
-        out
+fn look_of(rpr: Option<&Node>) -> Look {
+    let Some(n) = rpr else { return Look::default() };
+    let font = n.child("rFonts").and_then(|f| f.attr("ascii").or_else(|| f.attr("hAnsi")));
+    Look {
+        bold: n.flag("b"),
+        italic: n.flag("i"),
+        underline: n.flag("u"),
+        strike: n.flag("strike").or_else(|| n.flag("dstrike")),
+        code: font.map(is_monospaced),
+        hidden: n.flag("vanish"),
+        color: n.val("color").map(|c| hex_color(c).and_then(text_color)),
     }
 }
 
@@ -96,10 +44,6 @@ struct StyleDef {
     level: Option<u8>,
     outline: Option<u8>,
     look: Look,
-}
-
-fn plain_name(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
 }
 
 /// Уровень списка: его вид и с какого числа он начинается.
@@ -208,9 +152,6 @@ impl Counting {
 
 // ── Чтение: текст ───────────────────────────────────────────────────────────────────────────────
 
-/// Кусок текста с одним оформлением. Перевод строки внутри означает мягкий перенос.
-type Piece = (String, Vec<Mark>);
-
 /// Поле Word: команда, за ней видимый результат.
 #[derive(Default)]
 struct Field {
@@ -227,25 +168,9 @@ struct Importer {
     counting: Counting,
     /// В текущем абзаце встретилась горизонтальная линия.
     line: bool,
-    lost: Losses,
-    text: String,
-    blocks: Vec<Block>,
-    soft: Vec<u32>,
-    marks: Vec<MarkRange>,
+    out: Draft,
     /// Откуда взялся каждый абзац. Собираем, только когда файл собираются править.
     units: Option<Vec<Unit>>,
-}
-
-/// Открываем только обычные адреса: `file:` и подобные из чужого файла опасны.
-fn safe_url(url: &str) -> Option<String> {
-    let lower = url.trim().to_lowercase();
-    ["https://", "http://", "mailto:"].iter().any(|p| lower.starts_with(p)).then(|| url.trim().to_owned())
-}
-
-/// Адрес из команды поля `HYPERLINK "https://…"`.
-fn field_link(command: &str) -> Option<String> {
-    let rest = command.trim().strip_prefix("HYPERLINK")?.trim_start();
-    safe_url(rest.strip_prefix('"')?.split('"').next()?)
 }
 
 fn deep_text(n: &Node, out: &mut String) {
@@ -333,7 +258,7 @@ impl Importer {
             match c.name.as_str() {
                 "p" => self.paragraph(c),
                 "tbl" => {
-                    self.lost.add("table became lines of text.", "tables became lines of text.", 1);
+                    self.out.lost.add("table became lines of text.", "tables became lines of text.", 1);
                     let first = self.units.as_ref().map_or(0, Vec::len);
                     self.table(c);
                     for u in self.units.iter_mut().flat_map(|u| &mut u[first..]) {
@@ -346,7 +271,7 @@ impl Importer {
                     let mut out = Vec::new();
                     self.equation(c, &mut out);
                     self.note(Block::Paragraph, c, &out, None);
-                    self.push(Block::Paragraph, out);
+                    self.out.push(Block::Paragraph, out);
                 }
                 _ => {}
             }
@@ -379,9 +304,9 @@ impl Importer {
         self.note(block, p, &out, (block != Block::Rule).then_some(segs));
         let source = source.as_ref().map(|(n, l)| (n.as_str(), *l));
         if self.counting.differs(block, source, &self.lists) {
-            self.lost.add("list number changed.", "list numbers changed.", 1);
+            self.out.lost.add("list number changed.", "list numbers changed.", 1);
         }
-        self.push(block, out);
+        self.out.push(block, out);
     }
 
     /// Строка таблицы становится абзацем, ячейки разделяет черта.
@@ -396,7 +321,7 @@ impl Importer {
                     }
                     self.counting.ours = [0; LEVELS];
                     self.note(Block::Paragraph, r, &out, None);
-                    self.push(Block::Paragraph, out);
+                    self.out.push(Block::Paragraph, out);
                 }
                 "sdt" | "sdtContent" | "customXml" | "ins" => self.table(r),
                 _ => {}
@@ -471,7 +396,7 @@ impl Importer {
             _ => u,
         });
         if rel.is_some() && url.is_none() {
-            self.lost.add("link became plain text.", "links became plain text.", 1);
+            self.out.lost.add("link became plain text.", "links became plain text.", 1);
         }
         url
     }
@@ -504,14 +429,14 @@ impl Importer {
     }
 
     fn tracked(&mut self) {
-        self.lost.add("tracked change was accepted.", "tracked changes were accepted.", 1);
+        self.out.lost.add("tracked change was accepted.", "tracked changes were accepted.", 1);
     }
 
     fn equation(&mut self, n: &Node, out: &mut Vec<Piece>) {
         let mut text = String::new();
         deep_text(n, &mut text);
         out.push((text, Vec::new()));
-        self.lost.add("equation became plain text.", "equations became plain text.", 1);
+        self.out.lost.add("equation became plain text.", "equations became plain text.", 1);
     }
 
     fn object(&mut self, n: &Node) {
@@ -521,15 +446,15 @@ impl Importer {
         if is_line(n) {
             self.line = true;
         } else if n.contains("txbxContent") {
-            self.lost.add("text box was left out.", "text boxes were left out.", 1);
+            self.out.lost.add("text box was left out.", "text boxes were left out.", 1);
         } else {
-            self.lost.add("image or object was left out.", "images or objects were left out.", 1);
+            self.out.lost.add("image or object was left out.", "images or objects were left out.", 1);
         }
     }
 
     fn run(&mut self, r: &Node, look: &Look, link: Option<&str>, out: &mut Vec<Piece>) {
         let rpr = r.child("rPr");
-        let look = Look::read(rpr).over(&self.style_look(rpr.and_then(|p| p.val("rStyle")))).over(look);
+        let look = look_of(rpr).over(&self.style_look(rpr.and_then(|p| p.val("rStyle")))).over(look);
         let mut text = String::new();
         for c in r.nodes() {
             match c.name.as_str() {
@@ -570,14 +495,14 @@ impl Importer {
                     let ch = c.attr("char").and_then(|h| char::from_u32(u32::from_str_radix(h, 16).ok()?));
                     match ch.filter(|c| !('\u{e000}'..='\u{f8ff}').contains(c) && !c.is_control()) {
                         Some(c) => text.push(c),
-                        None => self.lost.add("symbol was left out.", "symbols were left out.", 1),
+                        None => self.out.lost.add("symbol was left out.", "symbols were left out.", 1),
                     }
                 }
                 "drawing" | "pict" | "object" | "AlternateContent" => self.object(c),
                 "footnoteReference" | "endnoteReference" => {
-                    self.lost.add("footnote was left out.", "footnotes were left out.", 1);
+                    self.out.lost.add("footnote was left out.", "footnotes were left out.", 1);
                 }
-                "commentReference" => self.lost.add("comment was left out.", "comments were left out.", 1),
+                "commentReference" => self.out.lost.add("comment was left out.", "comments were left out.", 1),
                 _ => {}
             }
         }
@@ -593,37 +518,11 @@ impl Importer {
         out.push((text, look.marks(link)));
     }
 
-    fn push(&mut self, block: Block, pieces: Vec<Piece>) {
-        if !self.blocks.is_empty() {
-            self.text.push('\n');
-        }
-        self.blocks.push(block);
-        for (text, marks) in pieces {
-            for (i, line) in text.split('\n').enumerate() {
-                if i > 0 {
-                    self.text.push('\n');
-                    self.soft.push(self.blocks.len() as u32);
-                    self.blocks.push(block);
-                }
-                let from = self.text.len();
-                self.text += line;
-                if !line.is_empty() && block != Block::Code {
-                    let to = self.text.len();
-                    self.marks.extend(marks.iter().map(|m| MarkRange::new(from..to, m.clone())));
-                }
-            }
-        }
-    }
 }
 
 pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Text>>, String> {
     let im = import(&mut Package::open(bytes)?, false)?;
-    let mut edit = Text::new(TextEdit::new(im.text)).edit;
-    edit.set_blocks(im.blocks);
-    edit.set_marks(im.marks);
-    edit.set_soft_breaks(im.soft);
-    edit.clear_history();
-    Ok(vec![Imported { name: None, place: String::new(), body: Text { edit, lit: Default::default() }, notes: im.lost }])
+    Ok(im.out.finish())
 }
 
 fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {
@@ -652,11 +551,7 @@ fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {
         fields: Vec::new(),
         counting: Counting::default(),
         line: false,
-        lost,
-        text: String::new(),
-        blocks: Vec::new(),
-        soft: Vec::new(),
-        marks: Vec::new(),
+        out: Draft { lost, ..Draft::default() },
         units: units.then(Vec::new),
     };
     im.body(root.child("body").ok_or(tr!("The document has no text."))?);
@@ -674,7 +569,7 @@ fn read_styles(root: &Node) -> HashMap<String, StyleDef> {
             level: num.and_then(|n| n.val("ilvl")?.parse().ok()),
             outline: ppr.and_then(|p| p.val("outlineLvl")?.parse().ok()),
             // Базовый стиль абзаца это и есть обычный текст, его вид задаёт приложение.
-            look: if s.attr("default").is_some() { Look::default() } else { Look::read(s.child("rPr")) },
+            look: if s.attr("default").is_some() { Look::default() } else { look_of(s.child("rPr")) },
         };
         Some((s.attr("styleId")?.to_owned(), def))
     };

@@ -374,7 +374,7 @@ fn a_sheet_goes_out_to_a_file_and_comes_back_by_drop() {
     assert_eq!((ui.0.state.library.doc().title.as_str(), ui.shown("D2"), ui.input("B11")), ("Budget", "0".into(), "4289".into()));
     ui.0.drop_files(vec![dir.join("photo.png")], Some((700.0, 400.0)));
     ui.settle();
-    assert_eq!(ui.0.state.library.notice.as_ref().unwrap().lines, ["Leko opens .xlsx and .csv files."]);
+    assert_eq!(ui.0.state.library.notice.as_ref().unwrap().lines, ["Leko opens .xlsx, .csv, .xls and .ods files."]);
     ui.click_key("close-notice");
     assert!(ui.0.state.library.notice.is_none());
     std::fs::remove_dir_all(dir).unwrap();

@@ -117,7 +117,12 @@ impl Body for Book {
 
     const COPIES: &'static [(&'static str, &'static str)] = &[("csv", "CSV")];
 
-    fn import_copy(_ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+    const OLD: &'static [(&'static str, &'static str)] = &[("xls", "Excel 97–2003"), ("ods", "OpenDocument")];
+
+    fn import_copy(ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
+        if !ext.eq_ignore_ascii_case("csv") {
+            return xlsx::read_old(bytes);
+        }
         csv::read(&bytes)
     }
 

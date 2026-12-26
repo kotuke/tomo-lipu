@@ -144,7 +144,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
 
 /// «.xlsx and .csv»: форматы, которые приложение создаёт само.
 fn kinds<S: Shell>() -> String {
-    let own = |k: &Kind| [k.ext].into_iter().chain(k.copies.iter().map(|(ext, _)| *ext)).map(|e| format!(".{e}")).collect::<Vec<_>>();
+    let own = |k: &Kind| [k.ext].into_iter().chain(k.copies.iter().chain(k.old).map(|(ext, _)| *ext)).map(|e| format!(".{e}")).collect::<Vec<_>>();
     let mut all: Vec<_> = S::Body::KINDS.iter().flat_map(own).collect();
     let last = all.pop().unwrap_or_default();
     if all.is_empty() { last } else { format!("{}{}{last}", all.join(", "), tr!(" and ")) }
