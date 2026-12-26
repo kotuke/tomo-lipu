@@ -18,6 +18,8 @@ use crate::layout::Layout;
 use crate::sheet::{Alert, BOTTOM, Borders, HAlign, LEFT, Line, LineKind, Page, PageId, RIGHT, Sheet, Style, TOP, VAlign, WIDTH};
 use crate::state::{Book, MIN_COL};
 
+#[path = "charts/file.rs"]
+mod drawing;
 #[path = "numbers.rs"]
 pub mod numbers;
 #[path = "ods.rs"]
@@ -487,7 +489,7 @@ pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
     let mut left = Losses::default();
     let mut file = Opened::new(bytes)?;
     let sheet = file.read(&mut left)?;
-    Ok(vec![Imported { name: None, place: String::new(), body: Book::new(sheet), notes: left }])
+    Ok(vec![Imported { name: None, place: String::new(), body: Book { accents: drawing::accents(&file.theme), ..Book::new(sheet) }, notes: left }])
 }
 
 /// Открытая книга: всё, что нужно для чтения любого её листа.
@@ -497,6 +499,7 @@ struct Opened {
     book: Node,
     rels: Vec<Rel>,
     cx: Context,
+    theme: Vec<u32>,
 }
 
 struct SheetAt {
@@ -527,7 +530,7 @@ impl Opened {
                 && book.child("calcPr").and_then(|p| p.attr("fullCalcOnLoad")).is_some_and(|v| v == "1" || v == "true"),
         };
 
-        Ok(Self { pkg, main, book, rels, cx })
+        Ok(Self { pkg, main, book, rels, cx, theme })
     }
 
     /// Листы с ячейками в порядке вкладок.
@@ -554,9 +557,14 @@ impl Opened {
     fn read(&mut self, lost: &mut Losses) -> Result<Sheet, String> {
         let mut pages = Vec::new();
         let mut layouts = Vec::new();
+        let mut charts = Vec::new();
         for s in self.sheets(lost) {
-            let (widths, cells, layout) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost)?;
-            layouts.push(layout);
+            let (widths, cells, layout, root) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost)?;
+            let mut page = Page::new(s.id, &s.name);
+            page.widths = widths;
+            page.layout = layout;
+            charts.push(drawing::read(&mut self.pkg, &s.path, &root, &page, &self.theme, lost)?);
+            layouts.push(page.layout);
             pages.push(Raw { id: s.id, name: s.name, widths, cells });
         }
         if pages.is_empty() {
@@ -567,6 +575,9 @@ impl Opened {
         let listed: Vec<&str> = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr("name")).collect();
         let open = listed.get(open).and_then(|name| pages.iter().position(|p| p.name == *name)).unwrap_or(0);
         let mut sheet = settle_with_layout(pages, layouts, &self.cx, lost);
+        for (i, list) in charts.into_iter().enumerate() {
+            sheet.adopt_charts(i, list);
+        }
         sheet.open(open);
         let ids = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr_as("sheetId")).max();
         sheet.reserve(ids.unwrap_or(0));
@@ -592,7 +603,7 @@ fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, Strin
 
 type Cells = BTreeMap<Pos, Cell>;
 
-fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) -> Result<([f32; COLS], Cells, Layout), String> {
+fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) -> Result<([f32; COLS], Cells, Layout, Node), String> {
     let xml = pkg.text(path)?.ok_or(tr!("A sheet is missing from the file."))?;
     let mut outside = 0;
     // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
@@ -633,17 +644,12 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
     lost.add("input rule was left out.", "input rules were left out.", count("dataValidations"));
     for r in pkg.rels(path)? {
         let n = match r.kind.as_str() {
-            "drawing" => pkg.part(&r.target)?.map_or(0, |d| d.nodes().filter(|n| n.name.ends_with("Anchor")).count()),
             "comments" => pkg.part(&r.target)?.and_then(|c| Some(c.child("commentList")?.nodes().count())).unwrap_or(0),
             _ => 0,
         };
-        if r.kind == "drawing" {
-            lost.add("chart or image was left out.", "charts or images were left out.", n);
-        } else {
-            lost.add("comment was left out.", "comments were left out.", n);
-        }
+        lost.add("comment was left out.", "comments were left out.", n);
     }
-    Ok((widths, cells, layout))
+    Ok((widths, cells, layout, root))
 }
 
 fn is_on(n: &Node, attr: &str) -> bool {
@@ -1242,7 +1248,16 @@ pub fn write(book: &Book) -> Result<Vec<u8>, String> {
     let given = file_names(sheet);
     let names = Names::new(sheet.pages().iter().zip(&given).map(|(p, n)| (p.name.clone(), n.clone())));
     let mut styles = Table(vec![Style::default()]);
-    let pages: Vec<String> = sheet.pages().iter().map(|p| page_xml(p, &names, &mut styles)).collect();
+    let mut pages: Vec<String> = sheet.pages().iter().map(|p| page_xml(p, &names, &mut styles)).collect();
+    let mut drawings = Vec::new();
+    let mut next = 0;
+    for (i, page) in sheet.pages().iter().enumerate().filter(|(_, p)| !p.charts.is_empty()) {
+        let made = drawing::write(page, i + 1, sheet, &names, &mut next)?;
+        if !made.is_empty() {
+            pages[i] = pages[i].replace("</worksheet>", &format!(r#"<drawing xmlns:r="{RELS}" r:id="rId1"/></worksheet>"#));
+            drawings.extend(made);
+        }
+    }
     let kind = |s: &str| format!("application/vnd.openxmlformats-officedocument.spreadsheetml.{s}+xml");
     let (book_kind, sheet_kind, style_kind) = (kind("sheet.main"), kind("worksheet"), kind("styles"));
     let list: String = given
@@ -1262,6 +1277,7 @@ pub fn write(book: &Book) -> Result<Vec<u8>, String> {
         .map(|n| format!(r#"<Relationship Id="rId{n}" Type="{RELS}/worksheet" Target="worksheets/sheet{n}.xml"/>"#))
         .collect();
     let _ = write!(rels, r#"<Relationship Id="rId{}" Type="{RELS}/styles" Target="styles.xml"/>"#, paths.len() + 1);
+    parts.extend(drawings.iter_mut().map(|(path, kind, xml)| Part { path, content_type: kind, xml: std::mem::take(xml) }));
     ooxml::build(&parts, &rels)
 }
 

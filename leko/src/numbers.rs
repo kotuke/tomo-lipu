@@ -76,9 +76,10 @@ impl Opened {
     fn read(&self, lost: &mut Losses) -> Sheet {
         let looks = Looks { doc: &self.doc, fills: self.doc.cell_styles().into_iter().map(|s| (s.identifier, s.fill)).collect() };
         let pages = self.tables.iter().enumerate().map(|(i, t)| self.page(i, t, &looks, lost)).collect();
-        lost.add("chart isn’t shown here.", "charts aren’t shown here.", self.doc.charts().len());
         let layouts = self.tables.iter().map(layout).collect();
-        settle_with_layout(pages, layouts, &Context { strings: Vec::new(), styles: Styles::default(), since_1904: false, stale: false }, lost)
+        let mut sheet = settle_with_layout(pages, layouts, &Context { strings: Vec::new(), styles: Styles::default(), since_1904: false, stale: false }, lost);
+        crate::charts::other::numbers(&self.doc, &self.tables, &mut sheet);
+        sheet
     }
 
     fn page(&self, at: usize, t: &TableInfo, looks: &Looks, lost: &mut Losses) -> Raw {

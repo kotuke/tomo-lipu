@@ -856,3 +856,30 @@ fn completing_a_function_keeps_the_caret_in_its_arguments() {
     ui.type_text("=\"SUM");
     assert!(ui.0.find("functions").is_none());
 }
+
+#[test]
+fn insert_drag_resize_delete_and_undo_a_chart() {
+    let mut ui = Ui::new();
+    ui.click_key("menu-chart");
+    ui.click_key("item-Column chart");
+    let key = "chart-xl/charts/chart1.xml";
+    let rect = |ui: &Ui| {
+        let page = &ui.0.state.library.doc().sheet.pages()[0];
+        page.charts[0].place.rect(leko::charts::Cells(page))
+    };
+    let old = rect(&ui);
+    let (x, y) = ui.0.find(key).unwrap();
+    ui.drag((x,y), (x-30.,y+10.));
+    let moved = rect(&ui);
+    assert_eq!(moved[0], old[0] - 30.);
+    let (x,y) = ui.0.find("grip-bottom-right").unwrap();
+    ui.drag((x,y), (x-50.,y-20.));
+    assert_eq!(rect(&ui)[2], old[2] - 50.);
+    ui.key(Key::Delete);
+    assert!(ui.0.state.library.doc().sheet.charts().is_empty());
+    ui.cmd('z');
+    ui.cmd('z');
+    assert_eq!(rect(&ui), moved);
+    ui.cmd('z');
+    assert_eq!(rect(&ui), old);
+}

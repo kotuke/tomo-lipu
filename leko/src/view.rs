@@ -5,6 +5,8 @@ use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerPress, Popu
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
 use shelf::{Notice, commands, find, icons as ic, tr};
 
+use crate::chart_view;
+use crate::charts::What;
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
 use crate::layout::Geo;
@@ -47,7 +49,7 @@ pub(crate) fn cell_font(bold: bool, italic: bool) -> TextStyle {
 }
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
-    let compact = ui::toolbar_width(s, cx) < 600.0;
+    let compact = ui::toolbar_width(s, cx) < 632.0;
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
     let main = col()
         .key("sheet-editor")
@@ -70,8 +72,14 @@ fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
 
 // --- Панель инструментов и строка формул ----------------------------------------------------------
 
+fn can_chart<H: Host>(s: &H) -> bool {
+    let doc = s.library().doc();
+    doc.link.is_none() && !doc.file.as_ref().is_some_and(|f| f.path.to_lowercase().ends_with(".numbers"))
+}
+
 fn toolbar<H: Host>(s: &H, cx: &Cx<H>, compact: bool) -> El {
     let bar = ui::toolbar(s, cx);
+    let can_insert = !compact && can_chart(s);
     let corner = s.corner();
     let s = s.sight();
     let st = s.sheet().style(s.anchor);
@@ -82,6 +90,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>, compact: bool) -> El {
         s.desk().menu = Some(Menu::Cells);
     }))
     .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
+    .children(can_insert.then(|| icon_button("menu-chart", "Insert Chart", &ic::CHART_BAR, false, |s: &mut H, _| s.desk().menu = Some(Menu::Chart))))
     .child(icon_button("menu-lines", "Rows and Columns", &ic::TABLE_PLUS, false, |s: &mut H, _| s.desk().menu = Some(Menu::Lines)))
     .child(icon_button("menu-data", "Sort and Filter", &ic::FILTER, !s.sheet().layout().hidden.is_empty(), |s: &mut H, tx| {
         s.desk().commit(tx);
@@ -227,6 +236,7 @@ fn grid<H: Host>(h: &H) -> El {
             s.desk().aim(p, p, tx);
             cells_menu(s, e.window(), tx);
         });
+    let cells = el().w(width - GUTTER).child(rows).children(chart_view::layer::<H>(s));
     let scroll = s.scroll.clone();
     let view = col()
         .key(GRID)
@@ -235,11 +245,12 @@ fn grid<H: Host>(h: &H) -> El {
         .scroll_xy()
         .on_scroll_offset(move |p| scroll.set(p))
         .on_scroll_offset_state(|s: &mut H, p, tx| {
-            if !s.desk().look(p) {
+            let (cells, charts) = (s.desk().look(p), s.desk().look_at_charts(p));
+            if !cells && !charts {
                 tx.live_only();
             }
         })
-        .child(col().w(width).child(header::<H>(s, width)).child(row().w(width).child(numbers).child(rows)));
+        .child(col().w(width).child(header::<H>(s, width)).child(row().w(width).child(numbers).child(cells)));
     el().w_full().grow(1.0).min_h(0.0).child(view).children(stats(s))
 }
 
@@ -876,7 +887,16 @@ fn menu<H: Host>(s: &H, compact: bool) -> Option<El> {
             }
             "menu-lines"
         }
+        Menu::Chart => {
+            for what in What::ALL {
+                list = list.child(menu_item(what.name(), false, None, move |s: &mut H, tx| chart_view::insert(s, what, tx)));
+            }
+            if compact { "menu-more" } else { "menu-chart" }
+        }
         Menu::More => {
+            if compact && can_chart(s) {
+                list = list.child(menu_item("Insert Chart", false, None, open_menu::<H>(Menu::Chart)));
+            }
             let items: [(&str, Action<H>); 6] = [
                 ("Undo", |s, tx| s.desk().undo(tx)),
                 ("Redo", |s, tx| s.desk().redo(tx)),

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use shelf::tr;
 
 use crate::calc::{At, Board, Moment};
+use crate::charts::Chart;
 use crate::format::{self, Format};
 use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, rename_sheet, shift};
 use crate::layout::Layout;
@@ -177,12 +178,14 @@ struct Step {
     layouts: BTreeMap<PageId, Layout>,
     /// Листы целиком, если шаг вставлял или удалял строки: после этого места ячеек уже другие.
     pages: Vec<Page>,
+    /// Прежние диаграммы листов, где шаг их менял.
+    charts: BTreeMap<PageId, Vec<Chart>>,
 }
 
 impl Step {
     /// Добавляет шаг `next`, сделанный позже: отмена вернёт оба сразу.
     fn absorb(&mut self, next: Self) {
-        let Self { cells, shape, layouts, pages } = next;
+        let Self { cells, shape, layouts, charts, pages } = next;
         for mut page in pages {
             if self.pages.iter().any(|p| p.id == page.id) {
                 continue;
@@ -198,7 +201,15 @@ impl Step {
             if let Some(old) = self.layouts.remove(&page.id) {
                 page.layout = old;
             }
+            if let Some(charts) = self.charts.remove(&page.id) {
+                page.charts = charts;
+            }
             self.pages.push(page);
+        }
+        for (id, old) in charts {
+            if !self.pages.iter().any(|p| p.id == id) {
+                self.charts.entry(id).or_insert(old);
+            }
         }
         for (at, old) in cells {
             // Прежнее содержимое знает самый ранний шаг.
@@ -279,6 +290,8 @@ pub struct Page {
     pub name: String,
     pub widths: [f32; COLS],
     pub layout: Layout,
+    /// Диаграммы поверх ячеек, нижняя первой.
+    pub charts: Vec<Chart>,
     cells: Cells,
     values: HashMap<Pos, Value>,
     pub(crate) volatile: HashSet<Pos>,
@@ -302,6 +315,8 @@ pub struct Sheet {
     depth: usize,
     /// Растёт с каждой правкой: по нему автосохранение узнаёт, что книга изменилась.
     revision: u64,
+    /// Растёт с каждым пересчётом: свежие ответы Google правкой не считаются, а диаграммы меняют.
+    counted: u64,
     /// Номера до этого заняты: в файле бывают листы, которых здесь не видно.
     taken: PageId,
 }
@@ -332,6 +347,7 @@ impl Page {
             id,
             name: name.into(),
             widths: [WIDTH; COLS],
+            charts: Vec::new(),
             layout: Layout::default(),
             cells: Cells::new(),
             values: HashMap::new(),
@@ -383,6 +399,10 @@ impl Page {
             self.given.insert(p, g);
         }
         self.layout.apply(op);
+        for c in &mut self.charts {
+            c.place = c.place.shifted(op);
+            c.reline(&name, op);
+        }
         if op.axis == Axis::Cols {
             let old = self.widths;
             self.widths = [WIDTH; COLS];
@@ -726,6 +746,9 @@ impl Sheet {
                 step.layouts.insert(new, old_look);
             }
             step.pages.iter_mut().filter(|p| p.id == old).for_each(|p| p.id = new);
+            if let Some(charts) = step.charts.remove(&old) {
+                step.charts.insert(new, charts);
+            }
             if let Some(s) = &mut step.shape {
                 s.order.iter_mut().filter(|(id, _)| *id == old).for_each(|(id, _)| *id = new);
                 s.gone.iter_mut().filter(|p| p.id == old).for_each(|p| p.id = new);
@@ -801,9 +824,67 @@ impl Sheet {
                 .filter(|(p, new)| self.pages[i].input(*p) != new)
                 .collect();
             self.on(i, |s| moved.into_iter().for_each(|(p, input)| s.write(p, input)));
+            self.edit_charts(i, |c| c.rename(&old, &name));
         }
         self.recalc_all();
         Ok(())
+    }
+
+    // --- Диаграммы ------------------------------------------------------------------------------
+
+    pub fn charts(&self) -> &[Chart] {
+        &self.page().charts
+    }
+
+    /// Меняет диаграммы листа `at` внутри начатого шага отмены. `f` отвечает, изменилась ли диаграмма.
+    fn edit_charts(&mut self, at: usize, mut f: impl FnMut(&mut Chart) -> bool) {
+        let old = self.pages[at].charts.clone();
+        if self.pages[at].charts.iter_mut().fold(false, |any, c| f(c) | any) {
+            self.keep_charts(at, old);
+        }
+    }
+
+    /// Запоминает в текущем шаге прежние диаграммы листа.
+    fn keep_charts(&mut self, at: usize, old: Vec<Chart>) {
+        let id = self.pages[at].id;
+        if let Some(step) = self.undo.last_mut().filter(|s| !s.pages.iter().any(|p| p.id == id)) {
+            step.charts.entry(id).or_insert(old);
+        }
+    }
+
+    /// Меняет диаграммы открытого листа одной отменяемой операцией.
+    pub fn set_charts(&mut self, charts: Vec<Chart>) {
+        if self.page().charts != charts {
+            self.checkpoint();
+            let old = std::mem::replace(&mut self.pages[self.here].charts, charts);
+            self.keep_charts(self.here, old);
+        }
+    }
+
+    /// Принимает диаграммы со стороны. В историю они не попадают, а шаги, которые сами их меняли,
+    /// забываются: отмена вернула бы устаревшее.
+    pub fn adopt_charts(&mut self, at: usize, charts: Vec<Chart>) {
+        if self.pages[at].charts != charts {
+            self.forget(|s| !s.pages.is_empty() || !s.charts.is_empty());
+            self.pages[at].charts = charts;
+            self.revision += 1;
+        }
+    }
+
+    /// Свободный номер для новой диаграммы: путь её части в файле. Занятыми считаются и удалённые, ведь
+    /// отмена их вернёт.
+    pub fn chart_id(&self) -> u32 {
+        let steps = self.undo.iter().chain(&self.redo);
+        let old = steps.flat_map(|s| s.charts.values().flatten().chain(s.pages.iter().flat_map(|p| &p.charts)));
+        let gone = self.undo.iter().chain(&self.redo).filter_map(|s| s.shape.as_ref()).flat_map(|s| &s.gone).flat_map(|p| &p.charts);
+        let all = self.pages.iter().flat_map(|p| &p.charts).chain(old).chain(gone);
+        let taken: std::collections::BTreeSet<_> = all.filter_map(|c| crate::charts::id_of(&c.key)).collect();
+        (1..).find(|i| !taken.contains(i)).unwrap_or(1)
+    }
+
+    /// Меняется, когда изменились значения или вид ячеек: по нему видно, что диаграммы пора рисовать заново.
+    pub fn pulse(&self) -> (u64, u64) {
+        (self.revision, self.counted)
     }
 
     // --- Строки и столбцы -----------------------------------------------------------------------
@@ -879,6 +960,7 @@ impl Sheet {
                 .filter(|(p, new)| self.pages[i].input(*p) != new)
                 .collect();
             self.on(i, |s| moved.into_iter().for_each(|(p, input)| s.write(p, input)));
+            self.edit_charts(i, |c| c.reline(name, op));
         }
     }
 
@@ -897,6 +979,7 @@ impl Sheet {
     pub fn recount(&mut self, id: PageId, p: Pos, v: Value) {
         if let Some(at) = self.place_of(id).filter(|at| self.pages[*at].values.contains_key(&p)) {
             self.pages[at].values.insert(p, v);
+            self.counted += 1;
         }
     }
 
@@ -1111,6 +1194,11 @@ impl Sheet {
                 back.layouts.insert(id, std::mem::replace(&mut page.layout, old));
             }
         }
+        for (id, old) in step.charts {
+            if let Some(page) = self.pages.iter_mut().find(|page| page.id == id) {
+                back.charts.insert(id, std::mem::replace(&mut page.charts, old));
+            }
+        }
         for ((id, p), old) in step.cells {
             // Лист, которого больше нет, сохранил свои ячейки сам.
             let Some(page) = self.pages.iter_mut().find(|page| page.id == id) else { continue };
@@ -1120,8 +1208,8 @@ impl Sheet {
             };
             back.cells.insert((id, p), now);
         }
-        let seen = |id: PageId| back.pages.iter().any(|p| p.id == id) || back.cells.keys().any(|(i, _)| *i == id) || back.layouts.contains_key(&id);
-        let first = back.pages.first().map(|p| p.id).or(back.cells.keys().next().map(|(id, _)| *id)).or(back.layouts.keys().next().copied());
+        let seen = |id: PageId| back.pages.iter().any(|p| p.id == id) || back.cells.keys().any(|(i, _)| *i == id) || back.charts.contains_key(&id) || back.layouts.contains_key(&id);
+        let first = back.pages.first().map(|p| p.id).or(back.cells.keys().next().map(|(id, _)| *id)).or(back.charts.keys().next().copied()).or(back.layouts.keys().next().copied());
         if back.shape.is_none()
             && !seen(open)
             && let Some(i) = first.and_then(|id| self.place_of(id))
@@ -1156,7 +1244,7 @@ impl Sheet {
         if pages.is_empty() {
             pages.push(Page::new(1, first_name()));
         }
-        let mut s = Self { pages, here: 0, undo: Vec::new(), redo: Vec::new(), depth: 0, revision: 0, taken: 0 };
+        let mut s = Self { pages, here: 0, undo: Vec::new(), redo: Vec::new(), depth: 0, revision: 0, counted: 0, taken: 0 };
         s.recalc_all();
         s
     }
@@ -1343,6 +1431,7 @@ impl Sheet {
     /// Обход в глубину без рекурсии. Вычислитель сам запрашивает недостающую ячейку: так мы учитываем
     /// и адреса, известные только при вычислении, и то, какая ветвь IF действительно понадобилась.
     fn calc(&mut self, which: &[usize]) {
+        self.counted += 1;
         let names = self.pages.iter().enumerate().map(|(i, p)| (p.name.to_lowercase(), i)).collect();
         let mut board = Board::new(self.pages.len(), names, Moment::now());
         let mut formulas = Vec::new();

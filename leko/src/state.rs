@@ -14,6 +14,7 @@ use shelf::commands::{self, Lit};
 use shelf::find::{Finder, Found, Memo, Query};
 use shelf::{Notice, Shell, tr};
 
+use crate::chart_view::Graphs;
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
 use crate::lines::{Axis, Lines, Op, reline};
@@ -47,6 +48,8 @@ pub struct Book {
     pub rows: usize,
     /// Каким чтением собрана книга, см. [`GRADE`].
     pub grade: u32,
+    /// Читала ли эта версия диаграммы: их отсутствие иначе нельзя считать удалением.
+    pub charted: bool,
     /// Книга прочитана версией, которая знает не только доллары. У старых документов суммы в других
     /// валютах записаны обычными числами, а в файле знак есть.
     pub currencies: bool,
@@ -54,6 +57,8 @@ pub struct Book {
     pub loose: bool,
     /// Своя у каждой прочитанной книги: по ней видно, что под редактором уже другая.
     pub mark: u64,
+    /// Цвета рядов из темы файла: новые диаграммы берут их же.
+    pub accents: [u32; 6],
     /// Что изменил помощник.
     pub lit: Lit<(PageId, Pos)>,
 }
@@ -68,7 +73,7 @@ impl Book {
     pub fn new(sheet: Sheet) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let mark = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self { mark, sheet, whole: true, rows: ROWS, grade: GRADE, currencies: true, loose: false, lit: Lit::default() }
+        Self { mark, sheet, whole: true, rows: ROWS, grade: GRADE, charted: true, currencies: true, loose: false, accents: crate::charts::spec::ACCENTS, lit: Lit::default() }
     }
 
     /// Ширина столбцов открытого листа.
@@ -121,6 +126,7 @@ pub enum Menu {
     Lines,
     Cells,
     Data,
+    Chart,
     More,
 }
 
@@ -188,6 +194,8 @@ pub struct Editor {
     pub scroll: Rc<Cell<ScrollPos>>,
     /// Столбцы, которые сейчас нарисованы: видимые и немного по бокам.
     pub window: std::ops::Range<usize>,
+    /// Выбранная диаграмма и готовые рисунки видимых.
+    pub graphs: Graphs,
     /// Что скопировано изнутри приложения: по нему вставка сдвигает формулы.
     copied: Option<Copied>,
     /// Лист, к которому относятся выделение и прокрутка.
@@ -221,6 +229,7 @@ impl Default for Editor {
             scroll: Rc::default(),
             // Пока окно не сказало свою ширину: столько хватит самому широкому.
             window: 0..40,
+            graphs: Graphs::default(),
             copied: None,
             shown: 0,
             spots: HashMap::new(),
@@ -532,6 +541,7 @@ impl Desk<'_> {
     }
 
     pub fn select(&mut self, anchor: Pos, head: Pos, tx: &mut Tx) {
+        self.graphs.leave();
         self.commit(tx);
         self.anchor = anchor;
         self.head = head;
@@ -694,6 +704,7 @@ impl Desk<'_> {
     fn arrive(&mut self, tx: &mut Tx) {
         let id = self.sheet().here_id();
         self.shown = id;
+        self.graphs.leave();
         let spot = self.spots.get(&id).copied().unwrap_or_default();
         (self.anchor, self.head) = (spot.anchor, spot.head);
         self.filling = None;
@@ -820,6 +831,7 @@ impl Desk<'_> {
 
     /// Правая кнопка: щелчок мимо выделения сначала переносит его.
     pub fn aim(&mut self, lo: Pos, hi: Pos, tx: &mut Tx) {
+        self.graphs.leave();
         let r = self.selection();
         if r.contains(lo) && r.contains(hi) {
             self.commit(tx);
@@ -990,6 +1002,9 @@ impl Desk<'_> {
     fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let shift = ev.mods.shift;
         let page = ((self.scroll.get().viewport[1] - HEADER) / ROW).max(2.0) as isize - 1;
+        if self.chart_key(ev) {
+            return true;
+        }
         match &ev.key {
             Key::Command('z') if shift => return self.travel(Sheet::redo, tx),
             Key::Command('z') => return self.travel(Sheet::undo, tx),
@@ -1075,6 +1090,7 @@ impl Desk<'_> {
         let to = g.row_at(g.row_y(row) + d.y);
         if d.phase == Phase::Down {
             self.commit(tx);
+            self.graphs.leave();
             let from = if d.press_mods().shift { self.anchor.row } else { row };
             self.anchor = Pos::new(from, 0);
         }
@@ -1088,6 +1104,7 @@ impl Desk<'_> {
         let to = self.book.col_at(self.book.col_x(col) + d.x);
         if d.phase == Phase::Down {
             self.commit(tx);
+            self.graphs.leave();
             let from = if d.press_mods().shift { self.anchor.col } else { col };
             self.anchor = Pos::new(0, from);
         }

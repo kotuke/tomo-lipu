@@ -6,6 +6,7 @@ use rune::rune_json::{Value as Json, json};
 use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, escape};
 use shelf::tr;
 
+use crate::charts::{Chart, other};
 use crate::format::Format;
 use crate::formula::{COLS, CalcError, Pos, ROWS, Range, Value, sheet_ref};
 use crate::layout::{Layout, ROW};
@@ -37,23 +38,25 @@ pub struct Grid {
     cells: BTreeMap<Pos, Known>,
     /// Вид листа. `None`, если прежняя версия его не читала.
     look: Option<Layout>,
+    // Состояние связи передаётся между потоками, в отличие от рисунков редактора.
+    charts: Vec<Json>,
 }
 
 // --- Ответ Google -------------------------------------------------------------------------------
 
-fn at<'a>(v: &'a Json, path: &[&str]) -> Option<&'a Json> {
+pub(crate) fn at<'a>(v: &'a Json, path: &[&str]) -> Option<&'a Json> {
     path.iter().try_fold(v, |v, key| v.get(key))
 }
 
-fn list<'a>(v: &'a Json, key: &str) -> impl Iterator<Item = &'a Json> {
+pub(crate) fn list<'a>(v: &'a Json, key: &str) -> impl Iterator<Item = &'a Json> {
     v.get(key).and_then(Json::as_array).into_iter().flatten()
 }
 
-fn number(v: &Json, path: &[&str]) -> usize {
+pub(crate) fn number(v: &Json, path: &[&str]) -> usize {
     at(v, path).and_then(Json::as_f64).unwrap_or(0.0) as usize
 }
 
-fn string(v: &Json, path: &[&str]) -> String {
+pub(crate) fn string(v: &Json, path: &[&str]) -> String {
     at(v, path).and_then(Json::as_str).unwrap_or_default().to_owned()
 }
 
@@ -89,7 +92,7 @@ fn write_format(f: Format) -> Option<Json> {
     }
 }
 
-fn read_color(v: Option<&Json>) -> Option<u32> {
+pub(crate) fn read_color(v: Option<&Json>) -> Option<u32> {
     let v = v?;
     if let Some(name) = v.get("themeColor").and_then(Json::as_str) {
         // Цвета темы, с которой Google создаёт таблицы.
@@ -395,7 +398,7 @@ fn read_grid(sheet: &Json) -> Grid {
     }
     let size = |key: &str| number(sheet, &["properties", "gridProperties", key]);
     let look = Some(read_look(sheet));
-    Grid { rows: size("rowCount"), cols: size("columnCount"), widths, cells, look }
+    Grid { rows: size("rowCount"), cols: size("columnCount"), widths, cells, look, charts: Vec::new() }
 }
 
 // --- Запросы ------------------------------------------------------------------------------------
@@ -437,11 +440,11 @@ fn fetch(api: &Api, file: &str, sheets: &[(i64, usize, usize)]) -> Result<Json, 
 /// Свойства листов без ячеек.
 fn outline(api: &Api, file: &str) -> Result<Json, ApiError> {
     let mask = "properties.title,sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)),\
-                charts.chartId)";
+                charts(chartId,spec,position))";
     api.get(&format!("{}?fields={}", book_url(api, file), escape(mask)))
 }
 
-fn sheet_id(sheet: &Json) -> i64 {
+pub(crate) fn sheet_id(sheet: &Json) -> i64 {
     // Ноль Google может не прислать вовсе: это значение по умолчанию.
     at(sheet, &["properties", "sheetId"]).and_then(Json::as_f64).unwrap_or(0.0) as i64
 }
@@ -460,9 +463,6 @@ fn notes(sheet: &Json) -> Vec<String> {
     let mut out = Vec::new();
     if rows > ROWS || cols > COLS {
         out.push(tr!("Only columns A–ZZ and the first 10,000 rows are shown. The rest stays in Google.").into());
-    }
-    if list(sheet, "charts").next().is_some() {
-        out.push(tr!("Charts aren’t shown here. They stay in Google.").into());
     }
     out
 }
@@ -690,7 +690,7 @@ impl Grid {
 
     /// Новый лист.
     fn blank() -> Self {
-        Self { rows: SIZE.0, cols: SIZE.1, widths: vec![WIDTH; COLS], cells: BTreeMap::new(), look: Some(Layout::default()) }
+        Self { rows: SIZE.0, cols: SIZE.1, widths: vec![WIDTH; COLS], cells: BTreeMap::new(), charts: Vec::new(), look: Some(Layout::default()) }
     }
 
     fn given(&self) -> HashMap<Pos, Given> {
@@ -738,7 +738,7 @@ impl Grid {
         let last = self.widths.iter().rposition(|w| *w != WIDTH).map_or(0, |i| i + 1);
         let widths: Vec<Json> = self.widths[..last].iter().map(|w| i64::from(*w).into()).collect();
         let look = self.look.as_ref().map_or(Json::Null, |l| save_layout(l).unwrap_or(json!({})));
-        json!({ "serials":true,"rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells, "look": look })
+        json!({ "serials": true, "rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells, "look": look, "charts": self.charts.clone() })
     }
 
     fn load(v: &Json) -> Option<Self> {
@@ -788,12 +788,13 @@ impl Grid {
         // Прежние версии знали меньше столбцов.
         let mut widths = widths.filter(|w| w.len() <= COLS)?;
         widths.resize(COLS, WIDTH);
-        Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells, look })
+        Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells, look, charts: list(v,"charts").cloned().collect() })
     }
 
     fn page(&self, id: PageId, name: &str) -> Page {
         let mut page = Page::new(id, name);
         let cells = self.cells.iter().filter(|(_, c)| c.entry != Entry::Empty || c.style != Style::default());
+        page.charts = self.charts.iter().filter_map(Chart::load).collect();
         page.fill(cells.map(|(p, c)| (*p, c.entry.input(c.style.format), c.style)));
         page.widths = std::array::from_fn(|c| self.width(c));
         page.layout = self.look.clone().unwrap_or_default();
@@ -946,6 +947,14 @@ impl Grid {
             } }));
         }
         requests.extend(dressing.after);
+        for v in &mut after.charts {
+            let Some(old) = Chart::load(v) else { continue };
+            if let Some(c) = page.charts.iter().find(|c| c.key == old.key)
+                && !c.place.is_near(&old.place) && let Some(request) = other::position(c, id) {
+                requests.push(request);
+                *v = c.save();
+            }
+        }
         (requests, after)
     }
 }
@@ -1163,6 +1172,7 @@ impl Cloud<Book> for Grids {
         }
         for l in added {
             if let Some(at) = sheet.place_of(page_id(l.id)) {
+                sheet.adopt_charts(at, l.grid.charts.iter().filter_map(Chart::load).collect());
                 let empty = Grid { cells: BTreeMap::new(), widths: vec![WIDTH; COLS], ..l.grid.clone() };
                 let patches = empty.news(&l.grid, sheet, at, Some(Side::Google), &mut Vec::new());
                 sheet.on(at, |s| {
@@ -1174,9 +1184,14 @@ impl Cloud<Book> for Grids {
         }
         for (ours, theirs, patches) in news {
             if let Some(at) = sheet.place_of(page_id(theirs.id)) {
+                if ours.grid.charts != theirs.grid.charts || !body.charted {
+                    let charts = theirs.grid.charts.iter().filter_map(Chart::load).collect();
+                    sheet.adopt_charts(at, charts);
+                }
                 sheet.on(at, |s| ours.grid.accept(&theirs.grid, &patches, s));
             }
         }
+        body.charted = true;
         Ok(())
     }
 
@@ -1271,7 +1286,9 @@ fn read_all(api: &Api, file: &str) -> Result<(String, Grids, Vec<String>), ApiEr
     let full = fetch(api, file, &sizes)?;
     let leaf = |s: &&Json| {
         let id = sheet_id(s);
-        Some(Leaf { id, title: string(s, &["properties", "title"]), grid: read_grid(find(&full, id)?) })
+        let mut grid = read_grid(find(&full, id)?);
+        grid.charts = list(s, "charts").filter_map(|c| other::google(c, &sheets)).map(|c| c.save()).collect();
+        Some(Leaf { id, title: string(s, &["properties", "title"]), grid })
     };
     let mut seen = Vec::new();
     for n in sheets.iter().flat_map(|s| notes(s)) {
@@ -1346,6 +1363,37 @@ mod tests {
     fn cells(b: &Book) -> Vec<(Pos, Entry, Style)> {
         let all = b.sheet.cells().map(|(p, _, st)| (p, b.sheet.entry(p), Style { alert: None, ..st }));
         all.filter(|(_, e, st)| *e != Entry::Empty || *st != Style::default()).collect()
+    }
+
+    #[test]
+    fn embedded_charts_read_live_cells_and_move_in_google() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            g.fill_with_samples();
+            let t = &mut g.sheets.get_mut("budget").unwrap().tabs[0];
+            let range = |col: i64, start: i64| json!({"sourceRange":{"sources":[{"sheetId":t.id,"startRowIndex":start,"endRowIndex":4,"startColumnIndex":col,"endColumnIndex":col+1}]}});
+            let pos = json!({"overlayPosition":{"anchorCell":{"sheetId":t.id,"columnIndex":3},"widthPixels":450,"heightPixels":280}});
+            t.charts.push(json!({"chartId":12,"position":pos.clone(),"spec":{"title":"Costs","basicChart":{"chartType":"COLUMN","headerCount":1,"domains":[{"domain":range(0,0)}],"series":[{"series":range(1,0)}]}}}));
+            t.charts.push(json!({"chartId":15,"position":pos,"spec":{"pieChart":{"domain":range(0,1),"series":range(1,1)}}}));
+        });
+        let mut sync = Sync::open(google.port,"budget");
+        let sheet = &mut sync.book.sheet;
+        let mut charts = sheet.charts().to_vec();
+        assert_eq!(charts.len(),2);
+        sheet.set(p("B2"),"123");
+        for c in &charts {
+            let d = crate::charts::Data::of(c,sheet);
+            assert_eq!(d.plots[0][0].vals.nums[0],Some(123.));
+            assert_eq!(d.plots[0][0].cats.texts[0],"Rent");
+        }
+        charts[0].place.from.at = p("G8");
+        sheet.set_charts(charts);
+        assert_eq!(sync.push(),2);
+        let other = Sync::open(google.port,"budget");
+        assert_eq!(other.book.sheet.charts()[0].place.from.at,p("G8"));
+        assert!(sync.book.sheet.undo());
+        sync.round();
+        assert_eq!(Sync::open(google.port,"budget").book.sheet.charts()[0].place.from.at,p("D1"));
     }
 
     #[test]
