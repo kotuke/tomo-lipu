@@ -9,10 +9,11 @@ use std::rc::Rc;
 use rune::{Key, KeyEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 use shelf::ui::{EDIT_MARK, LINK_FIELD};
 use shelf::words::link_url;
+use shelf::encoding::Encoding;
 use shelf::{Notice, Shell, commands, tr};
 
 use crate::edit::{self, Kind};
-use crate::note::Note;
+use crate::note::{Note, Plain};
 use crate::scan::{Scan, Style, front_matter};
 use crate::table::{self, Change, Press, Table};
 
@@ -25,6 +26,8 @@ pub enum Menu {
     Style,
     Link,
     More,
+    /// Кодировка простого текста.
+    Encoding,
 }
 
 /// Виды строк в меню.
@@ -130,6 +133,15 @@ impl<'a> Sight<'a> {
     /// Таблицы, которые видны сеткой.
     pub fn tables(&self) -> Vec<Table> {
         table::shown_tables(&self.scan(), &self.edit().text).into_iter().cloned().collect()
+    }
+
+    pub fn plain(&self) -> Option<Plain> {
+        self.note.plain
+    }
+
+    /// Показана страница для чтения. У простого текста её нет.
+    pub fn is_reading(&self) -> bool {
+        self.editor.reading && self.note.plain.is_none()
     }
 
     pub fn has(&self, style: Style) -> bool {
@@ -243,9 +255,25 @@ impl Desk<'_> {
         // Пустую заметку читать незачем: в ней сразу пишут.
         let empty = self.edit().text.is_empty();
         self.reading &= !empty;
-        if !self.reading {
+        if !self.reading || self.note.plain.is_some() {
             tx.focus(EDITOR, false);
         }
+    }
+
+    /// Читает файл в другой кодировке. `false`, если текст в ней не получается.
+    pub fn reread(&mut self, encoding: Encoding, tx: &mut Tx) -> bool {
+        self.menu = None;
+        tx.focus(EDITOR, false);
+        self.note.reread(encoding)
+    }
+
+    /// Дальше файл сохраняется в UTF-8.
+    pub fn modernize(&mut self, tx: &mut Tx) {
+        self.menu = None;
+        if let Some(p) = &mut self.note.plain {
+            p.encoding = Encoding::Utf8;
+        }
+        tx.focus(EDITOR, false);
     }
 
     /// Меняет текст кнопкой или пунктом меню и возвращает курсор в заметку.
@@ -301,6 +329,9 @@ impl Desk<'_> {
     }
 
     pub fn toggle_reading(&mut self, tx: &mut Tx) {
+        if self.note.plain.is_some() {
+            return;
+        }
         self.menu = None;
         self.store_cell();
         self.edit_mut().finish_composition();
@@ -313,6 +344,13 @@ impl Desk<'_> {
         // Enter и Tab во время ввода иероглифов принадлежат списку вариантов.
         if self.edit().is_composing() {
             return false;
+        }
+        if self.note.plain.is_some() {
+            let tab = ev.key == Key::Tab && !ev.mods.shift;
+            if tab {
+                self.edit_mut().insert("\t");
+            }
+            return tab;
         }
         let press = match &ev.key {
             Key::Backspace => Some(Press::Back),

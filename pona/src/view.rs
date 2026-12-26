@@ -3,9 +3,10 @@
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, Cx, El, Icon, LineFill, Span, Tx, col, el, row, text, text_input};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
-use shelf::ui::{self, dropdown, font, gap, ink, muted, white};
+use shelf::ui::{self, GRAPHITE, dropdown, font, gap, ink, muted, tone, white};
 use shelf::words::{counts, grouped};
-use shelf::{commands, icons as ic, tr};
+use shelf::encoding::Encoding;
+use shelf::{Notice, commands, icons as ic, tr};
 
 use crate::edit::{self, Kind};
 use crate::scan::{Look, Scan, Style};
@@ -22,14 +23,16 @@ const SIZE: f32 = 15.0;
 const MONO: f32 = 13.0;
 
 shelf::palette! {
-    desk = Color::srgb(0xF2F0F8);
-    accent = Color::srgb(0x7B5CD0);
-    heading = Color::srgb(0x4A3585);
-    sign = Color::srgb(0xA79FBD);
-    code_bg = Color::srgb(0xF6F4FB);
-    chip = Color::srgb(0xEFEBF9);
-    bar = Color::srgb(0xC4B5EE);
-    rule = Color::srgb(0xE3DDF2);
+    desk = tone(0xF2F0F8, 0xF1F1F3);
+    accent = tone(0x7B5CD0, GRAPHITE);
+    heading = tone(0x4A3585, 0x1D1D1F);
+    sign = tone(0xA79FBD, 0xA1A1A8);
+    code_bg = tone(0xF6F4FB, 0xF5F5F6);
+    chip = tone(0xEFEBF9, 0xEEEEF0);
+    bar = tone(0xC4B5EE, 0xC7C7CC);
+    rule = tone(0xE3DDF2, 0xE2E2E6);
+    /// Ссылку от текста отличает только цвет, поэтому серой ей быть нельзя.
+    link = tone(0x7B5CD0, 0x2F7DE1);
 }
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
@@ -47,7 +50,11 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
     let mut bar = ui::toolbar(s, cx);
     let corner = s.corner();
     let s = s.sight();
-    if !s.reading {
+    if let Some(p) = s.plain() {
+        let old = dropdown("menu-encoding", "Text Encoding", p.encoding.name(), |s: &mut H, _| s.desk().menu = Some(Menu::Encoding));
+        return bar.child(old.preserve_focus_on_press(true)).child(gap()).child(more::<H>()).children(corner);
+    }
+    if !s.is_reading() {
         let kind = s.kind();
         bar = bar
             .child(
@@ -73,10 +80,14 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
             .child(gap())
             .child(tool("menu-link", "Link", &ic::LINK, s.has(Style::Link), |s: &mut H, tx| s.desk().open_link(tx)));
     }
-    bar.child(tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
+    bar.child(more::<H>())
         .child(gap())
         .child(tool("reading", "Reading View", &ic::EYE, s.reading, |s: &mut H, tx| s.desk().toggle_reading(tx)))
         .children(corner)
+}
+
+fn more<H: Host>() -> El {
+    tool("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More))
 }
 
 /// Таблица сеткой. Ячейка правится на месте, строки и столбцы — в меню по правому щелчку.
@@ -179,7 +190,7 @@ fn look(r: std::ops::Range<usize>, look: Look) -> Span {
         Look::Indent => s.mono(),
         Look::Html => s.mono().size(MONO).color(muted()),
         Look::Quote | Look::Strike | Look::Done => s.color(muted()),
-        Look::Link => s.color(accent()),
+        Look::Link => s.color(link()),
         Look::Sign => s.weight(600.0).color(accent()),
         Look::Marker => s.color(sign()),
     }
@@ -197,7 +208,11 @@ fn editor<H: Host>(s: Sight) -> El {
     let lit = commands::lit(s.note);
     // В таблице правку подсвечивают её ячейки: исходный текст там скрыт.
     let edits = lit.iter().filter(|r| !r.is_empty()).map(|r| Span { bg: Some(ui::edited()), ..Span::new(r.start, r.end) });
-    let field = text_input(s.edit(), TextStyle { line_height: SIZE * 1.65, ..font(SIZE, 400.0) })
+    let base = match s.plain() {
+        Some(_) => TextStyle { line_height: MONO * 1.6, ..font(MONO, 400.0).mono() },
+        None => TextStyle { line_height: SIZE * 1.65, ..font(SIZE, 400.0) },
+    };
+    let field = text_input(s.edit(), base)
         .key(EDITOR)
         .w_full()
         .min_h(PAGE_H - 2.0 * PAD)
@@ -209,7 +224,8 @@ fn editor<H: Host>(s: Sight) -> El {
         .replace_ranges(veils.flat_map(|v| v.parts.iter().cloned()))
         .conceal(hidden)
         .line_fills(code.chain(quotes))
-        .spellcheck(true)
+        // В настройках и коде подчёркнутым было бы почти всё.
+        .spellcheck(s.plain().is_none_or(|p| matches!(p.ext, "txt" | "text")))
         .spellcheck_skip(scan.looks.iter().filter(|(_, l)| literal(*l)).map(|(r, _)| r.clone()))
         .spellcheck_skip(scan.inlines.iter().map(|i| i.close.clone()))
         .return_inserts_newline(true)
@@ -236,7 +252,7 @@ fn reader<H: Host>(s: Sight) -> El {
     let style = MarkdownStyle::neutral(false)
         .text(ink())
         .muted(muted())
-        .link(accent())
+        .link(link())
         .body_font(TextStyle { line_height: SIZE * 1.65, ..font(SIZE, 400.0) })
         .heading_font(1, head(28.0, 36.0))
         .heading_font(2, head(19.0, 26.0))
@@ -265,16 +281,18 @@ fn reader<H: Host>(s: Sight) -> El {
 }
 
 fn page<H: Host>(s: Sight) -> El {
+    // Простой текст это чаще настройки и журналы: им нужна ширина, а не поля.
+    let (width, side, top) = if s.plain().is_some() { (1080.0, 32.0, 28.0) } else { (PAGE_W, 76.0, PAD) };
     let sheet = col()
         .w_full()
-        .max_w(PAGE_W)
-        .px(76.0)
-        .py(PAD)
+        .max_w(width)
+        .px(side)
+        .py(top)
         .fill(white())
-        .border(1.0, Color::srgb(0xE4DFF0))
+        .border(1.0, tone(0xE4DFF0, 0xE2E2E6))
         .radius(3.0)
-        .shadow(2.0, 14.0, Color::srgba(0x4A358514))
-        .child(if s.reading { reader::<H>(s) } else { editor::<H>(s) });
+        .shadow(2.0, 14.0, tone(0x4A3585, 0x000000).alpha(0.08))
+        .child(if s.is_reading() { reader::<H>(s) } else { editor::<H>(s) });
     let desk = col()
         .key(PAGE)
         .w_full()
@@ -287,7 +305,11 @@ fn page<H: Host>(s: Sight) -> El {
 
 /// Считает слова без знаков разметки.
 fn stats(s: Sight) -> El {
-    let picked = if s.reading { "" } else { s.edit().selected() };
+    if s.plain().is_some() {
+        let text = if s.edit().selected().is_empty() { &s.edit().text } else { s.edit().selected() };
+        return ui::pill([("Lines", grouped(text.split('\n').count())), ("Characters", grouped(text.chars().count()))]);
+    }
+    let picked = if s.is_reading() { "" } else { s.edit().selected() };
     let (words, chars, minutes) =
         if picked.is_empty() { counts(&s.scan().plain) } else { counts(&Scan::new(picked).plain) };
     let read = tr!("{} min", if words == 0 { 0 } else { minutes });
@@ -310,6 +332,22 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             }
             list = list.child(ui::menu_item(theme, "Code", sight.in_code(), None, |s: &mut H, tx| s.desk().code_block(tx)));
             "menu-style"
+        }
+        Menu::Encoding => {
+            let now = sight.plain()?.encoding;
+            for e in Encoding::OLD.into_iter().filter(|_| now.is_old()) {
+                list = list.child(ui::menu_item(theme, e.name(), e == now, None, move |s: &mut H, tx| {
+                    if !s.desk().reread(e, tx) {
+                        let line = tr!("The text has been edited since, or the file is damaged.").into();
+                        s.library_mut().notice = Some(Notice { title: tr!("Can’t read the file in this encoding").into(), lines: vec![line] });
+                    }
+                }));
+            }
+            if now.is_old() {
+                list = list.child(ui::menu_line());
+            }
+            list = list.child(ui::menu_item(theme, "Convert to UTF-8", now == Encoding::Utf8, None, |s: &mut H, tx| s.desk().modernize(tx)));
+            "menu-encoding"
         }
         Menu::Link => {
             return Some(ui::link_popover(
@@ -337,8 +375,10 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             ];
             let [export, rest @ ..] = files;
             let files = [export].into_iter().chain(s.cloud_items()).chain(rest);
-            for (name, f) in edits.into_iter().filter(|_| !sight.reading).chain(files) {
-                if name == "Export…" && !sight.reading {
+            // Вставлять в простой текст нечего.
+            let edits = edits.into_iter().take(if sight.plain().is_some() { 2 } else { 5 });
+            for (name, f) in edits.filter(|_| !sight.is_reading()).chain(files) {
+                if name == "Export…" && !sight.is_reading() {
                     list = list.child(ui::menu_line());
                 }
                 list = list.child(ui::menu_item(theme, name, false, None, f));

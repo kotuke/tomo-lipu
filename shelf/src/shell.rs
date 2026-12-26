@@ -11,11 +11,11 @@ use rune::{
 
 use crate::google::{Cloud, Side, Wish, wake_with};
 use crate::icloud::{Arrival, Spot};
-use crate::library::{Body, Doc, Library, Notice, last_placement, library_folder};
+use crate::library::{Body, Doc, Kind, Library, Notice, last_placement, library_folder};
 use crate::lang::{self, is_russian, t};
 use crate::ooxml;
 use crate::tr;
-use crate::ui::{TITLE_FIELD, TITLEBAR, Theme};
+use crate::ui::{TITLE_FIELD, TITLEBAR, Theme, go_plain};
 
 /// Первое поле окошка «Connect to a Server».
 pub(crate) const SERVER_FIELD: &str = "server-address";
@@ -130,7 +130,7 @@ pub trait Shell: Sized + 'static {
         if let [_] = Self::Body::KINDS {
             return self.new_doc_of(0, tx);
         }
-        let menu = Self::Body::KINDS.iter().enumerate().fold(PopupMenu::new(), |m, (i, k)| m.item(PopupItem::new(i.to_string(), t(k.new_doc))));
+        let menu = made::<Self>().fold(PopupMenu::new(), |m, (i, k)| m.item(PopupItem::new(i.to_string(), t(k.new_doc))));
         tx.popup_menu(menu, "new-doc", |s: &mut Self, picked, tx| {
             if let Some(kind) = picked.and_then(|p| p.parse().ok()) {
                 s.new_doc_of(kind, tx);
@@ -288,13 +288,14 @@ pub trait Shell: Sized + 'static {
         let lib = self.library();
         let Some(doc) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
         let kind = &Self::Body::KINDS[doc.kind()];
+        let (ext, format) = doc.format();
         let mut options = FileDialogOptions {
             title: tr!("Export").into(),
-            file_name: Some(format!("{}.{}", file_name(&doc.title), kind.ext)),
+            file_name: Some(format!("{}.{}", file_name(&doc.title), ext)),
             confirm_label: Some(tr!("Export").into()),
             ..Default::default()
         }
-        .filter(t(kind.format), &[kind.ext]);
+        .filter(t(format), &[ext]);
         for (ext, name) in kind.copies {
             options = options.filter(*name, &[*ext]);
         }
@@ -412,10 +413,11 @@ pub trait Shell: Sized + 'static {
 
     /// Меню папки в дереве: новый документ сразу в ней.
     fn folder_menu(&mut self, folder: &str, at: PointerPress, tx: &mut Tx) {
-        let kinds = Self::Body::KINDS;
-        let one = [Self::NEW_DOC];
-        let names: Vec<_> = if kinds.len() == 1 { one.to_vec() } else { kinds.iter().map(|k| k.new_doc).collect() };
-        let menu = names.iter().enumerate().fold(PopupMenu::new(), |m, (i, name)| m.item(PopupItem::new(i.to_string(), t(name))));
+        let menu = if Self::Body::KINDS.len() == 1 {
+            PopupMenu::new().item(PopupItem::new("0", t(Self::NEW_DOC)))
+        } else {
+            made::<Self>().fold(PopupMenu::new(), |m, (i, k)| m.item(PopupItem::new(i.to_string(), t(k.new_doc))))
+        };
         let folder = folder.to_owned();
         tx.popup_menu(menu, at, move |s: &mut Self, picked, tx| {
             let Some(kind) = picked.and_then(|p| p.parse().ok()) else { return };
@@ -732,6 +734,11 @@ const FAREWELL: f64 = 4.0;
 const PRIVACY: &str = "https://kotuke.ru/tomo-lipu/en/privacy/";
 const PRIVACY_RU: &str = "https://kotuke.ru/tomo-lipu/privacy/";
 
+/// Виды документов, которые создаёт само приложение, и их номера. Они стоят раньше остальных.
+fn made<S: Shell>() -> impl Iterator<Item = (usize, &'static Kind)> {
+    S::Body::KINDS.iter().enumerate().filter(|(_, k)| !k.new_doc.is_empty())
+}
+
 fn product<S: Shell>() -> &'static str {
     let name = <S::Body as Body>::Cloud::PRODUCT;
     if name.is_empty() { name } else { t(name) }
@@ -778,6 +785,9 @@ pub fn window<S: Shell>(
     init: fn() -> S,
     view: fn(&S, &mut Cx<S>) -> El,
 ) -> App<S> {
+    if S::Body::KINDS.len() > 1 {
+        go_plain();
+    }
     let app = App::new(AppSpec::<S> {
         on_key: Some(|s, ev, tx| !cfg!(target_os = "macos") && s.shortcut(ev, tx) || s.key(ev, tx)),
         poll: Some(S::poll),
@@ -811,7 +821,7 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
         // Пункт меню принимает только функцию, поэтому номер вида в ней постоянный.
         let make: [fn(&mut S, &mut Tx); 4] =
             [|s, tx| s.new_doc_of(0, tx), |s, tx| s.new_doc_of(1, tx), |s, tx| s.new_doc_of(2, tx), |s, tx| s.new_doc_of(3, tx)];
-        for (i, (k, f)) in S::Body::KINDS.iter().zip(make).enumerate() {
+        for ((i, k), f) in made::<S>().zip(make) {
             let item = file(k.new_doc, &format!("new-doc-{i}"), f);
             items.push(if i == 0 { item.key_equivalent(key("mod+n")) } else { item });
         }

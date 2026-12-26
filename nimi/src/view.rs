@@ -2,7 +2,7 @@
 
 use rune::tok::TextStyle;
 use rune::{Block, Color, Cx, El, Icon, Mark, RichStyle, Span, Tx, col, el, text_input};
-use shelf::ui::{self, dropdown, font, gap, ink, muted, swatch_button, white};
+use shelf::ui::{self, GRAPHITE, dropdown, font, gap, ink, muted, swatch_button, tone, white};
 use shelf::words::{counts, grouped};
 use shelf::{commands, icons as ic, tr};
 
@@ -16,9 +16,9 @@ const PAGE_H: f32 = PAGE_W * 11.0 / 8.5;
 const SIZE: f32 = 15.0;
 
 shelf::palette! {
-    desk = Color::srgb(0xEEF3F9);
-    accent = Color::srgb(0x2F7DE1);
-    heading = Color::srgb(0x1F4E8C);
+    desk = tone(0xEEF3F9, 0xF1F1F3);
+    accent = tone(0x2F7DE1, GRAPHITE);
+    heading = tone(0x1F4E8C, 0x1D1D1F);
 }
 
 const COLORS: [(&str, Option<u32>); 6] = [
@@ -117,10 +117,11 @@ fn edits(s: Sight<'_>) -> impl Iterator<Item = Span> {
 
 fn page<H: Host>(s: Sight) -> El {
     let rich = RichStyle {
-        code_bg: Color::srgb(0xEAF1FA),
-        code_block_bg: Color::srgb(0xF1F6FC),
-        link: accent(),
-        quote_bar: Color::srgb(0x9CC4F2),
+        code_bg: tone(0xEAF1FA, 0xEEEEF0),
+        code_block_bg: tone(0xF1F6FC, 0xF5F5F6),
+        // Ссылку от текста отличает только цвет, поэтому серой ей быть нельзя.
+        link: Color::srgb(0x2F7DE1),
+        quote_bar: tone(0x9CC4F2, 0xC7C7CC),
         marker: Some(accent()),
         ..RichStyle::default()
     };
@@ -132,7 +133,7 @@ fn page<H: Host>(s: Sight) -> El {
         .placeholder(tr!("Start writing…"), muted())
         .caret(accent(), accent().alpha(0.22))
         .rich_style(rich)
-        .pill_colors(Color::srgb(0xE1EEFC), Some(Color::srgb(0x1F5FB8)))
+        .pill_colors(tone(0xE1EEFC, 0xE7E7EA), Some(tone(0x1F5FB8, 0x1D1D1F)))
         .spans(headings(s).chain(underlines(s)).chain(edits(s)).collect::<Vec<_>>())
         .spellcheck(true)
         .indent_with_tab(true)
@@ -145,9 +146,9 @@ fn page<H: Host>(s: Sight) -> El {
         .px(76.0)
         .py(72.0)
         .fill(white())
-        .border(1.0, Color::srgb(0xDFE7F0))
+        .border(1.0, tone(0xDFE7F0, 0xE2E2E6))
         .radius(3.0)
-        .shadow(2.0, 14.0, Color::srgba(0x1F4E8C14))
+        .shadow(2.0, 14.0, tone(0x1F4E8C, 0x000000).alpha(0.08))
         .child(editor);
     let desk = col()
         .key(PAGE)

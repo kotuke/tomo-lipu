@@ -44,7 +44,7 @@ pub struct Kind {
     pub format: &'static str,
     pub copies: &'static [(&'static str, &'static str)],
     pub foreign: Option<Foreign>,
-    /// Пункт меню, который создаёт такой документ.
+    /// Пункт меню, который создаёт такой документ. Пусто, если такие файлы только открываем.
     pub new_doc: &'static str,
     /// Значок и его цвет. Нужен, когда в одном списке лежат документы разных видов.
     pub icon: Option<(&'static Icon, u32)>,
@@ -118,6 +118,11 @@ pub trait Body: Default + 'static {
     /// Номер вида в [`Body::KINDS`].
     fn kind(&self) -> usize {
         0
+    }
+    /// Расширение и название формата, под которыми сохраняется этот документ.
+    fn format(&self) -> (&'static str, &'static str) {
+        let k = &Self::KINDS[self.kind()];
+        (k.ext, k.format)
     }
     fn blank(_kind: usize) -> Self {
         Self::default()

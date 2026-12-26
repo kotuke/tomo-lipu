@@ -4,6 +4,7 @@ pub mod browser;
 pub mod commands;
 pub mod dates;
 pub mod diff;
+pub mod encoding;
 pub mod google;
 mod icloud;
 pub mod icons;

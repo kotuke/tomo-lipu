@@ -1,6 +1,6 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
-use shelf::ui::{self, dropdown, font, gap, hairline, ink, muted, red, swatch_button, white};
+use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
 use shelf::{commands, icons as ic, tr};
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, Cx, El, Icon, KeyEvent, Tx, col, el, row, text, text_input};
@@ -14,10 +14,10 @@ type Action<H> = fn(&mut H, &mut Tx);
 
 shelf::palette! {
     grid_line = Color::srgb(0xEDEDF0);
-    head_on = Color::srgb(0xE4F1E7);
+    head_on = tone(0xE4F1E7, 0xE7E7EA);
     head = Color::srgb(0xFBFBFC);
-    accent = Color::srgb(0x3F9B56);
-    tint = Color::srgba(0x3F9B561A);
+    accent = tone(0x3F9B56, GRAPHITE);
+    tint = accent().alpha(0.1);
 }
 
 /// Цвета меню «текст» и «заливка»; `None` возвращает оформление по умолчанию.
@@ -217,7 +217,7 @@ fn header<H: Host>(s: Sight, width: f32) -> El {
 fn header_text(t: String, on: bool) -> El {
     text(t)
         .font(font(11.0, if on { 600.0 } else { 400.0 }).features("'tnum' 1"))
-        .color(if on { Color::srgb(0x2F7A44) } else { muted() })
+        .color(if on { tone(0x2F7A44, 0x1D1D1F) } else { muted() })
 }
 
 fn row_number<H: Host>(s: &H, r: usize) -> El {
