@@ -89,6 +89,7 @@ Documents with headings, lists, quotes, links, colors and tables. Pick a font an
 size for a selection or the current paragraph. Type a size in points or choose one
 from the list. A missing font keeps its name and uses a substitute on screen.
 Align paragraphs left, center, right or justified (`⌘⇧L`, `⌘⇧E`, `⌘⇧R`, `⌘⇧J`).
+In a narrow window, use **More** for text formatting and alignment.
 A word count and the reading time are always in view.
 
 The table button inserts a 3 × 3 table. Inside a cell, the same button lets you add,
