@@ -90,6 +90,7 @@ from dollars to rubles and yen.
 A workbook has as many sheets as you need, with tabs below the grid, and formulas
 reach across them: `=SUM(Budget!B2:B9)`. Type `=` and click a cell on any sheet to
 put its address in. Rename a sheet, and the formulas follow.
+`⌃Page Up` and `⌃Page Down` move between sheets.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
 cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 26 columns. Leko says so when a file has more.
