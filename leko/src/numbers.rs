@@ -20,6 +20,7 @@ use iwork::{CellValue, Document, Package, Refusal, TableInfo, TextLook};
 
 use super::patch::{content_of, look, near, positions, same_content};
 use super::*;
+use crate::lines::{Axis, Op};
 use crate::sheet::Entry;
 
 /// Дней от 1 января 1970 года до 1 января 2001 года, с которого считает Numbers.
@@ -334,7 +335,17 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         return Err(tr!("Sheets of a Numbers file can only be added, renamed, moved or removed in Numbers.").into());
     }
     let before = problems(&file.doc);
-    // Сначала недостающие строки: оформление они берут у таблицы, и дальше сверяемся уже с ним.
+    let mut moved = false;
+    for (i, page) in now.sheet.pages().iter().enumerate() {
+        for op in page.ops() {
+            moved |= lines(&mut file.doc, &file.tables[i], op)?;
+        }
+    }
+    if moved {
+        file = Opened::new(&saved(&file.doc)?)?;
+        was = file.read(&mut Losses::default());
+    }
+    // Потом недостающие строки: оформление они берут у таблицы, и дальше сверяемся уже с ним.
     let mut grown = false;
     for (i, page) in now.sheet.pages().iter().enumerate() {
         let old = &was.pages()[i];
@@ -356,6 +367,53 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         return Err(tr!("This change would damage the Numbers file: {}", new));
     }
     saved(&file.doc)
+}
+
+/// Вставляет или удаляет строки и столбцы. За краем таблицы двигать нечего.
+fn lines(doc: &mut Document, t: &TableInfo, op: Op) -> Result<bool, String> {
+    let size = if op.axis == Axis::Rows { t.rows } else { t.columns };
+    if op.at >= size {
+        return Ok(false);
+    }
+    let count = if op.insert { op.count } else { op.count.min(size - op.at) };
+    for _ in 0..count {
+        let mut table = doc.table_mut(t.identifier).map_err(broken)?;
+        let done = match (op.axis, op.insert) {
+            (Axis::Rows, true) => table.insert_row(op.at),
+            (Axis::Rows, false) => table.delete_row(op.at),
+            (Axis::Cols, true) => table.insert_column(op.at),
+            (Axis::Cols, false) => table.delete_column(op.at),
+        };
+        // Крейт отказывается, когда на эти места смотрят формулы, фильтры или объединения.
+        done.map_err(|_| match op.axis {
+            Axis::Rows => tr!("Rows of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.").to_owned(),
+            Axis::Cols => tr!("Columns of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.").to_owned(),
+        })?;
+    }
+    if !op.insert {
+        release_styles(doc, t.identifier.get())?;
+    }
+    Ok(count > 0)
+}
+
+/// Крейт, удаляя строку, забывает отпустить оформление её пустых ячеек, и счёт в списке стилей врёт.
+fn release_styles(doc: &mut Document, table: u64) -> Result<(), String> {
+    let Some(t) = doc.tables().into_iter().find(|t| t.identifier.get() == table) else { return Err(broken("table")) };
+    let mut used: HashMap<u64, u64> = HashMap::new();
+    for id in t.cells().iter().flat_map(|c| [c.record.cell_style_id, c.record.text_style_id]).flatten() {
+        *used.entry(u64::from(id)).or_default() += 1;
+    }
+    let store = doc.archive(t.model).map_err(broken)?.bytes(4).and_then(decode_nested).ok_or_else(|| broken("store"))?;
+    let Some(list) = store.bytes(5).and_then(reference) else { return Ok(()) };
+    let mut archive = doc.archive(list).map_err(broken)?;
+    archive.fields.retain_mut(|f| {
+        let Some(mut entry) = (f.number == 3).then(|| nested(&f.value)).flatten() else { return true };
+        let count = entry.varint(1).and_then(|id| used.get(&id)).copied().unwrap_or(0);
+        entry.set(2, Pb::Varint(count));
+        f.value = Pb::Bytes(entry.encode());
+        count > 0
+    });
+    doc.set_archive_for(list, &archive).map_err(broken)
 }
 
 /// Таблица Numbers кончается там, где кончаются её строки. Чтобы писать дальше, их добавляют.

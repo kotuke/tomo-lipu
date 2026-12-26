@@ -1078,7 +1078,7 @@ impl Cloud<Text> for Paper {
         }
         let requests = plan(&self.units, &whole, self.start, tab);
         let after = Self { units: whole, ..self.clone() };
-        (!requests.is_empty()).then_some(Edits { requests, after })
+        (!requests.is_empty()).then_some(Edits { requests, after, shape: None })
     }
 }
 

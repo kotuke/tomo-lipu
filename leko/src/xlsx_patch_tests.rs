@@ -19,7 +19,7 @@ const ONE: &str = concat!(
 );
 const TWO: &str = r#"<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>One!A5</f><v>6</v></c></row></sheetData>"#;
 
-fn at(s: &str) -> Pos {
+pub(super) fn at(s: &str) -> Pos {
     Pos::parse(s).unwrap()
 }
 
@@ -49,7 +49,7 @@ fn file() -> Vec<u8> {
     file_with(ONE)
 }
 
-fn open(bytes: &[u8]) -> Book {
+pub(super) fn open(bytes: &[u8]) -> Book {
     read(bytes.to_vec()).unwrap().remove(0).body
 }
 
@@ -72,7 +72,7 @@ fn alone(b: Book) -> Book {
     shelf::Body::part(b, "One")
 }
 
-fn part(bytes: &[u8], path: &str) -> String {
+pub(super) fn part(bytes: &[u8], path: &str) -> String {
     Package::open(bytes.to_vec()).unwrap().text(path).unwrap().unwrap_or_default()
 }
 
@@ -80,7 +80,7 @@ fn sheet(bytes: &[u8]) -> String {
     part(bytes, "xl/worksheets/sheet1.xml")
 }
 
-fn edit(bytes: &[u8], f: impl FnOnce(&mut Book)) -> Result<Vec<u8>, String> {
+pub(super) fn edit(bytes: &[u8], f: impl FnOnce(&mut Book)) -> Result<Vec<u8>, String> {
     let mut b = open(bytes);
     f(&mut b);
     let out = patch(&b, bytes.to_vec(), "")?;

@@ -9,6 +9,7 @@ mod currency;
 pub mod format;
 pub mod formula;
 mod html;
+mod lines;
 pub mod samples;
 pub mod sheet;
 mod sheets;

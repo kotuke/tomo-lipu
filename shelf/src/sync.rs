@@ -242,8 +242,11 @@ impl<B: Body> Library<B> {
                     Err(e) => l.fail(unseen(e), t),
                 }
             }
-            Event::Pushed { doc, after, done } => {
+            Event::Pushed { doc, after, shape, done } => {
                 let Some(i) = self.position(&doc) else { return };
+                if let Some(shape) = shape.filter(|_| done.is_ok()) {
+                    self.docs[i].body.synced(&shape);
+                }
                 let seen = self.docs[i].seen;
                 let Some(l) = &mut self.docs[i].link else { return };
                 l.busy = false;
@@ -748,7 +751,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn edits(&self, _: &str, body: &mut Note, _: &mut bool) -> Option<Edits<Self>> {
-            (body.0 != self.0).then(|| Edits { requests: vec![body.0.clone().into()], after: Self(body.0.clone()) })
+            (body.0 != self.0).then(|| Edits { requests: vec![body.0.clone().into()], after: Self(body.0.clone()), shape: None })
         }
     }
 

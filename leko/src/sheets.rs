@@ -8,6 +8,7 @@ use shelf::tr;
 
 use crate::format::Format;
 use crate::formula::{COLS, CalcError, Pos, ROWS, Value, sheet_ref};
+use crate::lines::{Axis, Op, reline};
 use crate::sheet::{Entry, Given, HAlign, Page, PageId, Patch, Sheet, Style};
 use crate::state::{Book, MIN_COL};
 use crate::store::{load_style, save_style};
@@ -395,6 +396,54 @@ fn blocks(cells: Vec<(Pos, Vec<&'static str>, Json)>) -> Vec<Block> {
 }
 
 impl Grid {
+    /// Вставка или удаление, как их делает Google. `None`, если до этих строк лист не доходит.
+    fn apply(&mut self, mut op: Op, name: &str) -> Option<Op> {
+        let most = Pos::new(ROWS - 1, COLS - 1);
+        let size = if op.axis == Axis::Rows { &mut self.rows } else { &mut self.cols };
+        if op.at >= *size {
+            return None;
+        }
+        if op.insert {
+            *size += op.count;
+        } else {
+            op.count = op.count.min(*size - op.at);
+            *size -= op.count;
+        }
+        // Оформление новые строки берут у предыдущей.
+        let like: Vec<(Pos, Style)> = self
+            .cells
+            .iter()
+            .filter(|(p, k)| op.insert && op.axis.of(**p) + 1 == op.at && k.style != Style::default())
+            .map(|(p, k)| (*p, k.style))
+            .collect();
+        for (p, mut k) in std::mem::take(&mut self.cells) {
+            let Some(p) = op.pos(p).filter(|p| p.row < ROWS && p.col < COLS) else { continue };
+            if let Entry::Formula(f) = &mut k.entry {
+                *f = reline(f, name, true, op, most);
+            }
+            self.cells.insert(p, k);
+        }
+        for (p, style) in like {
+            for i in op.at..op.at + op.count {
+                self.cells.insert(op.axis.with(p, i), Known { style, ..Known::default() });
+            }
+        }
+        if op.axis == Axis::Cols {
+            // Столбцам за краем ширину даём нашу: отправлять о них нечего.
+            let old = std::mem::replace(&mut self.widths, vec![crate::sheet::WIDTH as u32; COLS]);
+            let new = op.at.checked_sub(1).map_or(WIDTH, |i| old[i]);
+            for (i, w) in old.iter().enumerate() {
+                if let Some(i) = op.moved(i).filter(|i| *i < COLS) {
+                    self.widths[i] = *w;
+                }
+            }
+            if op.insert {
+                self.widths.iter_mut().skip(op.at).take(op.count).for_each(|w| *w = new);
+            }
+        }
+        Some(op)
+    }
+
     /// Новый лист.
     fn blank() -> Self {
         Self { rows: SIZE.0, cols: SIZE.1, widths: vec![WIDTH; COLS], cells: BTreeMap::new() }
@@ -639,6 +688,43 @@ impl Grids {
     }
 }
 
+impl Grids {
+    /// То же состояние после вставок и удалений строк, о которых Google ещё не знает, и запросы для них.
+    /// Правки сравниваются уже по новым местам. `tab` это номер единственного листа прежней версии.
+    fn relined(&self, sheet: &Sheet, tab: Option<i64>) -> (Self, Vec<Json>) {
+        let mut out = self.clone();
+        let mut requests = Vec::new();
+        let most = Pos::new(ROWS - 1, COLS - 1);
+        for (i, page) in sheet.pages().iter().enumerate() {
+            let ours = |l: &Leaf| if l.id < 0 { i == 0 } else { page_id(l.id) == page.id };
+            let Some(at) = out.leaves.iter().position(ours) else { continue };
+            let name = out.leaves[at].title.to_lowercase();
+            for op in page.ops() {
+                let Some(op) = out.leaves[at].grid.apply(op, &name) else { continue };
+                for (_, l) in out.leaves.iter_mut().enumerate().filter(|(i, _)| *i != at) {
+                    for k in l.grid.cells.values_mut() {
+                        if let Entry::Formula(f) = &mut k.entry {
+                            *f = reline(f, &name, false, op, most);
+                        }
+                    }
+                }
+                let range = json!({
+                    "sheetId": tab.unwrap_or(out.leaves[at].id),
+                    "dimension": if op.axis == Axis::Rows { "ROWS" } else { "COLUMNS" },
+                    "startIndex": op.at as i64,
+                    "endIndex": (op.at + op.count) as i64,
+                });
+                requests.push(if op.insert {
+                    json!({ "insertDimension": { "range": range, "inheritFromBefore": op.at > 0 } })
+                } else {
+                    json!({ "deleteDimension": { "range": range } })
+                });
+            }
+        }
+        (out, requests)
+    }
+}
+
 impl Cloud<Book> for Grids {
     const MIME: &'static str = "application/vnd.google-apps.spreadsheet";
     const PRODUCT: &'static str = "Google Sheets";
@@ -718,7 +804,9 @@ impl Cloud<Book> for Grids {
             let title = sheet.pages()[0].name.clone();
             Self::new(vec![Leaf { id, title, grid: l.grid.clone() }])
         });
-        let base = grown.as_ref().unwrap_or(self);
+        let (base, _) = grown.as_ref().unwrap_or(self).relined(sheet, None);
+        let (base, (remote, _)) = (&base, remote.relined(sheet, None));
+        let remote = &remote;
         // Тот же номер мог достаться и чужому новому листу.
         for at in 0..sheet.pages().len() {
             let id = i64::from(sheet.pages()[at].id);
@@ -775,12 +863,15 @@ impl Cloud<Book> for Grids {
     }
 
     fn edits(&self, tab: &str, body: &mut Book, _: &mut bool) -> Option<Edits<Self>> {
+        let shape = shelf::Body::shape(body);
         if let Some(id) = only(tab) {
             // Остальные листы придут со следующим взглядом, а пока отправляем только этот.
-            let base = self.leaves.first()?;
-            let (requests, grid) = base.grid.edits(id, body.sheet.pages().first()?);
+            let (moved, mut requests) = self.relined(&body.sheet, Some(id));
+            let base = moved.leaves.first()?;
+            let (own, grid) = base.grid.edits(id, body.sheet.pages().first()?);
+            requests.extend(own);
             let after = Self::new(vec![Leaf { grid, ..base.clone() }]);
-            return (!requests.is_empty()).then_some(Edits { requests, after });
+            return (!requests.is_empty()).then_some(Edits { requests, after, shape });
         }
         if let [only] = self.leaves.as_slice()
             && body.sheet.pages().iter().all(|p| i64::from(p.id) != only.id)
@@ -829,14 +920,16 @@ impl Cloud<Book> for Grids {
                 order.insert(i, id);
             }
         }
+        let (moved, own) = self.relined(&body.sheet, None);
+        requests.extend(own);
         for p in pages {
             let id = i64::from(p.id);
-            let base = self.leaf(id).map_or_else(Grid::blank, |l| l.grid.clone());
+            let base = moved.leaf(id).map_or_else(Grid::blank, |l| l.grid.clone());
             let (own, grid) = base.edits(id, p);
             requests.extend(own);
             after.push(Leaf { id, title: p.name.clone(), grid });
         }
-        (!requests.is_empty()).then_some(Edits { requests, after: Self::new(after) })
+        (!requests.is_empty()).then_some(Edits { requests, after: Self::new(after), shape })
     }
 }
 
@@ -1126,6 +1219,54 @@ mod tests {
         for (i, want) in ["3", "1", "6", "7"].into_iter().enumerate() {
             assert_eq!((a.book.sheet.pages()[i].display(p("A1")), b.book.sheet.pages()[i].display(p("A1"))), (want.into(), want.into()));
         }
+    }
+
+    /// Строка, вставленная здесь, вставляется и в Google, а не переписывает там всё, что ниже.
+    #[test]
+    fn inserted_rows_stay_rows_in_google() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            three(g);
+            let b = g.sheets.get_mut("three").unwrap();
+            for r in 1..30 {
+                b.tabs[0].put(r, 0, json!({ "numberValue": r as f64 }));
+            }
+            b.tabs[0].put(30, 1, json!({ "formulaValue": "=SUM(A2:A30)" }));
+            b.tabs[1].put(1, 0, json!({ "formulaValue": "=A!B31+1" }));
+            // Рамку мы не видим, но она должна уехать вместе со своей строкой.
+            b.tabs[0].widths.insert(0, 170);
+            b.answers.insert("=SUM(A2:A30)".into(), (json!({ "numberValue": 435.0 }), "435".into()));
+            b.answers.insert("=A!B31+1".into(), (json!({ "numberValue": 436.0 }), "436".into()));
+            b.answers.insert("=SUM(A2:A32)".into(), (json!({ "numberValue": 535.0 }), "535".into()));
+            b.answers.insert("=A!B33+1".into(), (json!({ "numberValue": 536.0 }), "536".into()));
+        });
+        let mut s = Sync::open(google.port, "three");
+        s.book.sheet.insert(Axis::Rows, 5, 2, Some(4)).unwrap();
+        s.book.sheet.set(p("A6"), "100");
+        // Пока правка здесь не отправлена, чужая приходит на прежнее место и встаёт на новое.
+        google.lock(|g| g.sheets.get_mut("three").unwrap().tabs[0].put(9, 0, json!({ "numberValue": 90.0 })));
+        s.pull(None).unwrap();
+        assert_eq!((s.see("A12"), s.see("A10")), ("90".into(), "7".into()));
+        let shape = shelf::Body::shape(&s.book).unwrap();
+        assert_eq!(s.push(), 2, "вставка и одна ячейка");
+        shelf::Body::synced(&mut s.book, &shape);
+        google.lock(|g| {
+            let b = &g.sheets["three"];
+            let value = |t: usize, r: usize, c: usize| b.tabs[t].cells.get(&(r, c)).and_then(|c| c.value.clone()).map(|v| v.to_string());
+            assert_eq!(value(0, 5, 0), Some(json!({ "numberValue": 100.0 }).to_string()));
+            assert_eq!((value(0, 6, 0), value(0, 11, 0)), (None, Some(json!({ "numberValue": 90.0 }).to_string())));
+            assert_eq!(value(0, 32, 1), Some(json!({ "formulaValue": "=SUM(A2:A32)" }).to_string()));
+            assert_eq!(value(1, 1, 0), Some(json!({ "formulaValue": "=A!B33+1" }).to_string()));
+        });
+        s.pull(None).unwrap();
+        assert_eq!(s.push(), 0);
+        s.book.sheet.delete(Axis::Cols, 0, 1);
+        let shape = shelf::Body::shape(&s.book).unwrap();
+        assert_eq!(s.push(), 1);
+        shelf::Body::synced(&mut s.book, &shape);
+        google.lock(|g| assert_eq!(g.sheets["three"].tabs[0].cols, 25));
+        s.pull(None).unwrap();
+        assert_eq!(s.push(), 0);
     }
 
     /// Прежняя версия держала каждый лист отдельным документом.

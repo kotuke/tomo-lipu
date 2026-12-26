@@ -400,6 +400,36 @@ pub static WORDS: &[(&str, &str)] = &[
         "The file is from Word 95 or older, so only its text was read.",
         "Файл сохранён в Word 95 или старше, поэтому из него прочитан только текст.",
     ),
+    ("There is no room: a sheet holds {} rows.", "Места нет: на листе {} строк."),
+    ("There is no room: a sheet holds {} columns, from A to Z.", "Места нет: на листе {} столбцов, от A до Z."),
+    (
+        "An array formula or a data table is in the way. Rows and columns can’t be inserted or deleted inside it.",
+        "Мешает формула массива или таблица данных: внутри неё вставлять и удалять строки и столбцы нельзя.",
+    ),
+    (
+        "A pivot table is in the way. Rows and columns can’t be inserted or deleted inside it.",
+        "Мешает сводная таблица: внутри неё вставлять и удалять строки и столбцы нельзя.",
+    ),
+    (
+        "An Excel table is in the way: its columns and header can only be changed in Excel.",
+        "Мешает умная таблица Excel: её столбцы и шапку можно изменить только в Excel.",
+    ),
+    (
+        "There is data below row {}, which isn’t shown here. Delete the rows in Excel.",
+        "Ниже строки {} есть данные, которых здесь не видно. Удалите строки в Excel.",
+    ),
+    (
+        "There is data beyond column Z, which isn’t shown here. Delete the columns in Excel.",
+        "Правее столбца Z есть данные, которых здесь не видно. Удалите столбцы в Excel.",
+    ),
+    (
+        "Rows of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.",
+        "Строки этой таблицы можно вставить и удалить только в Numbers: на них держатся формулы, фильтры или объединённые ячейки.",
+    ),
+    (
+        "Columns of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.",
+        "Столбцы этой таблицы можно вставить и удалить только в Numbers: на них держатся формулы, фильтры или объединённые ячейки.",
+    ),
     ("Sheet{}", "Лист{}"),
     ("Sheets", "Листы"),
     ("Sheet name", "Имя листа"),

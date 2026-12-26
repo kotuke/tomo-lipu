@@ -94,6 +94,30 @@ fn values_formulas_and_looks_are_written() {
 }
 
 #[test]
+fn rows_and_columns_go_into_the_middle() {
+    let out = edit(&file(), |s| {
+        s.on(1, |s| s.set(at("A1"), "Имя"));
+        s.on(1, |s| s.set(at("A3"), "конец"));
+    })
+    .unwrap();
+    let out = edit(&out, |s| {
+        s.on(1, |s| {
+            s.insert(Axis::Rows, 1, 2, Some(1)).unwrap();
+            s.set(at("A2"), "новая");
+            s.insert(Axis::Cols, 1, 1, Some(0)).unwrap();
+        });
+    })
+    .unwrap();
+    let t = &Opened::new(&out).unwrap().tables[1];
+    assert_eq!((t.rows, t.columns, t.value(4, 0).to_text().as_str(), t.value(1, 0).to_text().as_str()), (5, 3, "конец", "новая"));
+    let out = edit(&out, |s| s.on(1, |s| s.delete(Axis::Rows, 1, 2))).unwrap();
+    assert_eq!(Opened::new(&out).unwrap().tables[1].rows, 3);
+    // На эти строки смотрит сумма, и переписать её формулу крейт не умеет.
+    let why = edit(&file(), |s| s.insert(Axis::Rows, 2, 1, Some(1)).unwrap()).unwrap_err();
+    assert!(why.contains("in Numbers"), "{why}");
+}
+
+#[test]
 fn what_numbers_must_do_itself_is_refused() {
     let no = |f: fn(&mut Sheet)| edit(&file(), f).unwrap_err();
     assert!(no(|s| s.add_page("New".into())).contains("only be added"));
