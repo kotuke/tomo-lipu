@@ -120,9 +120,141 @@ fn rows_and_columns_go_into_the_middle() {
 }
 
 #[test]
+fn heights_merges_and_frozen_headers_follow_edits() {
+    let mut doc = Document::new_spreadsheet("Sheet", "Table", 5, 3).unwrap();
+    {
+        let mut t = doc.table_mut("Table").unwrap();
+        t.row_height(2, Some(52.0)).unwrap();
+        t.merge("B3:C3").unwrap();
+    }
+    let bytes = saved(&doc).unwrap();
+    let b = open(&bytes);
+    let l = b.sheet.layout();
+    assert_eq!(l.frozen, (1, 1));
+    assert_eq!(l.heights.get(&2), Some(&52.0));
+    assert_eq!(l.home(at("C3")), at("B3"));
+    let out = edit(&bytes, |s| {
+        s.lay(|l| {
+            l.frozen = (0, 1);
+            l.resize(2, None);
+            l.resize(5, Some(41.0));
+            l.unmerge(Range::new(at("B3"), at("C3")));
+        });
+        s.set(at("C3"), "New");
+        s.merge(Range::new(at("C5"), at("D5")));
+    }).unwrap();
+    let f = Opened::new(&out).unwrap();
+    let t = &f.tables[0];
+    assert!(!t.header_rows_frozen && t.header_columns_frozen);
+    assert_eq!(t.row_extents[2].size, None);
+    assert_eq!(t.row_height(5), 41.0);
+    assert_eq!(t.value(2, 2).to_text(), "New");
+    assert_eq!(t.merge_at(4, 2).unwrap().columns, 2);
+    let out = edit(&out, |s| {
+        s.insert(Axis::Rows, 2, 1, Some(1)).unwrap();
+        s.lay(|l| l.frozen = (1, 1));
+    }).unwrap();
+    let b = open(&out);
+    assert_eq!(b.sheet.layout().home(at("D6")), at("C6"));
+    assert_eq!(b.sheet.layout().heights.get(&6), Some(&41.0));
+}
+
+#[test]
+fn text_flow_does_not_change_a_shared_cell_style() {
+    let mut doc = Opened::new(&file()).unwrap().doc;
+    doc.table_mut("Costs").unwrap().fill("B2:B3", color(0x1278FA)).unwrap();
+    let bytes = saved(&doc).unwrap();
+    let old = open(&bytes).sheet.style(at("B3"));
+    assert!(old.wrap);
+    assert_eq!(old.valign, Some(VAlign::Top));
+    let out = edit(&bytes, |s| {
+        s.set(at("A5"), "первая\nвторая");
+        s.restyle(Range::new(at("B4"), at("C5")), |st| st.wrap = false);
+        s.restyle(Range::new(at("B2"), at("B2")), |st| {
+            st.valign = Some(VAlign::Bottom);
+            st.wrap = false;
+        });
+        s.restyle(Range::new(at("A1"), at("A1")), |st| st.valign = Some(VAlign::Middle));
+    }).unwrap();
+    let b = open(&out);
+    assert_eq!(b.sheet.style(at("B3")), old);
+    assert_eq!(b.sheet.style(at("B2")), Style { wrap: false, valign: Some(VAlign::Bottom), ..old });
+    let f = Opened::new(&out).unwrap();
+    let t = &f.tables[0];
+    assert_eq!(t.value(4, 0).to_text(), "первая\nвторая");
+    let block = t.cell(3, 1).unwrap().record.cell_style_id.unwrap();
+    assert_eq!(t.cell(4, 2).unwrap().record.cell_style_id, Some(block));
+    let key = t.cell(1, 1).unwrap().record.cell_style_id.unwrap();
+    let archive = f.doc.archive(t.side_tables().styles.entries[&key].reference.unwrap()).unwrap();
+    assert_eq!(archive.varint(10), Some(3));
+    assert_eq!(get_path(&archive, &[11, 8]), Some(Pb::Varint(2)));
+    assert_eq!(get_path(&archive, &[11, 3]), Some(Pb::Varint(0)));
+    edit(&out, |s| s.restyle(Range::new(at("B2"), at("B2")), |st| {
+        st.wrap = true;
+        st.fill = Some(0xAA5500);
+    })).unwrap();
+}
+
+#[test]
+fn autosave_reuses_the_style_of_new_rows() {
+    let bytes = file();
+    let mut b = open(&bytes);
+    b.sheet.set(at("B6"), "New");
+    let first = patch(&b, bytes).unwrap();
+    let styles = |bytes: &[u8]| Opened::new(bytes).unwrap().doc.cell_styles().len();
+    let before = styles(&first);
+    b.sheet.set(at("B6"), "Change");
+    assert_eq!(styles(&patch(&b, first).unwrap()), before);
+}
+
+#[test]
+fn older_books_leave_new_properties_in_place() {
+    let mut doc = Document::new_spreadsheet("Sheet", "Table", 5, 3).unwrap();
+    let mut t = doc.table_mut("Table").unwrap();
+    t.set("B4", "строка\nвторая").unwrap();
+    t.row_height(2, Some(65.0)).unwrap();
+    t.merge("B3:C3").unwrap();
+    // Скрытая фильтром строка. Само правило к ней в этой проверке не нужно.
+    let model = doc.archive(doc.tables()[0].model).unwrap();
+    let id = reference_at(&model, &[4, 1, 2, 1]).unwrap();
+    let mut bucket = doc.archive(id).unwrap();
+    for f in bucket.fields.iter_mut().filter(|f| f.number == 2) {
+        let mut row = nested(&f.value).unwrap();
+        if row.varint(1) == Some(2) {
+            row.set(3, Pb::Varint(2));
+            f.value = Pb::Bytes(row.encode());
+        }
+    }
+    doc.set_archive_for(id, &bucket).unwrap();
+    let bytes = saved(&doc).unwrap();
+    let original = open(&bytes);
+    assert!(original.sheet.layout().hidden.contains(&2));
+    for grade in [0, 1] {
+        let mut old = open(&bytes);
+        old.grade = grade;
+        old.sheet.lay(|l| *l = Layout::default());
+        old.sheet.restyle(Range::new(at("A1"), at("C5")), |s| (s.wrap, s.valign) = (false, None));
+        old.sheet.set(at("B4"), "строка вторая");
+        old.sheet.set(at("B2"), "Test");
+        let b = open(&patch(&old, bytes.clone()).unwrap());
+        assert_eq!(b.sheet.layout(), original.sheet.layout());
+        assert_eq!(b.sheet.style(at("B2")), original.sheet.style(at("B2")));
+        assert_eq!(b.sheet.input(at("B2")), "Test");
+        assert_eq!(b.sheet.input(at("B4")), "строка\nвторая");
+    }
+    assert!(edit(&bytes, |s| s.lay(|l| l.hidden.clear())).unwrap_err().contains("hidden"));
+}
+
+#[test]
 fn what_numbers_must_do_itself_is_refused() {
     let no = |f: fn(&mut Sheet)| edit(&file(), f).unwrap_err();
     assert!(no(|s| s.add_page("New".into())).contains("only be added"));
+    assert!(no(|s| s.lay(|l| l.frozen = (2, 0))).contains("header"));
+    assert!(no(|s| s.lay(|l| { l.hidden.insert(3); })).contains("hidden"));
+    assert!(no(|s| s.restyle(Range::new(at("B2"), at("B2")), |st| {
+        st.borders[0] = Some(crate::sheet::Line { kind: crate::sheet::LineKind::Thin, color: None });
+    })).contains("borders"));
+    assert!(no(|s| s.restyle(Range::new(at("B2"), at("B2")), |st| st.alert = Some(Alert::Negative))).contains("highlighting"));
     assert!(no(|s| s.set(at("A2"), "='Notes – Left'!A1")).contains("other tables"));
     assert!(no(|s| s.set(at("A2"), "=1/0")).contains("error"));
     assert!(no(|s| s.set(at("A900"), "far")).contains("C5"));

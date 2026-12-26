@@ -38,7 +38,8 @@ Leko reads and edits Numbers files by itself, Apple's app isn't needed. Every ta
 becomes a sheet. Some things can only be changed in Numbers: formulas that use other
 tables or whole columns, the list of sheets, and the rows and columns of tables with
 filters, conditional highlighting or categories, or of tables that formulas elsewhere
-use. Leko says so instead of saving a damaged file.
+use. In a Numbers file, only header rows and columns can be frozen. Change borders
+and hide or show rows in Numbers itself. Leko says so instead of saving a damaged file.
 
 Files from Word and Excel 97–2003, RTF and OpenDocument open without any other
 program. Edits stay in the copy on your Mac, the original file doesn't change, and
@@ -101,10 +102,22 @@ reach across them: `=SUM(Budget!B2:B9)`. Type `=` and click a cell on any sheet 
 put its address in. Rename a sheet, and the formulas follow.
 `⌃Page Up` and `⌃Page Down` move between sheets.
 
+Use **Cell Layout** to wrap text, draw borders, align text vertically or merge cells.
+Merging won’t discard values. Drag the lower edge of a row number to set its height,
+or double-click it to fit wrapped text again. **Rows and Columns** can freeze the
+first row, the first column, or everything above and to the left of the active cell.
+
+**Sort and Filter** uses the active column. Select one cell for the surrounding table,
+or select a range. Freeze the header first if it looks just like the data. Sort moves
+styles and adjusts relative references. Choose a displayed value to show only matching
+rows. The file stores hidden rows, not a live rule. **Show All Rows** also reveals rows
+hidden before filtering. Copy and the selection totals skip hidden rows; `SUM` still
+counts them.
+
 Right-click a cell, a row number or a column letter to add or delete rows and
 columns, or press `⌥` with an arrow to add one on that side. Formulas on every sheet
-follow, and in the file merged cells, charts, conditional formatting and everything
-else Leko doesn't show move along. Select several rows to add as many at once.
+follow. Merged cells, charts and conditional formatting in the file move along.
+Select several rows to add as many at once.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
 cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 702 columns (up to ZZ), and Leko says so when a file has more.

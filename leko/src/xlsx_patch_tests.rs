@@ -220,7 +220,12 @@ fn widths_split_a_group_of_columns() {
 #[test]
 fn what_leko_cannot_change_safely_is_refused() {
     let set = |f: &[u8], p: &str| edit(f, |b| b.sheet.set(at(p), "1")).unwrap_err();
-    assert!(set(&file(), "D8").contains("merged"));
+    // Нынешний ввод под объединением ничего не меняет, но в старом документе мог оказаться.
+    let mut before = open(&file());
+    before.grade = 1;
+    before.sheet.lay(|l| l.merges.clear());
+    before.sheet.set(at("D8"), "1");
+    assert!(patch(&before, file(), "").unwrap_err().contains("merged"));
     edit(&file(), |b| b.sheet.set(at("C7"), "1")).unwrap();
     let array = file_with(r#"<sheetData><row r="1"><c r="A1"><f t="array" ref="A1:A2">B1:B2</f><v>1</v></c></row></sheetData>"#);
     assert!(set(&array, "A2").contains("array"));
@@ -319,7 +324,7 @@ fn columns_an_older_version_never_saw_stay_in_the_file() {
     let older = |whole: bool| {
         let mut v = shelf::Body::save(&now).to_string();
         // Та версия дальних ячеек не видела, а формулу с ними держала числом.
-        v = v.replace(r#""grade":1"#, r#""grade":0"#).replace("=SUM(A1,AB1)", "8");
+        v = v.replace(&format!(r#""grade":{GRADE}"#), r#""grade":0"#).replace("=SUM(A1,AB1)", "8");
         let mut b = <Book as shelf::Body>::load(&rune::rune_json::parse_owned(&v).unwrap()).unwrap();
         for p in ["AA1", "AB1"] {
             b.sheet.set(at(p), "");
@@ -449,4 +454,111 @@ fn sheets_are_added_moved_and_removed() {
     assert!(part(&out, "xl/worksheets/sheet3.xml").contains("<f>SUM(#REF!A1:A2)+One!A1</f><v>#REF!</v>"), "{}", part(&out, "xl/worksheets/sheet3.xml"));
     assert!(!part(&out, "[Content_Types].xml").contains("sheet2.xml") && part(&out, "xl/worksheets/sheet2.xml").is_empty());
     assert_eq!(open(&out).sheet.display(at("A1")), "#REF!");
+}
+
+#[test]
+fn hidden_rows_empty_rows_and_heights_change_independently() {
+    let source = file_with(concat!(
+        r#"<sheetData><row r="2" ht="18.25" customHeight="1" outlineLevel="2" hidden="true"/>"#,
+        r#"<row r="4" ht="15" customHeight="1" collapsed="1"><c r="A4"><v>3</v></c></row>"#,
+        r#"<row r="10001" hidden="1"/></sheetData><autoFilter ref="A1:C4"/>"#,
+    ));
+    let out = edit(&source, |b| {
+        b.sheet.lay(|l| {
+            l.hidden.remove(&1);
+            l.hidden.extend([0, 2, 3, 4]);
+            l.resize(3, None);
+            l.resize(4, Some(32.0));
+            l.resize(6, Some(50.0));
+        });
+        b.sheet.set(at("C2"), "текст");
+        b.sheet.set(at("B3"), "5");
+        b.sheet.set(at("C4"), "4");
+    }).unwrap();
+    let xml = sheet(&out);
+    let root = parse(&xml).unwrap();
+    let rows = rows(&root);
+    assert!(rows.iter().map(|r| r.number).eq([1, 2, 3, 4, 5, 7, 10001]), "{xml}");
+    assert_eq!((rows[1].node.attr("ht"), rows[1].node.attr("outlineLevel")), (Some("18.25"), Some("2")));
+    assert_eq!((rows[3].node.attr("customHeight"), rows[3].node.attr("collapsed")), (None, Some("1")));
+    assert!(xml.contains(r#"<row r="10001" hidden="1"/></sheetData><autoFilter ref="A1:C4"/>"#));
+    let out = edit(&out, |b| b.sheet.lay(|l| l.hidden.clear())).unwrap();
+    assert_eq!(open(&out).sheet.layout().heights[&4], 32.0);
+    assert!(sheet(&out).contains(r#"<row r="10001" hidden="1"/>"#));
+}
+
+#[test]
+fn merging_and_unmerging_preserve_other_areas() {
+    let f = file_with(concat!(
+        r#"<sheetData/><mergeCells count="3"><mergeCell ref="A2:C3"/><mergeCell ref="$D$2:$E$3"/>"#,
+        r#"<mergeCell ref="ZZ4:AAA4"/></mergeCells><drawing r:id="d"/>"#,
+    ));
+    let out = edit(&f, |b| {
+        b.sheet.lay(|l| l.unmerge(Range::new(at("A2"), at("C3"))));
+        b.sheet.set(at("B3"), "7");
+        b.sheet.merge(Range::new(at("A5"), at("C5")));
+    }).unwrap();
+    assert!(sheet(&out).contains(concat!(
+        r#"<mergeCells count="3"><mergeCell ref="$D$2:$E$3"/>"#,
+        r#"<mergeCell ref="ZZ4:AAA4"/><mergeCell ref="A5:C5"/></mergeCells>"#,
+    )));
+    assert!(edit(&out, |b| { b.sheet.merge(Range::new(at("ZY4"), at("ZZ4"))); }).is_err());
+    let plain = file_with(r#"<sheetData/><autoFilter ref="A1:C2"/><conditionalFormatting sqref="A1"/>"#);
+    let added = edit(&plain, |b| { b.sheet.merge(Range::new(at("A3"), at("C3"))); }).unwrap();
+    assert!(sheet(&added).contains(r#"<autoFilter ref="A1:C2"/><mergeCells count="1"><mergeCell ref="A3:C3"/></mergeCells><conditionalFormatting"#));
+    let cleared = edit(&added, |b| b.sheet.lay(|l| l.merges.clear())).unwrap();
+    assert_eq!(sheet(&cleared), sheet(&plain));
+}
+
+#[test]
+fn changing_freeze_keeps_the_view_and_the_other_window() {
+    let other = r#"<sheetView workbookViewId="1"><pane state="split" ySplit="500"/></sheetView>"#;
+    let source = file_with(&format!(r#"<sheetViews><sheetView workbookViewId="0" zoomScale="85"><selection activeCell="B4" sqref="B4"/></sheetView>{other}</sheetViews><sheetData/>"#));
+    let out = edit(&source, |b| b.sheet.lay(|l| l.frozen = (3, 1))).unwrap();
+    assert!(sheet(&out).contains(other));
+    let out = edit(&out, |b| b.sheet.lay(|l| l.frozen = (2, 0))).unwrap();
+    assert!(sheet(&out).contains(r#"<pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/>"#));
+    let out = edit(&out, |b| b.sheet.lay(|l| l.frozen = (0, 0))).unwrap();
+    assert_eq!(sheet(&source), sheet(&out));
+    let out = edit(&file_with("<sheetData/>"), |b| {
+        b.widths_mut()[0] = 140.0;
+        b.sheet.lay(|l| { l.frozen = (1, 0); l.hidden.insert(7); });
+    }).unwrap();
+    assert!(sheet(&out).contains("</sheetViews><cols>"));
+    assert!(sheet(&out).contains(r#"<sheetData><row r="8" hidden="1"></row></sheetData>"#));
+}
+
+#[test]
+fn older_books_keep_layout_multiline_text_and_styles() {
+    let source = file_with(concat!(
+        r#"<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" state="frozen"/></sheetView></sheetViews>"#,
+        r#"<sheetData><row r="1" ht="30" hidden="1"><c r="A1" s="1" t="inlineStr"><is><t>один&#10;два</t></is></c></row>"#,
+        r#"<row r="2"><c r="A2" s="1"><v>2</v></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>"#,
+    ));
+    let source = edit(&source, |b| b.sheet.restyle(Range::new(at("A2"), at("A3")), |s| {
+        s.borders[RIGHT] = Some(Line { kind: LineKind::Thick, color: Some(0x123456) });
+    })).unwrap();
+    for (grade, whole) in [(0, false), (0, true), (1, true)] {
+        let mut b = open(&source);
+        b.sheet.lay(|l| *l = Layout::default());
+        b.sheet.restyle(Range::new(at("A1"), at("A3")), |s| {
+            s.borders = Borders::default();
+            s.valign = None;
+            s.wrap = false;
+        });
+        b.sheet.set(at("A1"), "один два");
+        assert!(!is_same(&b, &open(&source)));
+        b.grade = grade;
+        b.whole = whole;
+        assert!(is_same(&b, &open(&source)));
+        assert_eq!(sheet(&patch(&b, source.clone(), "One").unwrap()), sheet(&source));
+        b.sheet.set(at("A2"), "4");
+        let out = patch(&b, source.clone(), "One").unwrap();
+        let back = open(&out);
+        assert!(is_same(&b, &back));
+        assert_eq!(back.sheet.input(at("A1")), "один\nдва");
+        assert_eq!(back.sheet.input(at("A2")), "4");
+        assert_eq!(back.sheet.layout(), open(&source).sheet.layout());
+        assert_eq!(part(&out, "xl/styles.xml"), part(&source, "xl/styles.xml"));
+    }
 }

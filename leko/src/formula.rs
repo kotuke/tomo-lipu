@@ -80,6 +80,18 @@ impl Range {
         (self.lo.row..=self.hi.row).contains(&p.row) && (self.lo.col..=self.hi.col).contains(&p.col)
     }
 
+    pub fn meets(&self, other: Self) -> bool {
+        self.lo.row <= other.hi.row && other.lo.row <= self.hi.row && self.lo.col <= other.hi.col && other.lo.col <= self.hi.col
+    }
+
+    /// Наименьший диапазон, в который входят оба.
+    pub fn join(self, other: Self) -> Self {
+        Self {
+            lo: Pos::new(self.lo.row.min(other.lo.row), self.lo.col.min(other.lo.col)),
+            hi: Pos::new(self.hi.row.max(other.hi.row), self.hi.col.max(other.hi.col)),
+        }
+    }
+
     pub fn is_single(&self) -> bool {
         self.lo == self.hi
     }

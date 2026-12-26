@@ -1,18 +1,25 @@
 //! Таблицы: ячейки, их оформление и размеры.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use rune::rune_json::{Value, json};
 
 use crate::{Refusal, apply, at, bad, int, nest, text};
 
-const FORMATS: [&str; 6] = [
+const FORMATS: [&str; 12] = [
     "numberFormat",
     "textFormat.bold",
     "textFormat.italic",
     "textFormat.foregroundColorStyle",
     "backgroundColorStyle",
     "horizontalAlignment",
+    "verticalAlignment",
+    "wrapStrategy",
+    "borders.top",
+    "borders.right",
+    "borders.bottom",
+    "borders.left",
 ];
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -20,6 +27,40 @@ pub struct Cell {
     /// `userEnteredValue` целиком.
     pub value: Option<Value>,
     pub format: BTreeMap<String, Value>,
+}
+
+/// Как GridRange: правая и нижняя границы не входят.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Merge {
+    pub rows: Range<usize>,
+    pub cols: Range<usize>,
+}
+
+impl Merge {
+    fn json(&self, id: i64) -> Value {
+        json!({
+            "sheetId": id,
+            "startRowIndex": self.rows.start as i64, "endRowIndex": self.rows.end as i64,
+            "startColumnIndex": self.cols.start as i64, "endColumnIndex": self.cols.end as i64,
+        })
+    }
+
+    fn crosses(&self, (rows, cols): (usize, usize)) -> bool {
+        self.rows.start < rows && rows < self.rows.end || self.cols.start < cols && cols < self.cols.end
+    }
+
+    fn covers(&self, (r, c): (usize, usize)) -> bool {
+        self.rows.contains(&r) && self.cols.contains(&c) && (r, c) != (self.rows.start, self.cols.start)
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        self.rows.start < other.rows.end && other.rows.start < self.rows.end
+            && self.cols.start < other.cols.end && other.cols.start < self.cols.end
+    }
+
+    fn single(&self) -> bool {
+        self.rows.len() == 1 && self.cols.len() == 1
+    }
 }
 
 #[derive(Clone)]
@@ -30,6 +71,10 @@ pub struct Tab {
     pub cols: usize,
     pub cells: BTreeMap<(usize, usize), Cell>,
     pub widths: BTreeMap<usize, usize>,
+    pub heights: BTreeMap<usize, usize>,
+    pub hidden: BTreeSet<usize>,
+    pub frozen: (usize, usize),
+    pub merges: Vec<Merge>,
 }
 
 pub struct Book {
@@ -41,7 +86,11 @@ pub struct Book {
 
 impl Tab {
     pub fn new(id: i64, title: &str) -> Self {
-        Self { id, title: title.into(), rows: 1000, cols: 26, cells: BTreeMap::new(), widths: BTreeMap::new() }
+        Self {
+            id, title: title.into(), rows: 1000, cols: 26,
+            cells: BTreeMap::new(), widths: BTreeMap::new(), heights: BTreeMap::new(),
+            hidden: BTreeSet::new(), frozen: (0, 0), merges: Vec::new(),
+        }
     }
 
     pub fn put(&mut self, row: usize, col: usize, value: Value) {
@@ -53,7 +102,10 @@ impl Tab {
             "sheetId": self.id,
             "title": self.title.clone(),
             "sheetType": "GRID",
-            "gridProperties": { "rowCount": self.rows as i64, "columnCount": self.cols as i64 },
+            "gridProperties": {
+                "rowCount": self.rows as i64, "columnCount": self.cols as i64,
+                "frozenRowCount": self.frozen.0 as i64, "frozenColumnCount": self.frozen.1 as i64,
+            },
         })
     }
 }
@@ -137,9 +189,14 @@ impl Book {
                 .collect();
             let widths: Vec<Value> =
                 (0..cols).map(|c| json!({ "pixelSize": *t.widths.get(&c).unwrap_or(&100) as i64 })).collect();
+            let meta: Vec<Value> = (0..rows).map(|r| json!({
+                "pixelSize": *t.heights.get(&r).unwrap_or(&21) as i64,
+                "hiddenByUser": t.hidden.contains(&r),
+            })).collect();
             sheets.push(json!({
                 "properties": t.head(),
-                "data": [{ "rowData": data, "columnMetadata": widths }],
+                "merges": t.merges.iter().map(|m| m.json(t.id)).collect::<Vec<_>>(),
+                "data": [{ "rowData": data, "columnMetadata": widths, "rowMetadata": meta }],
             }));
         }
         Ok(json!({ "properties": { "title": self.title.clone() }, "sheets": sheets }))
@@ -172,10 +229,14 @@ impl Book {
                 let insert = kind == "insertDimension";
                 let id = at(r, "range.sheetId").and_then(Value::as_f64).unwrap_or(-1.0) as i64;
                 let (from, to) = (int(r, "range.startIndex"), int(r, "range.endIndex"));
-                let rows = text(r, "range.dimension") == "ROWS";
+                let rows = match text(r, "range.dimension").as_str() {
+                    "ROWS" => true,
+                    "COLUMNS" => false,
+                    _ => return bad("dimension"),
+                };
                 let t = self.tab(at(r, "range.sheetId").unwrap_or(&Value::Null))?;
                 let size = if rows { &mut t.rows } else { &mut t.cols };
-                if from >= to || from >= *size || !insert && to > *size {
+                if from >= to || from >= *size || !insert && (to > *size || to - from == *size) {
                     return bad("Invalid dimension range.");
                 }
                 let n = to - from;
@@ -186,7 +247,12 @@ impl Book {
                     (false, true) => i.checked_sub(n).filter(|i| *i >= from),
                 };
                 let place = |(r, c): (usize, usize)| if rows { Some((moved(r)?, c)) } else { Some((r, moved(c)?)) };
-                let like = from.checked_sub(1).filter(|_| insert && at(r, "inheritFromBefore").and_then(Value::as_bool) == Some(true));
+                let like = match (insert, at(r, "inheritFromBefore").and_then(Value::as_bool)) {
+                    (false, _) => None,
+                    (true, Some(true)) if from == 0 => return bad("inheritFromBefore"),
+                    (true, Some(true)) => Some(from - 1),
+                    (true, _) => Some(from),
+                };
                 let old = std::mem::take(&mut t.cells);
                 for ((r, c), cell) in &old {
                     if like == Some(if rows { *r } else { *c }) {
@@ -197,12 +263,33 @@ impl Book {
                     }
                 }
                 t.cells.extend(old.into_iter().filter_map(|(p, c)| Some((place(p)?, c))));
-                if !rows {
-                    let old = std::mem::take(&mut t.widths);
-                    let new = like.and_then(|i| old.get(&i).copied());
-                    t.widths = old.into_iter().filter_map(|(c, w)| Some((moved(c)?, w))).collect();
-                    t.widths.extend(new.into_iter().flat_map(|w| (from..to).map(move |c| (c, w))));
+                let sizes = if rows { &mut t.heights } else { &mut t.widths };
+                let inherited = like.and_then(|i| sizes.get(&i).copied());
+                let old = std::mem::take(sizes);
+                sizes.extend(old.into_iter().filter_map(|(i, px)| Some((moved(i)?, px))));
+                if let Some(px) = inherited {
+                    sizes.extend((from..to).map(|i| (i, px)));
                 }
+                if rows {
+                    let hidden = like.is_some_and(|i| t.hidden.contains(&i));
+                    t.hidden = t.hidden.iter().filter_map(|i| moved(*i)).collect();
+                    if hidden {
+                        t.hidden.extend(from..to);
+                    }
+                }
+                // При удалении границы внутри удалённого участка слипаются в его начале.
+                // При вставке перед самой границей конец диапазона остаётся на месте.
+                let edge = |i: usize| if insert && i == from { i } else { moved(i).unwrap_or(from) };
+                let frozen = if rows { &mut t.frozen.0 } else { &mut t.frozen.1 };
+                *frozen = edge(*frozen);
+                if *frozen >= *size {
+                    return bad("Cannot freeze the entire grid");
+                }
+                t.merges.retain_mut(|m| {
+                    let span = if rows { &mut m.rows } else { &mut m.cols };
+                    *span = moved(span.start).unwrap_or(from)..edge(span.end);
+                    span.start < span.end && !m.single()
+                });
                 // Формулы на этом листе и на других Google переписывает сам.
                 for t in &mut self.tabs {
                     for c in t.cells.values_mut() {
@@ -214,10 +301,75 @@ impl Book {
             "updateDimensionProperties" => {
                 let t = self.tab(at(r, "range.sheetId").unwrap_or(&Value::Null))?;
                 let (from, to) = (int(r, "range.startIndex"), int(r, "range.endIndex"));
-                if text(r, "fields") != "pixelSize" || from >= to || to > t.cols {
+                let rows = match text(r, "range.dimension").as_str() {
+                    "ROWS" => true,
+                    "COLUMNS" => false,
+                    _ => return bad("dimension"),
+                };
+                if from >= to || to > if rows { t.rows } else { t.cols } {
                     return bad("updateDimensionProperties");
                 }
-                t.widths.extend((from..to).map(|c| (c, int(r, "properties.pixelSize"))));
+                match text(r, "fields").as_str() {
+                    "pixelSize" => {
+                        let px = int(r, "properties.pixelSize");
+                        if px == 0 {
+                            return bad("pixelSize");
+                        }
+                        let sizes = if rows { &mut t.heights } else { &mut t.widths };
+                        sizes.extend((from..to).map(|i| (i, px)));
+                    }
+                    "hiddenByUser" if rows => {
+                        if at(r, "properties.hiddenByUser").and_then(Value::as_bool) == Some(true) {
+                            t.hidden.extend(from..to);
+                            if t.hidden.len() >= t.rows {
+                                return bad("Cannot hide all rows");
+                            }
+                        } else {
+                            t.hidden.retain(|i| !(from..to).contains(i));
+                        }
+                    }
+                    _ => return bad("updateDimensionProperties.fields"),
+                }
+            }
+            "autoResizeDimensions" => {
+                let t = self.tab(at(r, "dimensions.sheetId").unwrap_or(&Value::Null))?;
+                let (from, to) = (int(r, "dimensions.startIndex"), int(r, "dimensions.endIndex"));
+                if text(r, "dimensions.dimension") != "ROWS" || from >= to || to > t.rows {
+                    return bad("autoResizeDimensions");
+                }
+                t.heights.retain(|i, _| !(from..to).contains(i));
+            }
+            "mergeCells" | "unmergeCells" => {
+                let t = self.tab(at(r, "range.sheetId").unwrap_or(&Value::Null))?;
+                let range = Merge {
+                    rows: int(r, "range.startRowIndex")..int(r, "range.endRowIndex"),
+                    cols: int(r, "range.startColumnIndex")..int(r, "range.endColumnIndex"),
+                };
+                if range.rows.is_empty() || range.cols.is_empty() || range.rows.end > t.rows || range.cols.end > t.cols {
+                    return bad("Invalid merge range");
+                }
+                if kind == "unmergeCells" {
+                    for m in t.merges.iter().filter(|m| m.meets(&range)) {
+                        if m.rows.start < range.rows.start || m.rows.end > range.rows.end
+                            || m.cols.start < range.cols.start || m.cols.end > range.cols.end
+                        {
+                            return bad("Cannot partially unmerge cells");
+                        }
+                    }
+                    t.merges.retain(|m| !m.meets(&range));
+                } else {
+                    if text(r, "mergeType") != "MERGE_ALL" || range.single() || range.crosses(t.frozen)
+                        || t.merges.iter().any(|m| m.meets(&range))
+                    {
+                        return bad("Invalid merge");
+                    }
+                    for (p, cell) in &mut t.cells {
+                        if range.covers(*p) {
+                            cell.value = None;
+                        }
+                    }
+                    t.merges.push(range);
+                }
             }
             "updateCells" => {
                 let t = self.tab(at(r, "start.sheetId").unwrap_or(&Value::Null))?;
@@ -234,7 +386,11 @@ impl Book {
                         if row + i >= t.rows || col + j >= t.cols {
                             return bad("Attempting to write outside the grid");
                         }
-                        let cell = t.cells.entry((row + i, col + j)).or_default();
+                        let pos = (row + i, col + j);
+                        if value && v.get("userEnteredValue").is_some() && t.merges.iter().any(|m| m.covers(pos)) {
+                            return bad("Attempting to write under a merge");
+                        }
+                        let cell = t.cells.entry(pos).or_default();
                         if value {
                             cell.value = v.get("userEnteredValue").cloned();
                         }
@@ -278,7 +434,19 @@ impl Book {
                         let t = self.tabs.remove(from);
                         self.tabs.insert(if to > from { to - 1 } else { to }.min(self.tabs.len()), t);
                     }
-                    f => return bad(format!("Invalid field: {f}")),
+                    fields => {
+                        let t = self.tab(&id)?;
+                        for field in fields.split(',') {
+                            match field {
+                                "gridProperties.frozenRowCount" => t.frozen.0 = int(r, "properties.gridProperties.frozenRowCount"),
+                                "gridProperties.frozenColumnCount" => t.frozen.1 = int(r, "properties.gridProperties.frozenColumnCount"),
+                                _ => return bad(format!("Invalid field: {field}")),
+                            }
+                        }
+                        if t.frozen.0 >= t.rows || t.frozen.1 >= t.cols || t.merges.iter().any(|m| m.crosses(t.frozen)) {
+                            return bad("Invalid freeze");
+                        }
+                    }
                 }
             }
             _ => return bad(format!("Unknown request {kind}")),
@@ -306,4 +474,29 @@ fn follow(src: &str, here: bool, rows: bool, moved: &dyn Fn(usize) -> Option<usi
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_freeze_rolls_back_the_whole_batch() {
+        let mut book = Book::new("Grid");
+        book.tabs[0].put(0, 1, json!({ "stringValue": "B1" }));
+        let result = book.update(&json!({ "requests": [
+            { "mergeCells": {
+                "range": { "sheetId": 0, "endRowIndex": 1, "endColumnIndex": 2 }, "mergeType": "MERGE_ALL",
+            } },
+            { "updateSheetProperties": {
+                "properties": { "sheetId": 0, "gridProperties": { "frozenColumnCount": 1 } },
+                "fields": "gridProperties.frozenColumnCount",
+            } },
+        ] }));
+        assert_eq!(result.unwrap_err(), (400, "Invalid freeze".into()));
+        let t = &book.tabs[0];
+        assert!(t.merges.is_empty());
+        assert_eq!(t.frozen, (0, 0));
+        assert_eq!(t.cells[&(0, 1)].value, Some(json!({ "stringValue": "B1" })));
+    }
 }
