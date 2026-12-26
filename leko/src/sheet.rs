@@ -6,6 +6,7 @@ use std::rc::Rc;
 use shelf::tr;
 
 use crate::format::{self, Format};
+use crate::layout::Layout;
 use crate::lines::{Axis, FRESH, Lines, Op, reline};
 use crate::formula::{COLS, CalcError, Expr, Lookup, Pos, ROWS, Range, Value, rename_sheet, shift};
 
@@ -19,6 +20,38 @@ pub enum HAlign {
     Center,
     Right,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VAlign {
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    Thin,
+    Medium,
+    Thick,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+/// Граница с одной стороны ячейки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub kind: LineKind,
+    /// `None` это обычный чёрный.
+    pub color: Option<u32>,
+}
+
+/// Границы: сверху, справа, снизу и слева.
+pub type Borders = [Option<Line>; 4];
+pub const TOP: usize = 0;
+pub const RIGHT: usize = 1;
+pub const BOTTOM: usize = 2;
+pub const LEFT: usize = 3;
 
 /// Условное оформление: когда значение красится красным.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +69,10 @@ pub struct Style {
     pub color: Option<u32>,
     pub fill: Option<u32>,
     pub align: Option<HAlign>,
+    pub valign: Option<VAlign>,
+    /// Переносить текст на новые строки.
+    pub wrap: bool,
+    pub borders: Borders,
     pub alert: Option<Alert>,
 }
 
@@ -96,6 +133,9 @@ pub struct Patch {
     pub color: Option<Option<u32>>,
     pub fill: Option<Option<u32>>,
     pub align: Option<Option<HAlign>>,
+    pub valign: Option<Option<VAlign>>,
+    pub wrap: Option<bool>,
+    pub borders: [Option<Option<Line>>; 4],
 }
 
 impl Patch {
@@ -112,6 +152,11 @@ impl Patch {
         st.color = self.color.unwrap_or(st.color);
         st.fill = self.fill.unwrap_or(st.fill);
         st.align = self.align.unwrap_or(st.align);
+        st.valign = self.valign.unwrap_or(st.valign);
+        st.wrap = self.wrap.unwrap_or(st.wrap);
+        for (now, new) in st.borders.iter_mut().zip(self.borders) {
+            *now = new.unwrap_or(*now);
+        }
     }
 }
 
@@ -127,6 +172,8 @@ struct Step {
     cells: BTreeMap<(PageId, Pos), Option<Cell>>,
     /// Прежний состав листов, если шаг его менял.
     shape: Option<Shape>,
+    /// Прежний вид листов, если шаг его менял.
+    layouts: BTreeMap<PageId, Layout>,
     /// Листы целиком, если шаг вставлял или удалял строки: после этого места ячеек уже другие.
     pages: Vec<Page>,
 }
@@ -134,7 +181,7 @@ struct Step {
 impl Step {
     /// Добавляет шаг `next`, сделанный позже: отмена вернёт оба сразу.
     fn absorb(&mut self, next: Self) {
-        let Self { cells, shape, pages } = next;
+        let Self { cells, shape, layouts, pages } = next;
         for mut page in pages {
             if self.pages.iter().any(|p| p.id == page.id) {
                 continue;
@@ -147,12 +194,20 @@ impl Step {
                     None => page.cells.remove(&at.1),
                 };
             }
+            if let Some(old) = self.layouts.remove(&page.id) {
+                page.layout = old;
+            }
             self.pages.push(page);
         }
         for (at, old) in cells {
             // Прежнее содержимое знает самый ранний шаг.
             if !self.pages.iter().any(|p| p.id == at.0) {
                 self.cells.entry(at).or_insert(old);
+            }
+        }
+        for (id, old) in layouts {
+            if !self.pages.iter().any(|p| p.id == id) {
+                self.layouts.entry(id).or_insert(old);
             }
         }
         match (&mut self.shape, shape) {
@@ -210,6 +265,7 @@ pub struct Page {
     pub id: PageId,
     pub name: String,
     pub widths: [f32; COLS],
+    pub layout: Layout,
     cells: Cells,
     values: HashMap<Pos, Value>,
     /// Что показывает Google, если лист связан с ним.
@@ -281,7 +337,7 @@ pub struct Summary {
 
 impl Page {
     pub fn new(id: PageId, name: impl Into<String>) -> Self {
-        Self { id, name: name.into(), widths: [WIDTH; COLS], cells: Cells::new(), values: HashMap::new(), given: HashMap::new(), lines: Default::default(), file: Default::default() }
+        Self { id, name: name.into(), widths: [WIDTH; COLS], layout: Layout::default(), cells: Cells::new(), values: HashMap::new(), given: HashMap::new(), lines: Default::default(), file: Default::default() }
     }
 
     /// Чем строки и столбцы листа отличаются от файла.
@@ -324,6 +380,7 @@ impl Page {
             }
             self.given.insert(p, g);
         }
+        self.layout.apply(op);
         if op.axis == Axis::Cols {
             let old = self.widths;
             self.widths = [WIDTH; COLS];
@@ -507,6 +564,75 @@ impl Sheet {
         self.here = at.min(self.pages.len() - 1);
     }
 
+    pub fn layout(&self) -> &Layout {
+        &self.page().layout
+    }
+
+    /// Меняет вид открытого листа одним шагом отмены.
+    pub fn lay(&mut self, f: impl FnOnce(&mut Layout)) {
+        let mut new = self.layout().clone();
+        f(&mut new);
+        if new != *self.layout() {
+            self.checkpoint();
+            self.lay_on(new);
+        }
+    }
+
+    /// То же внутри уже начатого шага.
+    fn lay_on(&mut self, new: Layout) {
+        let page = &mut self.pages[self.here];
+        let old = std::mem::replace(&mut page.layout, new);
+        let id = page.id;
+        let step = self.step();
+        if !step.pages.iter().any(|p| p.id == id) {
+            step.layouts.entry(id).or_insert(old);
+        }
+    }
+
+    /// Объединяет ячейки. Остаётся содержимое только первой заполненной, остальные `lost` пропадают.
+    pub fn merge(&mut self, r: Range) -> usize {
+        let r = self.layout().cover(r);
+        let filled: Vec<(Pos, Cell)> =
+            self.page().cells.range(r.lo..=r.hi).filter(|(p, c)| r.contains(**p) && !c.input.is_empty()).map(|(p, c)| (*p, c.clone())).collect();
+        self.checkpoint();
+        if let Some((_, first)) = filled.first().filter(|(p, _)| *p != r.lo) {
+            let (input, style) = (first.input.clone(), first.style);
+            self.write(r.lo, input);
+            let borders = self.style(r.lo).borders;
+            self.cell_mut(r.lo).style = Style { borders, ..style };
+        }
+        for (p, _) in filled.iter().filter(|(p, _)| *p != r.lo) {
+            self.write(*p, String::new());
+        }
+        let mut new = self.layout().clone();
+        new.merge(r);
+        self.lay_on(new);
+        self.recalc();
+        filled.len().saturating_sub(1)
+    }
+
+    /// Рисует границы диапазона. `pick` отдаёт новую линию для стороны ячейки: `None` оставляет прежнюю.
+    /// Общая у соседей линия меняется у обоих, иначе снятая осталась бы видна.
+    pub fn border(&mut self, r: Range, pick: impl Fn(Pos, usize) -> Option<Option<Line>>) {
+        self.checkpoint();
+        for p in r.cells() {
+            for side in [TOP, RIGHT, BOTTOM, LEFT] {
+                let Some(line) = pick(p, side) else { continue };
+                self.cell_mut(p).style.borders[side] = line;
+                let next = match side {
+                    TOP => p.row.checked_sub(1).map(|r| Pos::new(r, p.col)),
+                    RIGHT => (p.col + 1 < COLS).then(|| Pos::new(p.row, p.col + 1)),
+                    BOTTOM => (p.row + 1 < ROWS).then(|| Pos::new(p.row + 1, p.col)),
+                    _ => p.col.checked_sub(1).map(|c| Pos::new(p.row, c)),
+                };
+                let other = (side + 2) % 4;
+                if let Some(q) = next.filter(|q| self.style(*q).borders[other].is_some()) {
+                    self.cell_mut(q).style.borders[other] = None;
+                }
+            }
+        }
+    }
+
     pub fn widths(&self) -> &[f32; COLS] {
         &self.page().widths
     }
@@ -587,6 +713,10 @@ impl Sheet {
         for step in self.undo.iter_mut().chain(&mut self.redo) {
             let cells = std::mem::take(&mut step.cells);
             step.cells = cells.into_iter().map(|((id, p), c)| ((if id == old { new } else { id }, p), c)).collect();
+            if let Some(old_look) = step.layouts.remove(&old) {
+                step.layouts.insert(new, old_look);
+            }
+            step.pages.iter_mut().filter(|p| p.id == old).for_each(|p| p.id = new);
             if let Some(s) = &mut step.shape {
                 s.order.iter_mut().filter(|(id, _)| *id == old).for_each(|(id, _)| *id = new);
                 s.gone.iter_mut().filter(|p| p.id == old).for_each(|p| p.id = new);
@@ -687,6 +817,7 @@ impl Sheet {
         let source: Vec<(Pos, Style)> =
             self.page().cells.iter().filter(|(p, _)| Some(axis.of(**p)) == like).map(|(p, c)| (*p, c.style)).collect();
         let width = like.filter(|_| axis == Axis::Cols).map(|i| self.page().widths[i]);
+        let height = like.filter(|_| axis == Axis::Rows).and_then(|i| self.layout().heights.get(&i).copied());
         self.reline(Op { axis, at, count, insert: true });
         let page = &mut self.pages[self.here];
         for i in at..at + count {
@@ -695,6 +826,9 @@ impl Sheet {
             }
             if let Some(w) = width {
                 page.widths[i] = w;
+            }
+            if let Some(h) = height {
+                page.layout.heights.insert(i, h);
             }
         }
         self.recalc_all();
@@ -769,7 +903,7 @@ impl Sheet {
             .page()
             .cells
             .range(Pos::new(r.lo.row, 0)..=Pos::new(r.hi.row, usize::MAX))
-            .filter(|(p, _)| r.contains(**p))
+            .filter(|(p, _)| r.contains(**p) && !self.layout().hidden.contains(&p.row))
             .filter_map(|(p, _)| match self.page().values.get(p) {
                 Some(Value::Num(n)) => Some((*p, *n)),
                 _ => None,
@@ -789,7 +923,7 @@ impl Sheet {
     pub fn set_many(&mut self, edits: impl IntoIterator<Item = (Pos, String)>) {
         self.checkpoint();
         for (p, input) in edits {
-            self.write(p, input);
+            self.enter(p, input);
         }
         self.recalc();
     }
@@ -841,7 +975,7 @@ impl Sheet {
         }
         self.checkpoint();
         for (p, input, style) in out {
-            self.write(p, input);
+            self.enter(p, input);
             self.cell_mut(p).style = style;
         }
         self.recalc();
@@ -882,7 +1016,7 @@ impl Sheet {
     pub fn set_formulas(&mut self, cells: Vec<(Pos, String, Format)>) {
         self.checkpoint();
         for (p, input, format) in cells {
-            self.write(p, input);
+            self.enter(p, input);
             let style = &mut self.cell_mut(p).style;
             if style.format == Format::General {
                 style.format = format;
@@ -895,10 +1029,10 @@ impl Sheet {
     pub fn paste(&mut self, cells: Vec<(Pos, String, Option<Style>)>) {
         self.checkpoint();
         for (p, input, style) in cells {
+            self.enter(p, input);
             if let Some(style) = style {
                 self.cell_mut(p).style = style;
             }
-            self.write(p, input);
         }
         self.recalc();
     }
@@ -949,7 +1083,7 @@ impl Sheet {
             self.here = self.place_of(shape.here).or(self.place_of(open)).unwrap_or(0);
             Shape { gone: all, ..back }
         });
-        let mut back = Step { cells: BTreeMap::new(), shape, pages: Vec::new() };
+        let mut back = Step { shape, ..Step::default() };
         for mut old in step.pages {
             let Some(page) = self.pages.iter_mut().find(|p| p.id == old.id) else { continue };
             // Каким лист знает файл и как он называется, от отмены не зависит.
@@ -963,6 +1097,11 @@ impl Sheet {
             old.given = given.given;
             back.pages.push(std::mem::replace(page, old));
         }
+        for (id, old) in step.layouts {
+            if let Some(page) = self.pages.iter_mut().find(|p| p.id == id) {
+                back.layouts.insert(id, std::mem::replace(&mut page.layout, old));
+            }
+        }
         for ((id, p), old) in step.cells {
             // Лист, которого больше нет, сохранил свои ячейки сам.
             let Some(page) = self.pages.iter_mut().find(|page| page.id == id) else { continue };
@@ -972,8 +1111,8 @@ impl Sheet {
             };
             back.cells.insert((id, p), now);
         }
-        let seen = |id: PageId| back.pages.iter().any(|p| p.id == id) || back.cells.keys().any(|(i, _)| *i == id);
-        let first = back.pages.first().map(|p| p.id).or(back.cells.keys().next().map(|(id, _)| *id));
+        let seen = |id: PageId| back.pages.iter().any(|p| p.id == id) || back.cells.keys().any(|(i, _)| *i == id) || back.layouts.contains_key(&id);
+        let first = back.pages.first().map(|p| p.id).or(back.cells.keys().next().map(|(id, _)| *id)).or(back.layouts.keys().next().copied());
         if back.shape.is_none()
             && !seen(open)
             && let Some(i) = first.and_then(|id| self.place_of(id))
@@ -1041,7 +1180,7 @@ impl Sheet {
         let steps = self.depth.saturating_sub(depth).min(self.undo.len());
         let mut whole = Step::default();
         for s in &self.undo[self.undo.len() - steps..] {
-            whole.absorb(Step { cells: s.cells.clone(), shape: None, pages: s.pages.clone() });
+            whole.absorb(Step { cells: s.cells.clone(), layouts: s.layouts.clone(), pages: s.pages.clone(), ..Step::default() });
         }
         let look = |c: Option<&Cell>| c.map(|c| (c.input.clone(), c.style)).unwrap_or_default();
         let mut out = std::collections::BTreeSet::new();
@@ -1050,6 +1189,21 @@ impl Sheet {
             if now.is_some_and(|now| look(old.as_ref()) != look(now)) {
                 out.insert((*id, *p));
             }
+        }
+        // Подсвечиваем начало объединений и видимые края изменений по строкам.
+        for (id, old) in &whole.layouts {
+            let Some(now) = self.pages.iter().find(|page| page.id == *id).map(|page| &page.layout) else { continue };
+            let mut light = |p| { out.insert((*id, p)); };
+            if old.frozen != now.frozen {
+                light(Pos::default());
+            }
+            for m in old.merges.iter().chain(&now.merges) {
+                if old.merges.contains(m) != now.merges.contains(m) { light(m.lo); }
+            }
+            for r in old.heights.keys().chain(now.heights.keys()) {
+                if old.heights.get(r) != now.heights.get(r) { light(Pos::new(*r, 0)); }
+            }
+            for r in old.hidden.symmetric_difference(&now.hidden) { light(Pos::new(*r, 0)); }
         }
         // Строки, которые просто сдвинулись, не менялись: сначала сдвигаем прежний лист.
         for mut old in whole.pages {
@@ -1093,6 +1247,13 @@ impl Sheet {
         page.cells.entry(p).or_default()
     }
 
+    /// Ввод от пользователя. Под объединением его не видно, и Excel хранить такой отказывается.
+    fn enter(&mut self, p: Pos, input: String) {
+        if input.is_empty() || !self.layout().is_covered(p) {
+            self.write(p, input);
+        }
+    }
+
     fn write(&mut self, p: Pos, input: String) {
         self.cell_mut(p).write(input);
     }
@@ -1115,6 +1276,17 @@ impl Sheet {
         page.given = given;
         self.revision += u64::from(!patches.is_empty());
         self.recalc();
+    }
+
+    /// Принимает чужой вид листа. Шаги, которые сами его меняли, забываются: вернули бы прежний.
+    pub fn adopt_layout(&mut self, new: Layout) {
+        if new == *self.layout() {
+            return;
+        }
+        let id = self.here_id();
+        self.forget(|s| s.layouts.contains_key(&id) || s.pages.iter().any(|p| p.id == id));
+        self.pages[self.here].layout = new;
+        self.revision += 1;
     }
 
     /// Принимает чужой состав листов: порядок, имена, новые и удалённые. Отменить это нельзя, а шаги,

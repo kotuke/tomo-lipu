@@ -7,11 +7,12 @@ use shelf::google::{Api, ApiError, Cloud, Edits, Opened, Pulled, Side, Tab, esca
 use shelf::tr;
 
 use crate::format::Format;
-use crate::formula::{COLS, CalcError, Pos, ROWS, Value, sheet_ref};
+use crate::formula::{COLS, CalcError, Pos, ROWS, Range, Value, sheet_ref};
+use crate::layout::{Layout, ROW};
 use crate::lines::{Axis, Op, reline};
-use crate::sheet::{Entry, Given, HAlign, Page, PageId, Patch, Sheet, Style};
+use crate::sheet::{Entry, Given, HAlign, Line, LineKind, Page, PageId, Patch, Sheet, Style, VAlign};
 use crate::state::{Book, MIN_COL};
-use crate::store::{load_style, save_style};
+use crate::store::{load_layout, load_style, save_layout, save_style};
 
 /// Google считает дни от 1899-12-30, приложение от 1970-01-01.
 const EPOCH: f64 = 25_569.0;
@@ -36,6 +37,8 @@ pub struct Grid {
     cols: usize,
     widths: Vec<u32>,
     cells: BTreeMap<Pos, Known>,
+    /// Вид листа. `None`, если прежняя версия его не читала.
+    look: Option<Layout>,
 }
 
 // --- Ответ Google -------------------------------------------------------------------------------
@@ -100,7 +103,11 @@ fn read_color(v: Option<&Json>) -> Option<u32> {
             _ => 0,
         });
     }
-    let rgb = v.get("rgbColor")?;
+    read_rgb(v.get("rgbColor")?)
+}
+
+fn read_rgb(rgb: &Json) -> Option<u32> {
+    rgb.as_object()?;
     let part = |key: &str| (rgb.get(key).and_then(Json::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u32;
     Some(part("red") << 16 | part("green") << 8 | part("blue"))
 }
@@ -133,6 +140,40 @@ fn read_value(v: Option<&Json>, f: Format) -> Value {
     }
 }
 
+/// Имена сторон в запросах, в нашем порядке.
+const SIDES: [(&str, &str); 4] = [
+    ("top", "userEnteredFormat.borders.top"),
+    ("right", "userEnteredFormat.borders.right"),
+    ("bottom", "userEnteredFormat.borders.bottom"),
+    ("left", "userEnteredFormat.borders.left"),
+];
+
+fn read_line(v: &Json) -> Option<Line> {
+    let kind = match v.get("style")?.as_str()? {
+        "DOTTED" => LineKind::Dotted,
+        "DASHED" => LineKind::Dashed,
+        "SOLID_MEDIUM" => LineKind::Medium,
+        "SOLID_THICK" => LineKind::Thick,
+        "DOUBLE" => LineKind::Double,
+        "SOLID" => LineKind::Thin,
+        _ => return None,
+    };
+    let color = read_color(v.get("colorStyle")).or_else(|| v.get("color").and_then(read_rgb));
+    Some(Line { kind, color: color.filter(|c| *c != 0) })
+}
+
+fn write_line(l: Line) -> Json {
+    let style = match l.kind {
+        LineKind::Thin => "SOLID",
+        LineKind::Medium => "SOLID_MEDIUM",
+        LineKind::Thick => "SOLID_THICK",
+        LineKind::Dashed => "DASHED",
+        LineKind::Dotted => "DOTTED",
+        LineKind::Double => "DOUBLE",
+    };
+    json!({ "style": style, "colorStyle": write_color(l.color.unwrap_or(0)) })
+}
+
 fn read_cell(v: &Json) -> Option<Known> {
     let fmt = |path: &[&str]| at(v, &["userEnteredFormat"]).and_then(|f| at(f, path));
     let style = Style {
@@ -147,6 +188,14 @@ fn read_cell(v: &Json) -> Option<Known> {
             Some("RIGHT") => Some(HAlign::Right),
             _ => None,
         },
+        valign: match fmt(&["verticalAlignment"]).and_then(Json::as_str) {
+            Some("TOP") => Some(VAlign::Top),
+            Some("MIDDLE") => Some(VAlign::Middle),
+            Some("BOTTOM") => Some(VAlign::Bottom),
+            _ => None,
+        },
+        wrap: matches!(fmt(&["wrapStrategy"]).and_then(Json::as_str), Some("WRAP" | "LEGACY_WRAP")),
+        borders: SIDES.map(|(side, _)| fmt(&["borders", side]).and_then(read_line)),
         alert: None,
     };
     let entered = v.get("userEnteredValue");
@@ -166,6 +215,156 @@ fn read_cell(v: &Json) -> Option<Known> {
     };
     let known = Known { entry, style, value: read_value(v.get("effectiveValue"), shown), text: string(v, &["formattedValue"]) };
     (known != Known::default()).then_some(known)
+}
+
+/// Наша строка выше, чем у Google: у них обычная 21 точка.
+const TALLER: f32 = ROW - 21.0;
+
+/// Google не отличает подобранную высоту от заданной вручную. Сохраняем и ту и другую,
+/// иначе у строки с переносом текста после первого же обмена пропадёт заданная высота.
+fn read_look(sheet: &Json) -> Layout {
+    let mut look = Layout::default();
+    let grid = |key: &str| number(sheet, &["properties", "gridProperties", key]);
+    look.frozen = (grid("frozenRowCount").min(ROWS - 1), grid("frozenColumnCount").min(COLS - 1));
+    for m in list(sheet, "merges") {
+        let n = |key: &str| number(m, &[key]);
+        let (lo, hi) = ((n("startRowIndex"), n("startColumnIndex")), (n("endRowIndex"), n("endColumnIndex")));
+        if hi.0 > lo.0 && hi.1 > lo.1 && hi.0 <= ROWS && hi.1 <= COLS {
+            let range = Range::new(Pos::new(lo.0, lo.1), Pos::new(hi.0 - 1, hi.1 - 1));
+            if !range.is_single() {
+                look.merges.push(range);
+            }
+        }
+    }
+    // Объединения в Google уже не пересекаются. Сортируем их один раз на весь лист.
+    look.merges.sort_by_key(|m| m.lo);
+    for data in list(sheet, "data") {
+        let from = number(data, &["startRow"]);
+        for (i, v) in list(data, "rowMetadata").enumerate().take_while(|(i, _)| from + i < ROWS) {
+            let row = from + i;
+            if v.get("hiddenByUser").and_then(Json::as_bool) == Some(true) {
+                look.hidden.insert(row);
+            }
+            let px = v.get("pixelSize").and_then(Json::as_f64).unwrap_or(21.0) as f32;
+            if px != 21.0 {
+                look.resize(row, Some(px + TALLER));
+            }
+        }
+    }
+    look
+}
+
+fn write_range(id: i64, r: Range) -> Json {
+    json!({
+        "sheetId": id,
+        "startRowIndex": r.lo.row as i64,
+        "endRowIndex": (r.hi.row + 1) as i64,
+        "startColumnIndex": r.lo.col as i64,
+        "endColumnIndex": (r.hi.col + 1) as i64,
+    })
+}
+
+fn row_range(id: i64, run: &[usize]) -> Json {
+    json!({
+        "sheetId": id, "dimension": "ROWS",
+        "startIndex": run[0] as i64, "endIndex": (run[run.len() - 1] + 1) as i64,
+    })
+}
+
+fn write_rows(id: i64, run: &[usize], field: &str, value: Json) -> Json {
+    json!({ "updateDimensionProperties": {
+        "range": row_range(id, run),
+        "properties": Json::Object(vec![(field.to_owned(), value)]),
+        "fields": field,
+    } })
+}
+
+/// Google не даёт провести границу закрепления через объединение. Отступаем до его начала,
+/// проверяя и те объединения, в которые могла попасть новая граница.
+fn compatible(page: &Page, mut look: Layout) -> Layout {
+    // Пока один объединял ячейки, другой мог вписать что-то в пустую ячейку под объединением.
+    // Значения важнее оформления: нельзя ни закрыть их здесь, ни стереть запросом mergeCells.
+    if !look.merges.is_empty() {
+        let filled: Vec<Pos> = page.cells().filter(|(_, s, _)| !s.is_empty()).map(|(p, ..)| p).collect();
+        look.merges.retain(|m| {
+            let start = filled.partition_point(|p| *p <= m.lo);
+            !filled[start..].iter().take_while(|p| **p <= m.hi).any(|p| m.contains(*p))
+        });
+    }
+    let edge = |axis: Axis, count: usize| {
+        let mut n = count.min(axis.count() - 1);
+        while let Some(m) = look.merges.iter().find(|m| axis.of(m.lo) < n && n <= axis.of(m.hi)) {
+            n = axis.of(m.lo);
+        }
+        n
+    };
+    look.frozen = (edge(Axis::Rows, look.frozen.0), edge(Axis::Cols, look.frozen.1));
+    look
+}
+
+/// Снять старые объединения нужно до записи новых значений, а объединить — после неё.
+/// Закрепление меняется между этими шагами, когда оно не пересекает ни старые, ни новые области.
+struct Dressing {
+    before: Vec<Json>,
+    after: Vec<Json>,
+    rows: usize,
+    cols: usize,
+}
+
+fn dress(id: i64, old: &Layout, new: &Layout) -> Dressing {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let (mut rows, mut cols) = (0, 0);
+    let changed = old.merges != new.merges;
+    for m in old.merges.iter().filter(|m| changed && !new.merges.contains(m)) {
+        before.push(json!({ "unmergeCells": { "range": write_range(id, *m) } }));
+    }
+    // Сначала показать, затем скрыть: у листа должна оставаться хотя бы одна видимая строка.
+    for hidden in [false, true] {
+        let flips: Vec<usize> = if hidden { new.hidden.difference(&old.hidden) } else { old.hidden.difference(&new.hidden) }
+            .copied().collect();
+        for run in flips.chunk_by(|a, b| a + 1 == *b) {
+            let out = if hidden { &mut after } else { &mut before };
+            out.push(write_rows(id, run, "hiddenByUser", hidden.into()));
+            rows = rows.max(run[run.len() - 1] + 1);
+        }
+    }
+    if old.frozen != new.frozen {
+        let fields = match (old.frozen.0 != new.frozen.0, old.frozen.1 != new.frozen.1) {
+            (true, true) => "gridProperties.frozenRowCount,gridProperties.frozenColumnCount",
+            (true, false) => "gridProperties.frozenRowCount",
+            _ => "gridProperties.frozenColumnCount",
+        };
+        before.push(json!({ "updateSheetProperties": {
+            "properties": { "sheetId": id, "gridProperties": {
+                "frozenRowCount": new.frozen.0 as i64, "frozenColumnCount": new.frozen.1 as i64,
+            } },
+            "fields": fields,
+        } }));
+    }
+    if old.frozen != new.frozen || old.hidden != new.hidden {
+        let mut first = new.frozen.0;
+        while new.hidden.contains(&first) {
+            first += 1;
+        }
+        rows = rows.max(first + 1);
+        cols = new.frozen.1 + 1;
+    }
+    for m in new.merges.iter().filter(|m| changed && !old.merges.contains(m)) {
+        rows = rows.max(m.hi.row + 1);
+        cols = cols.max(m.hi.col + 1);
+        after.push(json!({ "mergeCells": { "range": write_range(id, *m), "mergeType": "MERGE_ALL" } }));
+    }
+    let keys: BTreeSet<usize> = old.heights.keys().chain(new.heights.keys()).copied().collect();
+    let changed: Vec<usize> = keys.into_iter().filter(|r| old.heights.get(r) != new.heights.get(r)).collect();
+    for run in changed.chunk_by(|a, b| a + 1 == *b && new.heights.get(a) == new.heights.get(b)) {
+        after.push(match new.heights.get(&run[0]) {
+            Some(h) => write_rows(id, run, "pixelSize", ((h - TALLER).max(2.0) as i64).into()),
+            None => json!({ "autoResizeDimensions": { "dimensions": row_range(id, run) } }),
+        });
+        rows = rows.max(run[run.len() - 1] + 1);
+    }
+    Dressing { before, after, rows, cols }
 }
 
 fn read_grid(sheet: &Json) -> Grid {
@@ -191,14 +390,17 @@ fn read_grid(sheet: &Json) -> Grid {
         }
     }
     let size = |key: &str| number(sheet, &["properties", "gridProperties", key]);
-    Grid { rows: size("rowCount"), cols: size("columnCount"), widths, cells }
+    let look = Some(read_look(sheet));
+    Grid { rows: size("rowCount"), cols: size("columnCount"), widths, cells, look }
 }
 
 // --- Запросы ------------------------------------------------------------------------------------
 
 const CELL_MASK: &str = "userEnteredValue,effectiveValue,formattedValue,effectiveFormat.numberFormat,\
                          userEnteredFormat(numberFormat,textFormat(bold,italic,foregroundColorStyle),\
-                         backgroundColorStyle,horizontalAlignment)";
+                         backgroundColorStyle,horizontalAlignment,verticalAlignment,wrapStrategy,\
+                         borders(top(style,colorStyle,color),right(style,colorStyle,color),\
+                         bottom(style,colorStyle,color),left(style,colorStyle,color)))";
 
 fn book_url(api: &Api, file: &str) -> String {
     format!("{}/v4/spreadsheets/{}", api.hosts.sheets, escape(file))
@@ -207,8 +409,10 @@ fn book_url(api: &Api, file: &str) -> String {
 /// Читает листы вместе с ячейками. Просим только то, что есть: за краем листа Google отвечает ошибкой.
 fn fetch(api: &Api, file: &str, sheets: &[(i64, usize, usize)]) -> Result<Json, ApiError> {
     let mask = format!(
-        "properties.title,sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),\
-         data(startRow,startColumn,rowData.values({CELL_MASK}),columnMetadata.pixelSize))"
+        "properties.title,sheets(properties(sheetId,title,\
+         gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount)),merges,\
+         data(startRow,startColumn,rowData.values({CELL_MASK}),columnMetadata.pixelSize,\
+         rowMetadata(pixelSize,hiddenByUser)))"
     );
     let filters: Vec<Json> = sheets
         .iter()
@@ -229,7 +433,7 @@ fn fetch(api: &Api, file: &str, sheets: &[(i64, usize, usize)]) -> Result<Json, 
 /// Свойства листов без ячеек.
 fn outline(api: &Api, file: &str) -> Result<Json, ApiError> {
     let mask = "properties.title,sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)),\
-                charts.chartId,merges)";
+                charts.chartId)";
     api.get(&format!("{}?fields={}", book_url(api, file), escape(mask)))
 }
 
@@ -256,9 +460,6 @@ fn notes(sheet: &Json) -> Vec<String> {
     if list(sheet, "charts").next().is_some() {
         out.push(tr!("Charts aren’t shown here. They stay in Google.").into());
     }
-    if list(sheet, "merges").next().is_some() {
-        out.push(tr!("Merged cells look separate here. They stay merged in Google.").into());
-    }
     out
 }
 
@@ -275,6 +476,9 @@ fn between(a: &Known, b: &Known) -> Patch {
         color: (a.style.color != b.style.color).then_some(b.style.color),
         fill: (a.style.fill != b.style.fill).then_some(b.style.fill),
         align: (a.style.align != b.style.align).then_some(b.style.align),
+        valign: (a.style.valign != b.style.valign).then_some(b.style.valign),
+        wrap: (a.style.wrap != b.style.wrap).then_some(b.style.wrap),
+        borders: std::array::from_fn(|i| (a.style.borders[i] != b.style.borders[i]).then_some(b.style.borders[i])),
     }
 }
 
@@ -291,6 +495,9 @@ fn keep_ours(theirs: Patch, ours: &Patch) -> Patch {
         color: free(theirs.color, &ours.color),
         fill: free(theirs.fill, &ours.fill),
         align: free(theirs.align, &ours.align),
+        valign: free(theirs.valign, &ours.valign),
+        wrap: free(theirs.wrap, &ours.wrap),
+        borders: std::array::from_fn(|i| free(theirs.borders[i], &ours.borders[i])),
     }
 }
 
@@ -354,6 +561,25 @@ fn cell_data(patch: &Patch, new: &Known, moved: bool) -> (Vec<&'static str>, Jso
         });
         put(&mut format, "userEnteredFormat.horizontalAlignment", "horizontalAlignment", v);
     }
+    if patch.valign.is_some() {
+        let v = new.style.valign.map(|a| match a {
+            VAlign::Top => "TOP".into(),
+            VAlign::Middle => "MIDDLE".into(),
+            VAlign::Bottom => "BOTTOM".into(),
+        });
+        put(&mut format, "userEnteredFormat.verticalAlignment", "verticalAlignment", v);
+    }
+    if patch.wrap.is_some() {
+        let v = new.style.wrap.then(|| "WRAP".into());
+        put(&mut format, "userEnteredFormat.wrapStrategy", "wrapStrategy", v);
+    }
+    let mut lines: Vec<(String, Json)> = Vec::new();
+    for (i, (side, name)) in SIDES.into_iter().enumerate().filter(|(i, _)| patch.borders[*i].is_some()) {
+        put(&mut lines, name, side, new.style.borders[i].map(write_line));
+    }
+    if !lines.is_empty() {
+        format.push(("borders".into(), Json::Object(lines)));
+    }
     if !font.is_empty() {
         format.push(("textFormat".into(), Json::Object(font)));
     }
@@ -409,11 +635,25 @@ impl Grid {
             op.count = op.count.min(*size - op.at);
             *size -= op.count;
         }
-        // Оформление новые строки берут у предыдущей.
+        // inheritFromBefore=false в начале листа означает наследование от следующей строки.
+        let source = op.at.saturating_sub(1);
+        if let Some(look) = &mut self.look {
+            let height = look.heights.get(&source).copied();
+            let hidden = look.hidden.contains(&source);
+            look.apply(op);
+            if op.insert && op.axis == Axis::Rows {
+                for r in op.at..op.at + op.count {
+                    look.resize(r, height);
+                    if hidden {
+                        look.hidden.insert(r);
+                    }
+                }
+            }
+        }
         let like: Vec<(Pos, Style)> = self
             .cells
             .iter()
-            .filter(|(p, k)| op.insert && op.axis.of(**p) + 1 == op.at && k.style != Style::default())
+            .filter(|(p, k)| op.insert && op.axis.of(**p) == source && k.style != Style::default())
             .map(|(p, k)| (*p, k.style))
             .collect();
         for (p, mut k) in std::mem::take(&mut self.cells) {
@@ -431,7 +671,7 @@ impl Grid {
         if op.axis == Axis::Cols {
             // Столбцам за краем ширину даём нашу: отправлять о них нечего.
             let old = std::mem::replace(&mut self.widths, vec![crate::sheet::WIDTH as u32; COLS]);
-            let new = op.at.checked_sub(1).map_or(WIDTH, |i| old[i]);
+            let new = old[source];
             for (i, w) in old.iter().enumerate() {
                 if let Some(i) = op.moved(i).filter(|i| *i < COLS) {
                     self.widths[i] = *w;
@@ -446,7 +686,7 @@ impl Grid {
 
     /// Новый лист.
     fn blank() -> Self {
-        Self { rows: SIZE.0, cols: SIZE.1, widths: vec![WIDTH; COLS], cells: BTreeMap::new() }
+        Self { rows: SIZE.0, cols: SIZE.1, widths: vec![WIDTH; COLS], cells: BTreeMap::new(), look: Some(Layout::default()) }
     }
 
     fn given(&self) -> HashMap<Pos, Given> {
@@ -493,7 +733,8 @@ impl Grid {
             .collect();
         let last = self.widths.iter().rposition(|w| *w != WIDTH).map_or(0, |i| i + 1);
         let widths: Vec<Json> = self.widths[..last].iter().map(|w| i64::from(*w).into()).collect();
-        json!({ "rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells })
+        let look = self.look.as_ref().map_or(Json::Null, |l| save_layout(l).unwrap_or(json!({})));
+        json!({ "rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells, "look": look })
     }
 
     fn load(v: &Json) -> Option<Self> {
@@ -529,11 +770,15 @@ impl Grid {
             let known = Known { entry, style: load_style(style)?, value: value(shown)?, text: text.as_str()?.to_owned() };
             cells.insert(p, known);
         }
+        let look = match v.get("look") {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(load_layout(v)?),
+        };
         let widths: Option<Vec<u32>> = v.get("widths")?.as_array()?.iter().map(|w| Some(w.as_f64()? as u32)).collect();
         // Прежние версии знали меньше столбцов.
         let mut widths = widths.filter(|w| w.len() <= COLS)?;
         widths.resize(COLS, WIDTH);
-        Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells })
+        Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells, look })
     }
 
     fn page(&self, id: PageId, name: &str) -> Page {
@@ -541,6 +786,7 @@ impl Grid {
         let cells = self.cells.iter().filter(|(_, c)| c.entry != Entry::Empty || c.style != Style::default());
         page.fill(cells.map(|(p, c)| (*p, c.entry.input(c.style.format), c.style)));
         page.widths = std::array::from_fn(|c| self.width(c));
+        page.layout = self.look.clone().unwrap_or_default();
         page
     }
 
@@ -584,6 +830,41 @@ impl Grid {
             }
         }
         sheet.adopt(patches, remote.given());
+        // Как у ячеек, свои изменения важнее только в месте пересечения. Не откатываем
+        // высоты и скрытие других строк, независимые объединения и другую ось закрепления.
+        let empty = Layout::default();
+        let base = self.look.as_ref().unwrap_or(&empty);
+        let theirs = remote.look.as_ref().unwrap_or(&empty);
+        let mut mine = sheet.layout().clone();
+        for r in base.heights.keys().chain(theirs.heights.keys()) {
+            if mine.heights.get(r) == base.heights.get(r) {
+                mine.resize(*r, theirs.heights.get(r).copied());
+            }
+        }
+        for r in base.hidden.symmetric_difference(&theirs.hidden) {
+            if theirs.hidden.contains(r) {
+                mine.hidden.insert(*r);
+            } else {
+                mine.hidden.remove(r);
+            }
+        }
+        if mine.frozen.0 == base.frozen.0 {
+            mine.frozen.0 = theirs.frozen.0;
+        }
+        if mine.frozen.1 == base.frozen.1 {
+            mine.frozen.1 = theirs.frozen.1;
+        }
+        if mine.merges == base.merges {
+            mine.merges.clone_from(&theirs.merges);
+        } else if theirs.merges != base.merges {
+            mine.merges.retain(|m| !base.merges.contains(m) || theirs.merges.contains(m));
+            for m in &theirs.merges {
+                if !base.merges.contains(m) && !mine.merges.iter().any(|own| own.meets(*m)) {
+                    mine.merge(*m);
+                }
+            }
+        }
+        sheet.adopt_layout(compatible(&sheet.pages()[sheet.here()], mine));
     }
 
     /// Запросы, которые сделают лист `id` в Google таким же, как `page`, и каким он тогда станет.
@@ -608,6 +889,9 @@ impl Grid {
                 after.cells.insert(p, new);
             }
         }
+        let empty = Layout::default();
+        let old_look = self.look.as_ref().unwrap_or(&empty);
+        let dressing = dress(id, old_look, &page.layout);
         let mut requests = Vec::new();
         let mut resized = Vec::new();
         for c in 0..COLS {
@@ -618,7 +902,10 @@ impl Grid {
             }
         }
         let far = cells.iter().fold((0, 0), |(r, c), (p, ..)| (r.max(p.row + 1), c.max(p.col + 1)));
-        let far = (far.0, far.1.max(resized.last().map_or(0, |c| c + 1)));
+        let far = (far.0.max(dressing.rows), far.1.max(dressing.cols).max(resized.last().map_or(0, |c| c + 1)));
+        if old_look != &page.layout {
+            after.look = Some(page.layout.clone());
+        }
         for (kind, need, have) in [("ROWS", far.0, &mut after.rows), ("COLUMNS", far.1, &mut after.cols)] {
             if need > *have {
                 requests.push(json!({ "appendDimension": {
@@ -627,6 +914,7 @@ impl Grid {
                 *have = need;
             }
         }
+        requests.extend(dressing.before);
         for run in resized.chunk_by(|a, b| a + 1 == *b && after.widths[*a] == after.widths[*b]) {
             requests.push(json!({ "updateDimensionProperties": {
                 "range": {
@@ -647,6 +935,7 @@ impl Grid {
                 "fields": b.mask.join(","),
             } }));
         }
+        requests.extend(dressing.after);
         (requests, after)
     }
 }
@@ -711,9 +1000,24 @@ impl Grids {
                         }
                     }
                 }
+                let id = tab.unwrap_or(out.leaves[at].id);
+                let dimension = if op.axis == Axis::Rows { "ROWS" } else { "COLUMNS" };
+                if !op.insert {
+                    // Нельзя удалить последнюю незакреплённую строку или столбец.
+                    let grid = &mut out.leaves[at].grid;
+                    let frozen = grid.look.as_ref().map_or((0, 0), |l| l.frozen);
+                    let (size, locked) = match op.axis {
+                        Axis::Rows => (&mut grid.rows, frozen.0),
+                        Axis::Cols => (&mut grid.cols, frozen.1),
+                    };
+                    if *size == locked {
+                        requests.push(json!({ "appendDimension": { "sheetId": id, "dimension": dimension, "length": 1 } }));
+                        *size += 1;
+                    }
+                }
                 let range = json!({
-                    "sheetId": tab.unwrap_or(out.leaves[at].id),
-                    "dimension": if op.axis == Axis::Rows { "ROWS" } else { "COLUMNS" },
+                    "sheetId": id,
+                    "dimension": dimension,
                     "startIndex": op.at as i64,
                     "endIndex": (op.at + op.count) as i64,
                 });
@@ -854,6 +1158,7 @@ impl Cloud<Book> for Grids {
                 sheet.on(at, |s| {
                     *s.widths_mut() = std::array::from_fn(|c| l.grid.width(c));
                     s.adopt(&patches, l.grid.given());
+                    s.adopt_layout(l.grid.look.clone().unwrap_or_default());
                 });
             }
         }
@@ -866,6 +1171,13 @@ impl Cloud<Book> for Grids {
     }
 
     fn edits(&self, tab: &str, body: &mut Book, _: &mut bool) -> Option<Edits<Self>> {
+        for i in 0..body.sheet.pages().len() {
+            let page = &body.sheet.pages()[i];
+            let look = compatible(page, page.layout.clone());
+            if look != page.layout {
+                body.sheet.on(i, |s| s.adopt_layout(look));
+            }
+        }
         let shape = shelf::Body::shape(body);
         if let Some(id) = only(tab) {
             // Остальные листы придут со следующим взглядом, а пока отправляем только этот.
@@ -957,7 +1269,10 @@ fn read_all(api: &Api, file: &str) -> Result<(String, Grids, Vec<String>), ApiEr
             seen.push(n);
         }
     }
-    Ok((string(&full, &["properties", "title"]), Grids::new(sheets.iter().filter_map(leaf).collect()), seen))
+    // Если между двумя запросами изменился состав книги, повторим чтение. Пропуск листа
+    // в неполном ответе нельзя принимать за его удаление.
+    let leaves = sheets.iter().map(leaf).collect::<Option<_>>().ok_or(ApiError::Busy)?;
+    Ok((string(&full, &["properties", "title"]), Grids::new(leaves), seen))
 }
 
 
@@ -1104,6 +1419,240 @@ mod tests {
         assert_eq!(sent.get("numberValue").and_then(Json::as_f64), Some(20_000.0 + EPOCH));
     }
 
+    fn range(a: &str, b: &str) -> Range {
+        Range::new(p(a), p(b))
+    }
+
+    #[test]
+    fn grid_offsets_and_legacy_styles_are_preserved() {
+        let grid = read_grid(&json!({
+            "properties": { "gridProperties": { "rowCount": 12, "columnCount": 10 } },
+            "data": [{
+                "startRow": 5, "startColumn": 2,
+                "rowMetadata": [{ "hiddenByFilter": true }, { "hiddenByUser": true, "pixelSize": 60 }],
+                "rowData": [{ "values": [{ "userEnteredFormat": {
+                    "verticalAlignment": "BOTTOM", "wrapStrategy": "LEGACY_WRAP",
+                    "borders": { "left": { "style": "SOLID", "color": { "blue": 1.0 } } },
+                } }] }],
+            }],
+        }));
+        let page = grid.page(0, "Offsets");
+        assert_eq!(page.layout.hidden, BTreeSet::from([6]));
+        assert_eq!(page.layout.heights, BTreeMap::from([(6, 65.0)]));
+        let style = page.style(p("C6"));
+        assert!(style.wrap && style.valign == Some(VAlign::Bottom));
+        assert_eq!(style.borders[3], Some(Line { kind: LineKind::Thin, color: Some(0xFF) }));
+        assert!(grid.edits(0, &page).0.is_empty());
+    }
+
+    #[test]
+    fn layout_and_borders_survive_reopening_and_can_be_cleared() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            let mut b = fake_google::sheets::Book::new("Layout");
+            (b.tabs[0].rows, b.tabs[0].cols) = (2, 2);
+            g.sheets.insert("layout".into(), b);
+        });
+        let mut s = Sync::open(google.port, "layout");
+        let sheet = &mut s.book.sheet;
+        sheet.set(p("D4"), "Header");
+        sheet.merge(range("C3", "F4"));
+        sheet.lay(|l| {
+            l.frozen = (2, 1);
+            l.hidden.extend([6, 7]);
+            l.resize(2, Some(55.0));
+            l.resize(3, Some(55.0));
+        });
+        sheet.restyle(range("C3", "C3"), |st| {
+            st.wrap = true;
+            st.valign = Some(VAlign::Middle);
+            st.borders = [LineKind::Double, LineKind::Medium, LineKind::Dashed, LineKind::Dotted]
+                .map(|kind| Some(Line { kind, color: Some(0xAB_230F) }));
+        });
+        let (look, style) = (sheet.layout().clone(), sheet.style(p("C3")));
+        s.round();
+        google.lock(|g| {
+            let t = &g.sheets["layout"].tabs[0];
+            assert_eq!((t.rows, t.cols, t.frozen), (8, 6, (2, 1)));
+            assert_eq!(t.heights, BTreeMap::from([(2, 50), (3, 50)]));
+            assert_eq!(t.hidden, BTreeSet::from([6, 7]));
+            assert_eq!(t.merges, [fake_google::sheets::Merge { rows: 2..4, cols: 2..6 }]);
+            let f = &t.cells[&(2, 2)].format;
+            assert_eq!(string(&f["borders.right"], &["style"]), "SOLID_MEDIUM");
+            assert_eq!(f["wrapStrategy"].as_str(), Some("WRAP"));
+        });
+        assert_eq!(Grids::load(&parse_owned(&s.base.save().to_string()).unwrap()).unwrap(), s.base);
+        let mut other = Sync::open(google.port, "layout");
+        assert_eq!(other.see("C3"), "Header");
+        assert_eq!(*other.book.sheet.layout(), look);
+        assert_eq!(other.book.sheet.style(p("C3")), style);
+        other.book.sheet.lay(|l| *l = Layout::default());
+        other.book.sheet.set(p("D4"), "Visible again");
+        other.book.sheet.restyle(range("C3", "C3"), |st| *st = Style::default());
+        other.round();
+        s.round();
+        assert_eq!(s.see("D4"), "Visible again");
+        assert_eq!(*s.book.sheet.layout(), Layout::default());
+        assert_eq!(s.book.sheet.style(p("C3")), Style::default());
+        google.lock(|g| {
+            let t = &g.sheets["layout"].tabs[0];
+            assert!(t.merges.is_empty() && t.heights.is_empty() && t.hidden.is_empty());
+            assert_eq!(t.frozen, (0, 0));
+            assert!(t.cells[&(2, 2)].format.is_empty());
+        });
+    }
+
+    #[test]
+    fn layout_edits_combine_by_row_axis_merge_and_border_side() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        let thin = Some(Line { kind: LineKind::Thin, color: None });
+        let thick = Some(Line { kind: LineKind::Thick, color: Some(0x12_3456) });
+        a.book.sheet.lay(|l| {
+            l.frozen.0 = 1;
+            l.hidden.insert(3);
+            l.resize(1, Some(45.0));
+            l.resize(2, Some(42.0));
+            l.merge(range("D2", "E2"));
+        });
+        b.book.sheet.lay(|l| {
+            l.frozen.1 = 2;
+            l.hidden.insert(4);
+            l.resize(2, Some(66.0));
+            l.resize(3, Some(48.0));
+            l.merge(range("D3", "E4"));
+        });
+        a.book.sheet.restyle(range("A1", "A1"), |st| {
+            st.borders[0] = thin;
+            st.valign = Some(VAlign::Top);
+        });
+        b.book.sheet.restyle(range("A1", "A1"), |st| {
+            st.borders[1] = thick;
+            st.wrap = true;
+        });
+        a.round();
+        b.round();
+        a.round();
+        let fresh = Sync::open(google.port, "budget");
+        for s in [&a, &b, &fresh] {
+            let l = s.book.sheet.layout();
+            assert_eq!(l.frozen, (1, 2));
+            assert_eq!(l.hidden, BTreeSet::from([3, 4]));
+            assert_eq!(l.heights, BTreeMap::from([(1, 45.0), (2, 66.0), (3, 48.0)]));
+            assert_eq!(l.merges, [range("D2", "E2"), range("D3", "E4")]);
+            let st = s.book.sheet.style(p("A1"));
+            assert!(st.bold && st.wrap && st.valign == Some(VAlign::Top));
+            assert_eq!(st.borders, [thin, thick, None, None]);
+        }
+        a.book.sheet.restyle(range("A1", "A1"), |st| st.borders[0] = None);
+        a.round();
+        b.round();
+        assert_eq!(b.book.sheet.style(p("A1")).borders, [None, thick, None, None]);
+    }
+
+    #[test]
+    fn a_merge_never_discards_a_concurrent_value() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        a.book.sheet.merge(range("D1", "E2"));
+        b.book.sheet.set(p("E2"), "new");
+        b.book.sheet.merge(range("D3", "F3"));
+        a.book.sheet.set(p("E3"), "also new");
+        a.round();
+        b.round();
+        a.round();
+        let fresh = Sync::open(google.port, "budget");
+        for s in [&a, &b, &fresh] {
+            assert!(s.book.sheet.layout().merges.is_empty());
+            assert_eq!([s.see("E2"), s.see("E3")], ["new", "also new"]);
+        }
+    }
+
+    #[test]
+    fn freeze_does_not_cut_merges_or_block_other_changes() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut s = Sync::open(google.port, "budget");
+        s.book.sheet.lay(|l| l.frozen = (3, 4));
+        s.round();
+        s.book.sheet.merge(range("D3", "F4"));
+        s.book.sheet.set(p("D3"), "title");
+        s.round();
+        assert_eq!(s.book.sheet.layout().frozen, (2, 3));
+        s.book.sheet.lay(|l| l.frozen = (3, 6));
+        s.round();
+        let fresh = Sync::open(google.port, "budget");
+        assert_eq!(fresh.book.sheet.layout().frozen, (2, 6));
+        assert_eq!(fresh.book.sheet.layout().merges, [range("D3", "F4")]);
+        assert_eq!(fresh.see("D3"), "title");
+    }
+
+    #[test]
+    fn layout_moves_with_inserted_and_deleted_dimensions() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut s = Sync::open(google.port, "budget");
+        s.book.sheet.lay(|l| {
+            l.merge(range("D4", "F6"));
+            l.hidden.insert(1);
+            l.resize(1, Some(39.0));
+            l.frozen = (3, 2);
+        });
+        s.round();
+        s.book.sheet.insert(Axis::Rows, 2, 2, Some(1)).unwrap();
+        s.book.sheet.insert(Axis::Cols, 0, 1, None).unwrap();
+        let shape = shelf::Body::shape(&s.book).unwrap();
+        s.push();
+        shelf::Body::synced(&mut s.book, &shape);
+        s.round();
+        let fresh = Sync::open(google.port, "budget");
+        let look = fresh.book.sheet.layout();
+        assert_eq!(look.merges, [range("E6", "G8")]);
+        assert_eq!(look.frozen, (5, 3));
+        assert_eq!(look.hidden, BTreeSet::from([1]));
+        assert_eq!(look.heights, BTreeMap::from([(1, 39.0), (2, 39.0), (3, 39.0)]));
+        s.book.sheet.delete(Axis::Rows, 1, 1);
+        s.book.sheet.delete(Axis::Cols, 5, 1);
+        let shape = shelf::Body::shape(&s.book).unwrap();
+        s.push();
+        shelf::Body::synced(&mut s.book, &shape);
+        s.round();
+        let fresh = Sync::open(google.port, "budget");
+        let look = fresh.book.sheet.layout();
+        assert_eq!(look.merges, [range("E5", "F7")]);
+        assert_eq!(look.frozen, (4, 3));
+        assert!(look.hidden.is_empty());
+        assert_eq!(look.heights, BTreeMap::from([(1, 39.0), (2, 39.0)]));
+    }
+
+    #[test]
+    fn an_old_link_learns_layout_without_overwriting_google() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            g.fill_with_samples();
+            let t = &mut g.sheets.get_mut("budget").unwrap().tabs[0];
+            t.hidden.insert(5);
+            t.heights.insert(4, 30);
+            t.frozen = (1, 0);
+            t.merges.push(fake_google::sheets::Merge { rows: 1..3, cols: 4..6 });
+        });
+        let mut s = Sync::open(google.port, "budget");
+        let want = s.book.sheet.layout().clone();
+        let mut saved = s.base.leaves[0].grid.save();
+        let Json::Object(fields) = &mut saved else { unreachable!() };
+        fields.retain(|(k, _)| k != "look");
+        s.base.leaves[0].grid = Grid::load(&saved).unwrap();
+        s.book = s.base.body();
+        assert_eq!(s.push(), 0);
+        assert!(s.pull(None).unwrap());
+        assert_eq!(*s.book.sheet.layout(), want);
+        assert_eq!(s.push(), 0);
+    }
+
     #[test]
     fn clashes_are_named_and_resolved_either_way() {
         let google = fake_google::start(0);
@@ -1236,7 +1785,7 @@ mod tests {
             }
             b.tabs[0].put(30, 1, json!({ "formulaValue": "=SUM(A2:A30)" }));
             b.tabs[1].put(1, 0, json!({ "formulaValue": "=A!B31+1" }));
-            // Рамку мы не видим, но она должна уехать вместе со своей строкой.
+            // Вставка строк не должна менять ширину столбца.
             b.tabs[0].widths.insert(0, 170);
             b.answers.insert("=SUM(A2:A30)".into(), (json!({ "numberValue": 435.0 }), "435".into()));
             b.answers.insert("=A!B31+1".into(), (json!({ "numberValue": 436.0 }), "436".into()));

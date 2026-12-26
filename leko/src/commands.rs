@@ -6,11 +6,14 @@
 use rune::rune_json::{Value as Json, json};
 use shelf::commands::{Args, Command, Commands, FIND, Kind, Lit, Param};
 
-use crate::formula::{COLS, Pos, ROWS, Range, Value, sheet_ref};
+use crate::formula::{COLS, Pos, ROWS, Range, Value, col_index, sheet_ref};
 use crate::lines::Axis;
-use crate::sheet::{HAlign, Page, PageId, Sheet};
+use crate::sheet::{Page, PageId, Sheet, Style};
 use crate::state::Book;
-use crate::store::{load_style, save_style};
+use crate::store::save_style;
+
+#[path = "commands_format.rs"]
+mod looks;
 
 /// Столько ячеек команда читает или пишет за раз.
 const MOST: usize = 2000;
@@ -22,14 +25,14 @@ const SHEET: &str = "The name of the sheet. The one that is open if omitted.";
 static ALL: [Command; 9] = [
     Command {
         name: "read",
-        about: "Read the filled cells of a sheet. `sheets` lists all sheets of the workbook. Formulas reach another sheet as =Budget!B2 or ='Next year'!B2. A plain cell is just its input. Others also have `shown` if that differs, the number `format` and looks such as `bold` and `fill`. Large sheets come in parts: `next` is the row to continue from.",
+        about: "Read filled cells, even in hidden rows. Give a range to include formatted blanks. `sheets` lists all sheets. Formulas reach another sheet as =Budget!B2 or ='Next year'!B2. Plain cells are just input. Others include `shown` if it differs, the number `format` and styles; `borders` lists top, right, bottom, left (e.g. thin-ff0000). `layout` gives merges, row heights and hidden row ranges (1-based), and counts of frozen rows and columns. `next` is the row to continue from.",
         params: &[Param::may("range", Kind::Text, "Cells such as B2:D10, B:C or 2:5. The whole sheet if omitted."), Param::may("sheet", Kind::Text, SHEET)],
         edits: false,
     },
     FIND,
     Command {
         name: "write",
-        about: "Write a block of cells, as if typed. Formulas start with = and use English function names, commas between arguments and a point in decimals. Strings such as $5, 10% or 2027-04-10 become amounts, percents and dates; a leading ' keeps text as it is.",
+        about: "Write a block of cells, as if typed. For merged cells write only to the top left. Formulas start with = and use English function names, commas between arguments and a point in decimals. Strings such as $5, 10% or 2027-04-10 become amounts, percents and dates; a leading ' keeps text as it is.",
         params: &[
             Param::must("at", Kind::Text, "The top left cell, such as B2."),
             Param::must("rows", Kind::Cells, "Rows of cells. null leaves a cell as it is, an empty string clears it."),
@@ -53,21 +56,7 @@ static ALL: [Command; 9] = [
         params: &[Param::must("range", Kind::Text, RANGE), Param::may("sheet", Kind::Text, SHEET)],
         edits: true,
     },
-    Command {
-        name: "format",
-        about: "Change how cells look. What is omitted stays the same.",
-        params: &[
-            Param::must("range", Kind::Text, RANGE),
-            Param::may("number", Kind::Text, "general, number, date, percent0 to percent2, currency (US dollars) or currency-<code>, such as currency-eur or currency-rub."),
-            Param::may("bold", Kind::Flag, "Bold text."),
-            Param::may("italic", Kind::Flag, "Italic text."),
-            Param::may("color", Kind::Text, "Text color as #rrggbb, or none."),
-            Param::may("fill", Kind::Text, "Fill color as #rrggbb, or none."),
-            Param::may("align", Kind::OneOf(&["left", "center", "right", "auto"]), "Horizontal alignment."),
-            Param::may("sheet", Kind::Text, SHEET),
-        ],
-        edits: true,
-    },
+    looks::FORMAT,
     Command {
         name: "insert",
         about: "Insert empty rows or columns and move the rest of the sheet. Formulas keep pointing at the same cells, and ranges that contain the place grow. New rows look like the row above. Use it whenever something has to go between filled rows or columns.",
@@ -82,11 +71,17 @@ static ALL: [Command; 9] = [
     },
     Command {
         name: "sheet",
-        about: "Add, rename or remove a sheet of the workbook. Renaming also updates the formulas that use the sheet.",
+        about: "Manage sheets (renaming updates formulas), freeze panes, sort visible rows or filter rows. Headers and totals are detected automatically. Read again after sorting before editing moved rows. Filtering hides whole rows without deleting them. Use unfilter to show all rows.",
         params: &[
-            Param::must("action", Kind::OneOf(&["add", "rename", "remove"]), "What to do."),
-            Param::must("name", Kind::Text, "The name of the new sheet, or of the sheet to rename or remove."),
+            Param::must("action", Kind::OneOf(&["add", "rename", "remove", "freeze", "sort", "filter", "unfilter"]), "What to do."),
+            Param::must("name", Kind::Text, "Name of the target sheet, or the new sheet for add."),
             Param::may("to", Kind::Text, "The new name when renaming."),
+            Param::may("rows", Kind::Whole, "Freeze this many top rows. 0 unfreezes them. Omit to leave unchanged."),
+            Param::may("columns", Kind::Whole, "Freeze this many left columns. 0 unfreezes them. Omit to leave unchanged."),
+            Param::may("range", Kind::Text, "Required for sort and filter. A rectangle like A1:D20 limits sorting to these cells. One cell or whole columns expand to the surrounding table."),
+            Param::may("column", Kind::Text, "Required for sort and filter. Column letter on the sheet, e.g. C."),
+            Param::may("descending", Kind::Flag, "Sort largest first. Defaults to false."),
+            Param::may("keep", Kind::Text, "Required for filter. Exact displayed text to keep, or an empty string for blanks."),
         ],
         edits: true,
     },
@@ -99,13 +94,10 @@ fn range(s: &str) -> Result<Range, String> {
     if let (Some(a), Some(b)) = (Pos::parse(a), Pos::parse(b)) {
         return Some(Range::new(a, b)).filter(|r| r.hi.col < COLS).ok_or_else(bad);
     }
-    let col = |s: &str| {
-        crate::formula::col_index(s)
-    };
     if !s.contains(':') {
         return Err(bad());
     }
-    if let (Some(a), Some(b)) = (col(a), col(b)) {
+    if let (Some(a), Some(b)) = (col_index(a), col_index(b)) {
         return Ok(Range::new(Pos::new(0, a), Pos::new(ROWS - 1, b)));
     }
     let row = |s: &str| s.parse::<usize>().ok().filter(|n| (1..=ROWS).contains(n)).map(|n| n - 1);
@@ -140,10 +132,11 @@ fn read(sheet: &Page, args: &Args) -> Result<Json, String> {
         Some(s) => range(s)?,
         None => Range::new(Pos::default(), Pos::new(ROWS - 1, COLS - 1)),
     };
+    let blanks = args.text("range").is_some();
     let mut cells: Vec<(String, Json)> = Vec::new();
     let mut row = 0;
     let mut next = None;
-    for (p, _, _) in sheet.cells().filter(|(p, input, _)| r.contains(*p) && !input.is_empty()) {
+    for (p, _, _) in sheet.cells().filter(|(p, input, st)| r.contains(*p) && (!input.is_empty() || blanks && *st != Style::default())) {
         // Строку не режем: половина строки только сбила бы с толку.
         if cells.len() >= MOST && p.row != row {
             next = Some(p.row + 1);
@@ -154,6 +147,9 @@ fn read(sheet: &Page, args: &Args) -> Result<Json, String> {
     }
     let used = Range::new(Pos::default(), sheet.last_used()).to_string();
     let mut out = vec![("used".to_owned(), Json::from(used)), ("cells".to_owned(), Json::Object(cells.into_iter().collect()))];
+    if let Some(layout) = looks::layout(&sheet.layout, r) {
+        out.push(("layout".to_owned(), layout));
+    }
     out.extend(next.map(|n| ("next".to_owned(), (n as i64).into())));
     Ok(Json::Object(out.into_iter().collect()))
 }
@@ -173,6 +169,9 @@ fn write(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
             if p.row >= ROWS || p.col >= COLS {
                 return Err(format!("The block does not fit: the sheet has {ROWS} rows and {COLS} columns."));
             }
+            if !input.is_empty() && sheet.layout().is_covered(p) {
+                return Err(format!("{p} is part of a merged cell. Write to {} instead.", sheet.layout().home(p)));
+            }
             edits.push((p, input));
         }
     }
@@ -191,43 +190,6 @@ fn broken(sheet: &Page, places: impl IntoIterator<Item = Pos>) -> Json {
     json!({ "errors": Json::Object(bad.into_iter().collect()) })
 }
 
-fn color(args: &Args, name: &str) -> Result<Option<Option<u32>>, String> {
-    let Some(s) = args.text(name) else { return Ok(None) };
-    if s == "none" {
-        return Ok(Some(None));
-    }
-    let hex = s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    hex.and_then(|h| u32::from_str_radix(h, 16).ok()).map(|c| Some(Some(c))).ok_or(format!("“{name}” must be #rrggbb or none."))
-}
-
-fn format(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
-    let r = sheet.used(range(args.text("range").unwrap_or_default())?);
-    let number = match args.text("number") {
-        None => None,
-        Some("general") => Some(Default::default()),
-        Some(name) => {
-            let known = load_style(&json!({ "format": name })).ok_or(format!("There is no number format “{name}”."))?;
-            Some(known.format)
-        }
-    };
-    let (text, fill) = (color(args, "color")?, color(args, "fill")?);
-    let align = args.text("align").map(|a| match a {
-        "left" => Some(HAlign::Left),
-        "center" => Some(HAlign::Center),
-        "right" => Some(HAlign::Right),
-        _ => None,
-    });
-    sheet.restyle(r, |st| {
-        st.format = number.unwrap_or(st.format);
-        st.bold = args.flag("bold").unwrap_or(st.bold);
-        st.italic = args.flag("italic").unwrap_or(st.italic);
-        st.color = text.unwrap_or(st.color);
-        st.fill = fill.unwrap_or(st.fill);
-        st.align = align.unwrap_or(st.align);
-    });
-    Ok(json!({ "range": r.to_string() }))
-}
-
 fn fill(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
     let (from, to) = (range(args.text("from").unwrap_or_default())?, range(args.text("to").unwrap_or_default())?);
     if !to.contains(from.lo) || !to.contains(from.hi) || to == from {
@@ -236,6 +198,9 @@ fn fill(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
     let size = (to.hi.row - to.lo.row + 1) * (to.hi.col - to.lo.col + 1);
     if size > ROWS {
         return Err(format!("Fill at most {ROWS} cells at a time."));
+    }
+    if sheet.layout().merges.iter().any(|m| m.meets(to)) {
+        return Err("Unmerge the cells in the block before filling it.".into());
     }
     sheet.fill(from, to);
     Ok(broken(&sheet.pages()[sheet.here()], to.cells()))
@@ -256,14 +221,19 @@ fn lines(sheet: &mut Sheet, args: &Args, insert: bool) -> Result<Json, String> {
     } else {
         sheet.delete(axis, at, count);
     }
+    Ok(moved(sheet))
+}
+
+/// После сдвига `used` подсказывает вызывающему коду, что прежним адресам доверять нельзя.
+fn moved(sheet: &Sheet) -> Json {
     let page = &sheet.pages()[sheet.here()];
     let used = Range::new(Pos::default(), page.last_used()).to_string();
-    let errors = page.cells().filter(|(_, input, _)| input.starts_with('=')).map(|(p, _, _)| p).collect::<Vec<_>>();
-    let mut answer = broken(page, errors);
+    let formulas = page.cells().filter(|(_, input, _)| input.starts_with('=')).map(|(p, _, _)| p);
+    let mut answer = broken(page, formulas);
     if let Some(o) = answer.as_object_mut() {
         o.insert(0, ("used".to_owned(), used.into()));
     }
-    Ok(answer)
+    answer
 }
 
 /// Ищет на всех листах. У ячеек с других листов в адресе стоит имя листа.
@@ -288,10 +258,21 @@ fn page_at(sheet: &Sheet, name: &str) -> Result<usize, String> {
     sheet.pages().iter().position(|p| p.name.to_lowercase() == lower).ok_or_else(|| format!("There is no sheet “{name}”. The sheets are {}.", all()))
 }
 
-/// Добавляет, переименовывает и убирает листы.
+/// Закрепление, сортировка и фильтр действуют на именованном листе, не открывая его.
 fn arrange(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
     let name = args.text("name").unwrap_or_default();
-    match args.text("action").unwrap_or_default() {
+    let action = args.text("action").unwrap_or_default();
+    let (rows, cols) = (args.whole("rows"), args.whole("columns"));
+    // В частности, remove с параметром range не должен удалить лист вместо нескольких строк.
+    if (action != "freeze" && (rows.is_some() || cols.is_some()))
+        || (action != "rename" && args.text("to").is_some())
+        || (action != "filter" && args.text("keep").is_some())
+        || (action != "sort" && args.flag("descending").is_some())
+        || (!matches!(action, "sort" | "filter") && (args.text("range").is_some() || args.text("column").is_some()))
+    {
+        return Err(format!("Use only the arguments for “{action}”."));
+    }
+    match action {
         "add" => {
             let name = sheet.check_name(name, None)?;
             sheet.add_page(name);
@@ -300,13 +281,47 @@ fn arrange(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
             let at = page_at(sheet, name)?;
             sheet.rename_page(at, args.text("to").ok_or("“to” is the new name.")?)?;
         }
-        _ => {
+        "remove" => {
             let at = page_at(sheet, name)?;
             if sheet.pages().len() == 1 {
                 return Err("This is the only sheet, it can't be removed.".into());
             }
             sheet.remove_page(at);
         }
+        "freeze" => {
+            if rows.is_none() && cols.is_none() {
+                return Err("Give “rows” or “columns” to freeze, or 0 to unfreeze.".into());
+            }
+            if rows.unwrap_or(0) >= ROWS || cols.unwrap_or(0) >= COLS {
+                return Err("Leave at least one row and one column unfrozen.".into());
+            }
+            let at = page_at(sheet, name)?;
+            let layout = &sheet.pages()[at].layout;
+            let frozen = (rows.unwrap_or(layout.frozen.0), cols.unwrap_or(layout.frozen.1));
+            if layout.merges.iter().any(|m| m.crosses(frozen)) {
+                return Err("A frozen edge cannot run through merged cells.".into());
+            }
+            sheet.on(at, |s| s.lay(|l| l.frozen = frozen));
+        }
+        "unfilter" => sheet.on(page_at(sheet, name)?, |s| s.lay(|l| l.hidden.clear())),
+        "sort" | "filter" => {
+            let selection = range(args.text("range").ok_or("Give the table range or one cell in it.")?)?;
+            let column = args.text("column").and_then(col_index).ok_or("Give a column letter such as B.")?;
+            return sheet.on(page_at(sheet, name)?, |s| {
+                let r = s.table(selection, column);
+                if !(r.lo.col..=r.hi.col).contains(&column) {
+                    return Err(format!("The column must be inside {r}."));
+                }
+                if action == "sort" {
+                    s.sort_rows(r, column, args.flag("descending").unwrap_or(false))?;
+                    Ok(moved(s))
+                } else {
+                    s.filter_rows(r, column, args.text("keep").ok_or("Give the displayed text to keep.")?)?;
+                    Ok(json!({ "range": r.to_string(), "hidden": s.layout().hidden.len() as i64 }))
+                }
+            });
+        }
+        _ => return Err(format!("Unknown sheet action “{action}”.")),
     }
     Ok(json!({ "sheets": names(sheet) }))
 }
@@ -341,7 +356,7 @@ impl Commands for Book {
             "insert" | "remove" => sheet.on(at, |s| lines(s, args, name == "insert")),
             "write" => sheet.on(at, |s| write(s, args)),
             "fill" => sheet.on(at, |s| fill(s, args)),
-            "format" => sheet.on(at, |s| format(s, args)),
+            "format" => sheet.on(at, |s| looks::format(s, args)),
             "clear" => sheet.on(at, |s| {
                 let r = s.used(range(args.text("range").unwrap_or_default())?);
                 s.clear(r);
@@ -466,6 +481,98 @@ mod tests {
     }
 
     #[test]
+    fn cell_styles_and_row_heights_can_be_read_reset_and_undone() {
+        let mut b = budget();
+        ask(&mut b, "format", json!({
+            "range": "B2:C3", "height": 48, "wrap": true, "valign": "middle", "alert": "over-one",
+            "borders": "outer", "line": "double", "border_color": "#C0FFEE"
+        })).unwrap();
+        let read = ask(&mut b, "read", json!({ "range": "A1:C4" })).unwrap();
+        let cells = read.get("cells").unwrap();
+        let b2 = cells.get("B2").unwrap();
+        assert_eq!(b2.get("borders"), Some(&json!(["double-c0ffee", null, null, "double-c0ffee"])));
+        assert_eq!(b2.get("wrap"), Some(&true.into()));
+        assert_eq!(b2.get("valign"), Some(&json!("middle")));
+        assert_eq!(b2.get("alert"), Some(&json!("over-one")));
+        assert_eq!(cells.get("C3").unwrap().get("borders"), Some(&json!([null, "double-c0ffee", "double-c0ffee", null])));
+        assert_eq!(read.get("layout").unwrap().get("heights").unwrap().get("2:3").unwrap().as_f64(), Some(48.0));
+        assert!(b.sheet.undo());
+        assert!(b.sheet.layout().heights.is_empty());
+        assert_eq!(b.sheet.style(Pos::new(1, 1)), Style::default());
+        assert!(!b.sheet.undo());
+        assert!(b.sheet.redo());
+        ask(&mut b, "format", json!({ "range": "B2:C3", "height": 0, "wrap": false, "valign": "auto", "alert": "none", "borders": "none" })).unwrap();
+        let read = ask(&mut b, "read", json!({ "range": "B2:C3" })).unwrap();
+        assert!(read.get("layout").is_none());
+        assert_eq!(read.get("cells").unwrap().get("B2"), Some(&json!("100")));
+        assert!(read.get("cells").unwrap().get("C3").is_none());
+        assert_eq!(shown(&b, "B3"), "$20.00");
+    }
+
+    #[test]
+    fn merging_and_writing_never_lose_or_hide_values() {
+        let mut b = budget();
+        let was = version(&b);
+        assert!(ask(&mut b, "format", json!({ "range": "A1:B1", "merge": true, "bold": true, "height": 60 })).unwrap_err().contains("B1"));
+        assert_eq!(version(&b), was);
+        assert_eq!((shown(&b, "A1"), shown(&b, "B1")), ("Item".into(), "Net".into()));
+        ask(&mut b, "format", json!({ "range": "B1:D1", "merge": true })).unwrap();
+        let read = ask(&mut b, "read", json!({ "range": "C1" })).unwrap();
+        assert_eq!(read.get("layout").unwrap().get("merges"), Some(&json!(["B1:D1"])));
+        let was = version(&b);
+        assert!(ask(&mut b, "format", json!({ "range": "C1:E1", "merge": true })).is_err());
+        assert!(ask(&mut b, "write", json!({ "at": "B1", "rows": [["new", "lost"]] })).is_err());
+        assert!(ask(&mut b, "fill", json!({ "from": "A1", "to": "A1:C1" })).is_err());
+        assert_eq!(version(&b), was);
+        assert_eq!(shown(&b, "B1"), "Net");
+        ask(&mut b, "format", json!({ "range": "C1", "merge": false })).unwrap();
+        assert!(b.sheet.layout().merges.is_empty());
+        ask(&mut b, "write", json!({ "at": "C1", "rows": [["ok"]] })).unwrap();
+        assert_eq!(shown(&b, "C1"), "ok");
+    }
+
+    #[test]
+    fn sorting_a_named_sheet_reports_moved_addresses_and_formula_errors() {
+        let mut b = budget();
+        ask(&mut b, "write", json!({ "at": "B4", "rows": [["=SUM(B2:B3)"]] })).unwrap();
+        ask(&mut b, "write", json!({ "at": "C2", "rows": [["=1/0"]] })).unwrap();
+        ask(&mut b, "sheet", json!({ "action": "add", "name": "Other" })).unwrap();
+        let answer = ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "sort", "column": "b", "range": "A2" })).unwrap();
+        assert_eq!(answer.get("used"), Some(&json!("A1:C4")));
+        assert_eq!(answer.get("errors"), Some(&json!({ "C3": "#DIV/0!" })));
+        assert_eq!(b.sheet.here(), 1);
+        let page = &b.sheet.pages()[0];
+        assert_eq!(page.input(Pos::new(1, 0)), "Ink");
+        assert_eq!(page.display(Pos::new(3, 1)), "120");
+        ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "sort", "column": "B", "range": "A1:C4", "descending": true })).unwrap();
+        assert_eq!(b.sheet.pages()[0].input(Pos::new(1, 0)), "Paper");
+    }
+
+    #[test]
+    fn freezing_and_filtering_keep_the_hidden_values_and_undo_together() {
+        let mut b = budget();
+        let turn = Turn::begin(&mut b);
+        ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "freeze", "rows": 1, "columns": 2 })).unwrap();
+        ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "freeze", "columns": 0 })).unwrap();
+        let filtered = ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "filter", "range": "A1:B4", "column": "B", "keep": "$20.00" })).unwrap();
+        assert!(filtered.get("used").is_none());
+        assert!(turn.finish(&mut b), "изменение только вида листа тоже считается правкой");
+        let read = ask(&mut b, "read", json!({})).unwrap();
+        let layout = read.get("layout").unwrap();
+        assert_eq!(layout.get("frozen"), Some(&json!({ "rows": 1, "columns": 0 })));
+        assert_eq!(layout.get("hidden"), Some(&json!(["2:2", "4:4"])));
+        assert_eq!(read.get("cells").unwrap().get("A2"), Some(&json!("Paper")));
+        assert!(b.sheet.undo());
+        assert_eq!(b.sheet.layout(), &Default::default());
+        assert!(b.sheet.redo());
+        ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "filter", "range": "A1:B4", "column": "A", "keep": "" })).unwrap();
+        let read = ask(&mut b, "read", json!({})).unwrap();
+        assert_eq!(read.get("layout").unwrap().get("hidden"), Some(&json!(["2:3"])));
+        ask(&mut b, "sheet", json!({ "name": "Sheet1", "action": "unfilter" })).unwrap();
+        assert!(b.sheet.layout().hidden.is_empty());
+    }
+
+    #[test]
     fn large_sheets_are_read_in_parts() {
         let mut b = Book::default();
         b.sheet.set_many((0..MOST).map(|r| (Pos::new(r, 0), "x".to_owned())));
@@ -491,6 +598,15 @@ mod tests {
             ("format", json!({ "range": "A1", "number": "roman" }), "no number format"),
             ("format", json!({ "range": "A1", "color": "red" }), "#rrggbb"),
             ("format", json!({ "range": "A1", "align": "up" }), "one of left"),
+            ("format", json!({ "range": "A1", "height": 601, "wrap": true }), "height"),
+            ("format", json!({ "range": "A1", "line": "double" }), "borders"),
+            ("format", json!({ "range": "A1", "border_color": "red", "borders": "all" }), "#rrggbb"),
+            ("sheet", json!({ "name": "Sheet1", "action": "freeze", "rows": 10000 }), "unfrozen"),
+            ("sheet", json!({ "name": "Sheet1", "action": "freeze" }), "freeze"),
+            ("sheet", json!({ "name": "Sheet1", "action": "filter", "range": "A1:B4", "column": "B" }), "keep"),
+            ("sheet", json!({ "name": "Sheet1", "action": "sort", "range": "A1:B4", "column": "C" }), "inside"),
+            ("sheet", json!({ "name": "Sheet1", "action": "sort", "range": "A1:B4", "column": "B1" }), "column letter"),
+            ("sheet", json!({ "name": "Sheet1", "action": "remove", "range": "A1:B4" }), "arguments"),
             ("fill", json!({ "from": "A1", "to": "B2:B3" }), "include it"),
             ("drop", json!({}), "no command"),
         ] {

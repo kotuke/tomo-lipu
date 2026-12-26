@@ -1,14 +1,15 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
+use rune::tok::TextStyle;
+use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
 use shelf::{Notice, commands, find, icons as ic, tr};
-use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerEvent, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
+use crate::layout::Geo;
 use crate::lines::Axis;
-use crate::sheet::{HAlign, PageId};
+use crate::sheet::{self, HAlign, LineKind, PageId, VAlign};
 use crate::state::*;
 
 type Action<H> = fn(&mut H, &mut Tx);
@@ -40,14 +41,20 @@ const FILLS: [(&str, Option<u32>); 6] = [
 ];
 
 /// Цифры одной ширины: суммы в столбце выстраиваются по разрядам.
-fn cell_font(bold: bool, italic: bool) -> TextStyle {
+pub(crate) fn cell_font(bold: bool, italic: bool) -> TextStyle {
     let f = font(13.0, if bold { 600.0 } else { 400.0 }).features("'tnum' 1");
     if italic { f.italic() } else { f }
 }
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("sheet-editor").child(toolbar(s, cx)).children(find::bar(s)).child(formula_bar::<H>(s.sight())).child(grid(s)).child(tabs::<H>(s.sight()));
+    let main = col()
+        .key("sheet-editor")
+        .child(toolbar(s, cx))
+        .children(find::bar(s))
+        .child(formula_bar::<H>(s.sight()))
+        .child(grid(s))
+        .child(tabs::<H>(s.sight()));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -71,13 +78,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
         .child(gap())
         .child(icon_button("bold", "Bold", &ic::BOLD, st.bold, |s: &mut H, tx| s.desk().toggle_bold(tx)))
         .child(icon_button("italic", "Italic", &ic::ITALIC, st.italic, |s: &mut H, tx| s.desk().toggle_italic(tx)))
-        .child(swatch_button(
-            "menu-color",
-            "Text Color",
-            &ic::LETTER_A,
-            st.color.map_or(ink(), Color::srgb),
-            open_menu::<H>(Menu::Color),
-        ))
+        .child(swatch_button("menu-color", "Text Color", &ic::LETTER_A, st.color.map_or(ink(), Color::srgb), open_menu::<H>(Menu::Color)))
         .child(swatch_button(
             "menu-fill",
             "Fill Color",
@@ -96,8 +97,16 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
             s.desk().set_align(HAlign::Right, tx);
         }))
         .child(gap())
+        .child(icon_button("menu-cells", "Cell Layout", &ic::BORDER_ALL, false, |s: &mut H, tx| {
+            s.desk().commit(tx);
+            s.desk().menu = Some(Menu::Cells);
+        }))
         .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
         .child(icon_button("menu-lines", "Rows and Columns", &ic::TABLE_PLUS, false, |s: &mut H, _| s.desk().menu = Some(Menu::Lines)))
+        .child(icon_button("menu-data", "Sort and Filter", &ic::FILTER, !s.sheet().layout().hidden.is_empty(), |s: &mut H, tx| {
+            s.desk().commit(tx);
+            s.desk().menu = Some(Menu::Data);
+        }))
         .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
         .children(corner)
 }
@@ -157,34 +166,61 @@ fn field_key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.desk().field_key(ev, tx)
 }
 
+/// Номера и ячейки получают одни и те же высоты, даже пока строка не попадала на экран.
+fn band<H: Host>(h: &H, build: fn(&H, usize, &Geo) -> El) -> El {
+    let s = h.sight();
+    let geo = s.geo();
+    let (r, _) = s.pinned(&geo);
+    let skip = geo.before(r);
+    let mut band = col().w_full();
+    if skip > 0 {
+        let pinned = col()
+            .key("pinned")
+            .w_full()
+            .sticky_top(HEADER)
+            .fill(white())
+            .children(geo.shown[..skip].iter().map(|&r| build(h, r as usize, &geo)))
+            .child(el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(1.5).fill(muted()));
+        band = band.child(pinned);
+    }
+    let count = geo.shown.len() - skip;
+    let (key, heights, mark) = (geo.clone(), geo.clone(), (geo.mark, skip));
+    band.child(
+        col()
+            .key("moving")
+            .w_full()
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows(
+                count,
+                ROW,
+                move |_: &H, i| key.shown[i + skip].to_string().into(),
+                move |h, i| build(h, geo.shown[i + skip] as usize, &geo),
+            )
+            .virtual_row_heights(move |_: &H, i| heights.row_h(heights.shown[i + skip] as usize))
+            .virtual_row_heights_version(mark)
+            .virtual_rows_version(mark),
+    )
+}
+
 fn grid<H: Host>(h: &H) -> El {
     let s = h.sight();
     let width = GUTTER + s.book.col_x(COLS);
-    let numbers = col()
-        .key("numbers")
-        .sticky_left(0.0)
-        .w(GUTTER)
-        .fill(head())
-        .on_secondary_press_local(|s: &mut H, e, tx| {
-            let row = row_at(e);
+    let numbers =
+        band(h, row_number::<H>).key("numbers").sticky_left(0.0).w(GUTTER).fill(head()).on_secondary_press_local(|s: &mut H, e, tx| {
+            let row = s.sight().hit(0.0, e.y).row;
             s.desk().aim(Pos::new(row, 0), Pos::new(row, COLS - 1), tx);
             cells_menu(s, e.window(), tx);
-        })
-        .growth(rune::GrowthSpec::default())
-        .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), row_number::<H>);
-    let rows = col()
+        });
+    let rows = band(h, grid_row::<H>)
         .key("rows")
-        // Щелчок, который вписывает ссылку в формулу, не должен заканчивать её правку.
         .preserve_focus_on_press(points(s.editor))
         .w(width - GUTTER)
         .on_drag(|s: &mut H, d, tx| s.desk().drag_cells(d, tx))
         .on_secondary_press_local(|s: &mut H, e, tx| {
-            let p = Pos::new(row_at(e), s.sight().book.col_at(e.x));
+            let p = s.sight().hit(e.x, e.y);
             s.desk().aim(p, p, tx);
             cells_menu(s, e.window(), tx);
-        })
-        .growth(rune::GrowthSpec::default())
-        .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), grid_row::<H>);
+        });
     let scroll = s.scroll.clone();
     let view = col()
         .key(GRID)
@@ -201,21 +237,15 @@ fn grid<H: Host>(h: &H) -> El {
     el().w_full().grow(1.0).min_h(0.0).child(view).children(stats(s))
 }
 
-fn row_at(e: PointerEvent) -> usize {
-    ((e.y / ROW).max(0.0) as usize).min(ROWS - 1)
-}
-
 fn header<H: Host>(s: Sight, width: f32) -> El {
     let sel = s.selection();
-    let corner = el()
-        .key("corner")
-        .sticky_left(0.0)
-        .size(GUTTER, HEADER)
-        .fill(head())
-        .border_sides([0.0, 1.0, 1.0, 0.0], hairline());
+    let corner = el().key("corner").sticky_left(0.0).size(GUTTER, HEADER).fill(head()).border_sides([0.0, 1.0, 1.0, 0.0], hairline());
     let mut line = row().key("header").sticky_top(0.0).w(width).h(HEADER).fill(head()).child(corner);
-    line = line.child(el().w(s.book.col_x(s.window.start)));
-    for c in s.window.clone() {
+    let g = s.geo();
+    let (_, frozen) = s.pinned(&g);
+    let mut fixed = row().sticky_left(GUTTER).h(HEADER).fill(head());
+    let start = s.window.start.max(frozen);
+    for c in (0..frozen).chain(start..s.window.end) {
         let on = (sel.lo.col..=sel.hi.col).contains(&c);
         let grip = el()
             .key("grip")
@@ -223,86 +253,168 @@ fn header<H: Host>(s: Sight, width: f32) -> El {
             .w(6.0)
             .cursor(Cursor::ResizeColumn)
             .on_drag(move |s: &mut H, d, _| s.desk().resize_col(c, d));
-        line = line.child(
-            el().key(format!("col-{}", col_name(c)))
-                .w(s.book.widths()[c])
-                .h(HEADER)
-                .center()
-                .fill(if on { head_on() } else { head() })
-                .border_sides([0.0, 0.0, 1.0, 0.0], hairline())
-                .on_drag(move |s: &mut H, d, tx| s.desk().drag_cols(c, d, tx))
-                .on_secondary_press(move |s: &mut H, at, tx| {
-                    s.desk().aim(Pos::new(0, c), Pos::new(ROWS - 1, c), tx);
-                    cells_menu(s, at, tx);
-                })
-                .child(header_text(col_name(c), on))
-                .child(el().pin(None, Some(4.0), Some(0.0), Some(4.0)).w(1.0).fill(hairline()))
-                .child(grip),
-        );
+        let label = el()
+            .key(format!("col-{}", col_name(c)))
+            .w(s.book.widths()[c])
+            .h(HEADER)
+            .center()
+            .fill(if on { head_on() } else { head() })
+            .border_sides([0.0, 0.0, 1.0, 0.0], hairline())
+            .on_drag(move |s: &mut H, d, tx| s.desk().drag_cols(c, d, tx))
+            .on_secondary_press(move |s: &mut H, at, tx| {
+                s.desk().aim(Pos::new(0, c), Pos::new(ROWS - 1, c), tx);
+                cells_menu(s, at, tx);
+            })
+            .child(header_text(col_name(c), on))
+            .child(el().pin(None, Some(4.0), Some(0.0), Some(4.0)).w(1.0).fill(hairline()))
+            .child(grip);
+        if c < frozen {
+            fixed = fixed.child(label);
+        } else {
+            line = line.child(label.absolute(GUTTER + g.col_x(c), 0.0));
+        }
+    }
+    if frozen > 0 {
+        line = line.child(fixed);
     }
     line
 }
 
 fn header_text(t: String, on: bool) -> El {
-    text(t)
-        .font(font(11.0, if on { 600.0 } else { 400.0 }).features("'tnum' 1"))
-        .color(if on { tone(0x2F7A44, 0x1D1D1F) } else { muted() })
+    text(t).font(font(11.0, if on { 600.0 } else { 400.0 }).features("'tnum' 1")).color(if on { tone(0x2F7A44, 0x1D1D1F) } else { muted() })
 }
 
-fn row_number<H: Host>(s: &H, r: usize) -> El {
+fn row_number<H: Host>(s: &H, r: usize, g: &Geo) -> El {
     let sel = s.sight().selection();
     let on = (sel.lo.row..=sel.hi.row).contains(&r);
-    el().size(GUTTER, ROW)
+    let grip = el()
+        .key(format!("row-grip-{r}"))
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(5.0)
+        .cursor(Cursor::ResizeRow)
+        .on_drag(move |s: &mut H, d, _| s.desk().resize_row(r, d));
+    el().size(GUTTER, g.row_h(r))
         .center()
+        .clip_soft(0.0)
         .fill(if on { head_on() } else { head() })
         .border_sides([0.0, 1.0, 0.0, 0.0], hairline())
         .on_drag(move |s: &mut H, d, tx| s.desk().drag_rows(r, d, tx))
         .child(header_text((r + 1).to_string(), on))
+        .child(grip)
 }
 
-fn grid_row<H: Host>(s: &H, r: usize) -> El {
+fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
     let places = places(s);
     let s = s.sight();
     let sel = s.selection();
-    let on = (sel.lo.row..=sel.hi.row).contains(&r);
-    // Маркер и редактор выходят за край строки, поэтому она рисуется поверх следующей.
     let above = r == sel.hi.row || s.editing.is_some_and(|e| e.pos.row == r);
-    let mut line = row().w_full().h(ROW).paint_order(i16::from(above));
-    line = line.child(el().w(s.book.col_x(s.window.start)));
-    for c in s.window.clone() {
-        line = line.child(cell(s, &places, Pos::new(r, c), sel));
-    }
-    if on {
-        line = line.child(outline(s, sel, r, accent(), 2.0));
-    }
-    if let Some(f) = s.filling.filter(|f| (f.lo.row..=f.hi.row).contains(&r)) {
-        line = line.child(outline(s, f, r, accent().alpha(0.6), 1.0));
-    }
-    let pointed = s.pointed.as_ref().filter(|p| p.page == s.sheet().here_id() && (p.range.lo.row..=p.range.hi.row).contains(&r));
-    if let Some(p) = pointed {
-        line = line.child(outline(s, p.range, r, accent().alpha(0.6), 1.5));
-    }
-    if r == sel.hi.row && s.editing.is_none() && sel.hi != Pos::new(ROWS - 1, COLS - 1) {
-        line = line.child(fill_handle::<H>(s, sel));
-    }
-    if let Some(e) = s.editing.filter(|e| e.place == Place::Cell && e.pos.row == r && e.page == s.sheet().here_id()) {
-        line = line.child(cell_editor::<H>(s, e.pos));
+    let (_, frozen) = s.pinned(g);
+    let mut line = row().w_full().h(g.row_h(r)).paint_order(i16::from(above));
+    let segment = |mut part: El, cols: std::ops::Range<usize>, fixed: bool| {
+        let mut c = cols.start;
+        while c < cols.end {
+            let at = Pos::new(r, c);
+            let m = s.sheet().layout().merge_at(at).unwrap_or(Range::new(at, at));
+            c = m.hi.col + 1;
+            let (w, h) = g.size(m);
+            let x = g.col_x(m.lo.col);
+            let body = cell(s, &places, m, sel, w, h);
+            // Каждая строка рисует свой срез объединения: верх мог уйти за край окна.
+            let tile = if m.lo.row == m.hi.row {
+                body
+            } else {
+                el().size(w, g.row_h(r)).clip_soft(0.0).child(body.absolute(0.0, g.row_y(m.lo.row) - g.row_y(r)))
+            };
+            part = part.child(tile.absolute(x, 0.0));
+        }
+        let frame = |range: Range, color, thickness| {
+            if range.lo.row <= r && r <= range.hi.row && (range.lo.col < frozen || !fixed) {
+                Some(outline(g, range, r, color, thickness))
+            } else {
+                None
+            }
+        };
+        part = part.children(frame(sel, accent(), 2.0));
+        if let Some(f) = s.filling {
+            part = part.children(frame(f, accent().alpha(0.6), 1.0));
+        }
+        if let Some(p) = s.pointed.as_ref().filter(|p| p.page == s.sheet().here_id()) {
+            part = part.children(frame(p.range, accent().alpha(0.6), 1.5));
+        }
+        if (sel.hi.col < frozen) == fixed && r == sel.hi.row && s.editing.is_none() && sel.hi != Pos::new(ROWS - 1, COLS - 1) {
+            part = part.child(fill_handle::<H>(g, sel));
+        }
+        if let Some(e) =
+            s.editing.filter(|e| e.place == Place::Cell && e.pos.row == r && e.page == s.sheet().here_id() && (e.pos.col < frozen) == fixed)
+        {
+            part = part.child(cell_editor::<H>(s, g, e.pos));
+        }
+        part
+    };
+    line = segment(line, s.window.start.max(frozen)..s.window.end, false);
+    if frozen != 0 {
+        let fixed = row().sticky_left(GUTTER).size(g.col_x(frozen), g.row_h(r)).fill(white()).clip_x();
+        line = line.child(segment(fixed, 0..frozen, true).child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(1.5).fill(muted())));
     }
     line
 }
 
-fn cell(s: Sight, places: &[(PageId, Pos)], p: Pos, sel: Range) -> El {
+fn borders(mut e: El, lines: sheet::Borders, w: f32, h: f32) -> El {
+    for (i, line) in lines.into_iter().enumerate() {
+        let Some(line) = line else { continue };
+        let color = line.color.map_or(ink(), Color::srgb);
+        let horizontal = i % 2 == 0;
+        let length = if horizontal { w } else { h };
+        let stroke = |at: f32, size: f32, offset: f32, thick: f32| {
+            let edge = match i {
+                sheet::BOTTOM => h - thick - offset,
+                sheet::RIGHT => w - thick - offset,
+                _ => offset,
+            };
+            let bar = el().fill(color);
+            if horizontal { bar.absolute(at, edge).size(size, thick) } else { bar.absolute(edge, at).size(thick, size) }
+        };
+        match line.kind {
+            LineKind::Dashed | LineKind::Dotted => {
+                let size = if line.kind == LineKind::Dashed { 5.0 } else { 1.0 };
+                let mut at = 0.0;
+                while at < length && at < 5000.0 {
+                    e = e.child(stroke(at, (length - at).min(size), 0.0, 1.0));
+                    at += size + 2.0;
+                }
+            }
+            LineKind::Double => e = e.child(stroke(0.0, length, 0.0, 1.0)).child(stroke(0.0, length, 2.0, 1.0)),
+            kind => {
+                e = e.child(stroke(
+                    0.0,
+                    length,
+                    0.0,
+                    match kind {
+                        LineKind::Medium => 2.0,
+                        LineKind::Thick => 3.0,
+                        _ => 1.0,
+                    },
+                ))
+            }
+        }
+    }
+    e
+}
+
+fn cell(s: Sight, places: &[(PageId, Pos)], m: Range, sel: Range, w: f32, h: f32) -> El {
+    let p = m.lo;
     let sheet = s.sheet();
     let st = sheet.style(p);
-    let mut e = row()
-        .w(s.book.widths()[p.col])
-        .h(ROW)
-        .px(8.0)
-        .items_center()
-        .border_sides([0.0, 1.0, 1.0, 0.0], grid_line());
+    let mut e = row().size(w, h).px(8.0).border_sides([0.0, 1.0, 1.0, 0.0], grid_line());
     if let Some(fill) = st.fill {
         e = e.fill(Color::srgb(fill));
     }
+    let mut edges = st.borders;
+    if !m.is_single() {
+        edges[sheet::BOTTOM] = sheet.style(Pos::new(m.hi.row, p.col)).borders[sheet::BOTTOM].or(edges[sheet::BOTTOM]);
+        edges[sheet::RIGHT] = sheet.style(Pos::new(p.row, m.hi.col)).borders[sheet::RIGHT].or(edges[sheet::RIGHT]);
+    }
+    e = borders(e, edges, w, h);
     // Места идут по строкам и столбцам.
     if commands::lit(s.book).binary_search(&(s.sheet().here_id(), p)).is_ok() {
         e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui::edited()));
@@ -311,7 +423,7 @@ fn cell(s: Sight, places: &[(PageId, Pos)], p: Pos, sel: Range) -> El {
         let color = if p == s.anchor { find::here_tint() } else { find::match_tint() };
         e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(color));
     }
-    if sel.contains(p) && !sel.is_single() {
+    if sel.contains(p) && sel != m {
         let mut shade = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(tint());
         if p == s.anchor {
             shade = shade.border(1.0, accent());
@@ -333,26 +445,26 @@ fn cell(s: Sight, places: &[(PageId, Pos)], p: Pos, sel: Range) -> El {
         HAlign::Right => Align::End,
     };
     let label = format!("{p}, {shown}");
-    e.key(p.to_string()).child(
-        text(shown).label(label).font(cell_font(st.bold, st.italic)).color(color).grow(1.0).min_w(0.0).align(align).truncate(),
-    )
+    let t = text(shown).label(label).font(cell_font(st.bold, st.italic)).color(color).grow(1.0).min_w(0.0).align(align);
+    e = match st.valign.unwrap_or(VAlign::Middle) {
+        VAlign::Top => e.items_start().pt(3.0),
+        VAlign::Middle => e.items_center(),
+        VAlign::Bottom => e.items_end().pb(3.0),
+    };
+    e.key(p.to_string()).clip_soft(0.0).child(if st.wrap { t.wrap() } else { t.truncate() })
 }
 
-/// Часть рамки диапазона, которая приходится на строку `r`.
-fn outline(s: Sight, range: Range, r: usize, color: Color, w: f32) -> El {
-    let x = s.book.col_x(range.lo.col);
-    let width = s.book.col_x(range.hi.col) + s.book.widths()[range.hi.col] - x;
+fn outline(g: &Geo, range: Range, r: usize, color: Color, w: f32) -> El {
     let side = |on: bool| if on { w } else { 0.0 };
-    // На 1 pt левее, чтобы рамка легла поверх линии сетки, а не рядом с ней.
-    el().absolute(x - 1.0, 0.0)
-        .size(width + 1.0, ROW)
+    el().absolute(g.col_x(range.lo.col) - 1.0, 0.0)
+        .size(g.size(range).0 + 1.0, g.row_h(r))
         .border_sides([side(r == range.lo.row), w, side(r == range.hi.row), w], color)
 }
 
-fn fill_handle<H: Host>(s: Sight, sel: Range) -> El {
-    let x = s.book.col_x(sel.hi.col) + s.book.widths()[sel.hi.col];
+fn fill_handle<H: Host>(g: &Geo, sel: Range) -> El {
+    let x = g.col_x(sel.hi.col + 1);
     el().key("fill-handle")
-        .absolute(x - 6.0, ROW - 6.0)
+        .absolute(x - 6.0, g.row_h(sel.hi.row) - 6.0)
         .size(10.0, 10.0)
         .center()
         .cursor(Cursor::Crosshair)
@@ -360,13 +472,14 @@ fn fill_handle<H: Host>(s: Sight, sel: Range) -> El {
         .child(el().size(9.0, 9.0).radius(4.5).fill(accent()).border(1.0, white()))
 }
 
-fn cell_editor<H: Host>(s: Sight, p: Pos) -> El {
+fn cell_editor<H: Host>(s: Sight, g: &Geo, p: Pos) -> El {
     let st = s.sheet().style(p);
     // Поле растёт вместе с текстом, чтобы длинная формула не пряталась в узком столбце.
-    let width = s.book.widths()[p.col].max(s.field.text.chars().count() as f32 * 8.0 + 24.0).min(420.0);
+    let (w, h) = g.size(s.sheet().layout().merge_at(p).unwrap_or(Range::new(p, p)));
+    let width = w.max((s.field.text.chars().count() as f32 * 8.0 + 24.0).min(420.0));
     row()
         .absolute(s.book.col_x(p.col) - 1.0, 0.0)
-        .size(width + 1.0, ROW)
+        .size(width + 1.0, h.max(ROW))
         .px(8.0)
         .items_center()
         .fill(white())
@@ -382,7 +495,11 @@ fn cell_editor<H: Host>(s: Sight, p: Pos) -> El {
                 .caret(accent(), accent().alpha(0.25))
                 .on_edit(|s: &mut H| &mut s.desk().editor.field)
                 .on_input_key(field_key::<H>)
-                .on_focus_change(|s: &mut H, on, _| if !on { s.desk().left(Place::Cell) }),
+                .on_focus_change(|s: &mut H, on, _| {
+                    if !on {
+                        s.desk().left(Place::Cell)
+                    }
+                }),
         )
 }
 
@@ -416,9 +533,21 @@ fn tabs<H: Host>(s: Sight) -> El {
                 .caret(accent(), accent().alpha(0.25))
                 .on_edit(|s: &mut H| &mut s.desk().editor.name)
                 .on_input_key(name_key::<H>)
-                .on_focus_change(|s: &mut H, on, _| if !on { name_page(s) });
+                .on_focus_change(|s: &mut H, on, _| {
+                    if !on {
+                        name_page(s)
+                    }
+                });
             let width = (s.name.text.chars().count() as f32 * 8.0 + 28.0).clamp(64.0, 240.0);
-            return row().key(format!("naming-{}", p.id)).w(width).h(26.0).px(8.0).items_center().radius(6.0).border(1.0, accent()).child(field);
+            return row()
+                .key(format!("naming-{}", p.id))
+                .w(width)
+                .h(26.0)
+                .px(8.0)
+                .items_center()
+                .radius(6.0)
+                .border(1.0, accent())
+                .child(field);
         }
         row()
             .key(format!("sheet-{}", p.id))
@@ -436,11 +565,35 @@ fn tabs<H: Host>(s: Sight) -> El {
             .on_press(move |s: &mut H, tx: &mut Tx| s.desk().open_page(i, tx))
             .on_double_press(move |s: &mut H, tx: &mut Tx| s.desk().start_naming(i, tx))
             .on_secondary_press(move |s: &mut H, at, tx| page_menu(s, i, at, tx))
-            .child(text(p.name.clone()).font(font(13.0, if on { 600.0 } else { 400.0 })).color(if on { ink() } else { muted() }).min_w(0.0).truncate())
+            .child(
+                text(p.name.clone())
+                    .font(font(13.0, if on { 600.0 } else { 400.0 }))
+                    .color(if on { ink() } else { muted() })
+                    .min_w(0.0)
+                    .truncate(),
+            )
     };
-    let list = row().key("sheet-tabs").shrink().min_w(0.0).gap(2.0).items_center().scroll_x().role("tablist").label(tr!("Sheets")).children(pages.iter().enumerate().map(tab));
+    let list = row()
+        .key("sheet-tabs")
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .items_center()
+        .scroll_x()
+        .role("tablist")
+        .label(tr!("Sheets"))
+        .children(pages.iter().enumerate().map(tab));
     let add = icon_button::<H>("add-sheet", "Add Sheet", &ic::PLUS, false, |s, tx| s.desk().add_page(tx));
-    row().key("sheets").w_full().h(36.0).px(10.0).gap(4.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], hairline()).child(list).child(add)
+    row()
+        .key("sheets")
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .gap(4.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], hairline())
+        .child(list)
+        .child(add)
 }
 
 fn name_key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -497,23 +650,128 @@ fn line_items<H: Host>(s: Sight) -> Vec<Option<Line<H>>> {
     let (rows, cols) = (s.selection().picked(Axis::Rows), s.selection().picked(Axis::Cols));
     let mut out: Vec<Option<Line<H>>> = Vec::new();
     if let Some(n) = rows {
-        out.push(Some(("above", name(n, tr!("Add Row Above"), tr!("Add {} Rows Above", n)), "alt+up", |s, tx| add_lines(s, Axis::Rows, false, tx))));
-        out.push(Some(("below", name(n, tr!("Add Row Below"), tr!("Add {} Rows Below", n)), "alt+down", |s, tx| add_lines(s, Axis::Rows, true, tx))));
+        out.push(Some(("above", name(n, tr!("Add Row Above"), tr!("Add {} Rows Above", n)), "alt+up", |s, tx| {
+            add_lines(s, Axis::Rows, false, tx)
+        })));
+        out.push(Some(("below", name(n, tr!("Add Row Below"), tr!("Add {} Rows Below", n)), "alt+down", |s, tx| {
+            add_lines(s, Axis::Rows, true, tx)
+        })));
     }
     if let Some(n) = cols {
-        out.push(Some(("before", name(n, tr!("Add Column Before"), tr!("Add {} Columns Before", n)), "alt+left", |s, tx| add_lines(s, Axis::Cols, false, tx))));
-        out.push(Some(("after", name(n, tr!("Add Column After"), tr!("Add {} Columns After", n)), "alt+right", |s, tx| add_lines(s, Axis::Cols, true, tx))));
+        out.push(Some(("before", name(n, tr!("Add Column Before"), tr!("Add {} Columns Before", n)), "alt+left", |s, tx| {
+            add_lines(s, Axis::Cols, false, tx)
+        })));
+        out.push(Some(("after", name(n, tr!("Add Column After"), tr!("Add {} Columns After", n)), "alt+right", |s, tx| {
+            add_lines(s, Axis::Cols, true, tx)
+        })));
     }
     out.push(None);
     // Сочетание удаляет только то, что выделено целиком, см. `Desk::key`.
     let minus = if rows.is_none() || cols.is_none() { "mod+minus" } else { "" };
     if let Some(n) = rows {
-        out.push(Some(("drop-rows", name(n, tr!("Delete Row"), tr!("Delete {} Rows", n)), minus, |s, tx| s.desk().drop_lines(Axis::Rows, tx))));
+        out.push(Some(("drop-rows", name(n, tr!("Delete Row"), tr!("Delete {} Rows", n)), minus, |s, tx| {
+            s.desk().drop_lines(Axis::Rows, tx)
+        })));
     }
     if let Some(n) = cols {
-        out.push(Some(("drop-columns", name(n, tr!("Delete Column"), tr!("Delete {} Columns", n)), minus, |s, tx| s.desk().drop_lines(Axis::Cols, tx))));
+        out.push(Some(("drop-columns", name(n, tr!("Delete Column"), tr!("Delete {} Columns", n)), minus, |s, tx| {
+            s.desk().drop_lines(Axis::Cols, tx)
+        })));
     }
+    out.push(None);
+    if s.sheet().layout().frozen != (0, 0) {
+        out.push(Some(("unfreeze", tr!("Unfreeze Panes").into(), "", |s, tx| freeze(s, (0, 0), tx))));
+    }
+    out.push(Some(("freeze-top", tr!("Freeze Top Row").into(), "", |s, tx| freeze(s, (1, 0), tx))));
+    out.push(Some(("freeze-left", tr!("Freeze First Column").into(), "", |s, tx| freeze(s, (0, 1), tx))));
+    if s.anchor != Pos::default() {
+        out.push(Some(("freeze", tr!("Freeze Above and Left").into(), "", |s, tx| {
+            let at = s.sight().anchor;
+            freeze(s, (at.row, at.col), tx);
+        })));
+    }
+    out.push(Some(("fit", tr!("Auto Row Height").into(), "", |s, tx| {
+        let mut d = s.desk();
+        d.commit(tx);
+        d.menu = None;
+        let r = d.selection();
+        d.sheet_mut().lay(|l| l.heights.retain(|row, _| !((r.lo.row..=r.hi.row).contains(row))));
+    })));
     out
+}
+
+fn warn<H: Host>(s: &mut H, why: &str) {
+    s.library_mut().notice = Some(Notice { title: tr!("Cell Layout").into(), lines: vec![why.into()] });
+}
+
+fn freeze<H: Host>(s: &mut H, at: (usize, usize), tx: &mut Tx) {
+    let mut d = s.desk();
+    d.commit(tx);
+    d.menu = None;
+    if d.sheet().layout().merges.iter().any(|m| m.crosses(at)) {
+        return warn(s, tr!("A frozen edge can’t run through merged cells."));
+    }
+    let [w, h] = d.scroll.get().viewport;
+    let g = d.sight().geo();
+    if at != (0, 0) && (g.row_y(at.0) >= h - HEADER - ROW || g.col_x(at.1) >= w - GUTTER - MIN_COL) {
+        return warn(s, tr!("Leave room to scroll. Select a cell closer to the top left."));
+    }
+    d.sheet_mut().lay(|l| l.frozen = at);
+}
+
+fn merge<H: Host>(s: &mut H, tx: &mut Tx) {
+    let mut d = s.desk();
+    d.commit(tx);
+    d.menu = None;
+    let r = d.selection();
+    let layout = d.sheet().layout();
+    if layout.merges.iter().any(|m| m.meets(r)) {
+        d.sheet_mut().lay(|l| l.unmerge(r));
+    } else if r.is_single() || r.hi.row - r.lo.row + 1 == ROWS || r.hi.col - r.lo.col + 1 == COLS {
+        return warn(s, tr!("Select a block of cells to merge, not whole rows or columns."));
+    } else if r.crosses(layout.frozen) {
+        return warn(s, tr!("A frozen edge can’t run through merged cells."));
+    } else if d.sheet().cells().filter(|(p, v, _)| r.contains(*p) && !v.is_empty()).nth(1).is_some() {
+        return warn(s, tr!("Keep just one value in the selection before merging. Nothing was deleted."));
+    } else if layout.hidden.range(r.lo.row..=r.hi.row).next().is_some() {
+        return warn(s, tr!("Show all rows before merging cells."));
+    } else {
+        d.sheet_mut().merge(r);
+    }
+    d.select(r.lo, r.lo, tx);
+}
+
+fn cell_items<H: Host>(s: Sight) -> El {
+    let st = s.sheet().style(s.anchor);
+    let merged = s.sheet().layout().merges.iter().any(|m| m.meets(s.selection()));
+    let mut list = col()
+        .child(menu_item("Wrap Text", st.wrap, None, move |s: &mut H, tx| s.desk().restyle(tx, |v| v.wrap = !st.wrap)))
+        .child(menu_item(if merged { "Unmerge Cells" } else { "Merge Cells" }, false, None, merge::<H>))
+        .child(ui::menu_line());
+    for (name, align) in [("Align Top", VAlign::Top), ("Align Middle", VAlign::Middle), ("Align Bottom", VAlign::Bottom)] {
+        let on = st.valign.unwrap_or(VAlign::Middle) == align;
+        list = list.child(menu_item(name, on, None, move |s: &mut H, tx| s.desk().restyle(tx, |v| v.valign = Some(align))));
+    }
+    list = list.child(ui::menu_line());
+    for name in ["All Borders", "Outside Borders", "Bottom Border", "Thick Outside Borders", "No Borders"] {
+        list = list.child(menu_item(name, false, None, move |s: &mut H, tx| {
+            let mut d = s.desk();
+            d.commit(tx);
+            d.menu = None;
+            let r = d.sheet().used(d.selection());
+            let kind = if name == "Thick Outside Borders" { LineKind::Thick } else { LineKind::Thin };
+            d.sheet_mut().border(r, |p, side| {
+                let edge = [p.row == r.lo.row, p.col == r.hi.col, p.row == r.hi.row, p.col == r.lo.col];
+                match name {
+                    "No Borders" => Some(None),
+                    "Bottom Border" if side != sheet::BOTTOM || !edge[side] => None,
+                    "Outside Borders" | "Thick Outside Borders" if !edge[side] => None,
+                    _ => Some(Some(sheet::Line { kind, color: None })),
+                }
+            });
+        }));
+    }
+    list
 }
 
 /// Меню правой кнопки на ячейках, номерах строк и буквах столбцов.
@@ -590,6 +848,14 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                 }));
             }
             "menu-fill"
+        }
+        Menu::Cells => {
+            list = cell_items::<H>(sight);
+            "menu-cells"
+        }
+        Menu::Data => {
+            list = crate::data::menu::<H>(sight);
+            "menu-data"
         }
         Menu::Lines => {
             for item in line_items::<H>(sight) {

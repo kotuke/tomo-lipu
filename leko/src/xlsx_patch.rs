@@ -1,5 +1,5 @@
 //! Правки в чужой книге Excel: меняются только затронутые ячейки, остальной файл остаётся как был.
-//! Графики, другие листы, шрифты и рамки приложение не показывает, поэтому потерять их молча
+//! Графики, скрытые листы и некоторые свойства оформления приложение не показывает, поэтому потерять их молча
 //! нельзя: правка, которой они мешают, возвращает ошибку.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,6 +56,21 @@ pub(super) fn positions(a: &Page, b: &Page) -> BTreeSet<Pos> {
     a.cells().chain(b.cells()).map(|(p, ..)| p).collect()
 }
 
+/// Прежде переносы в тексте заменялись пробелами, а пустая ячейка с одними границами
+/// считалась пустой и не попадала в документ. Восстанавливаем и такие ячейки.
+fn restore_layout(page: &mut Page, file: &Page) {
+    page.layout = file.layout.clone();
+    let extra: Vec<_> = file.cells().filter_map(|(p, input, st)| {
+        let ours = page.style(p);
+        let style = Style { valign: st.valign, wrap: st.wrap, borders: st.borders, ..ours };
+        let text = page.input(p);
+        let breaks = input.contains(['\n', '\r']) && !input.starts_with('=')
+            && format::literal(&input.strip_prefix('\'').unwrap_or(input).replace("\r\n", " ").replace(['\n', '\r'], " ")) == text;
+        (style != ours || breaks).then(|| (p, if breaks { input } else { text }.to_owned(), style))
+    }).collect();
+    page.fill(extra);
+}
+
 /// Лист прежней версии вместе с тем в файле, чего та не видела: ячейками за краем её листа и знаками
 /// валют. Без них правка выглядела бы как их удаление. Формулу с другого листа та версия тоже не знала
 /// и держала вместо неё число. `None`, если версия видела всё.
@@ -83,6 +98,11 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
     }
     let mut page = Page::new(file.id, file.name.clone());
     page.fill(cells.into_iter().map(|(p, (input, style))| (p, input, style)));
+    if book.grade < 2 {
+        restore_layout(&mut page, file);
+    } else {
+        page.layout = now.layout.clone();
+    }
     page.widths = file.widths;
     page.widths[..known].copy_from_slice(&now.widths[..known]);
     let mut pages = all.to_vec();
@@ -90,8 +110,8 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
     Some(Book::new(Sheet::from_pages(pages)))
 }
 
-/// Книга прежнего чтения вместе с тем, чего оно в файле `was` не видело: с дальними столбцами и с
-/// формулами, вместо которых в ней стоят значения. `None`, если чтение то же.
+/// Книга прежнего чтения вместе с тем, чего оно в файле `was` не видело: с оформлением, дальними
+/// столбцами и формулами, вместо которых в ней стоят значения. `None`, если чтение то же.
 pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
     if !now.whole || now.grade >= GRADE {
         return None;
@@ -99,9 +119,15 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
     let mut pages = now.sheet.pages().to_vec();
     for page in &mut pages {
         let Some(file) = was.iter().find(|p| p.id == page.id) else { continue };
+        if now.grade < 2 {
+            restore_layout(page, file);
+        }
+        if now.grade != 0 {
+            continue;
+        }
         // Удаление столбцов подвинуло неизвестное ближе.
         let gone: usize = page.ops().iter().filter(|op| op.axis == Axis::Cols && !op.insert).map(|op| op.count).sum();
-        let known = if now.grade == 0 { OLD_COLS.saturating_sub(gone) } else { COLS };
+        let known = OLD_COLS.saturating_sub(gone);
         let theirs = file.cells().filter(|(p, input, _)| {
             let far = p.col >= known && page.input(*p).is_empty();
             let swapped = input.starts_with('=') && !page.input(*p).starts_with('=') && near(&page.value(*p), &file.value(*p));
@@ -122,7 +148,7 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
 pub fn is_same(a: &Book, b: &Book) -> bool {
     let single = !a.whole || !b.whole;
     let loose = a.loose || b.loose;
-    let old = a.grade < GRADE;
+    let old = a.grade == 0;
     let whole = grown(a, b.sheet.pages(), 0).or_else(|| learned(a, b.sheet.pages()));
     let a = whole.as_ref().unwrap_or(a);
     let (x, y) = (Names::of(&a.sheet), Names::of(&b.sheet));
@@ -135,13 +161,24 @@ pub fn is_same(a: &Book, b: &Book) -> bool {
 }
 
 fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool, old: bool) -> bool {
+    if a.layout != b.layout {
+        return false;
+    }
     positions(a, b).into_iter().all(|p| {
         let (x, y) = (content_of(a, x, p), content_of(b, y, p));
         // Формулу, которую Leko считает иначе, чтение заменяет её значением.
         let swapped = matches!((&x, &y), (Entry::Formula(_), Entry::Const(_)) | (Entry::Const(_), Entry::Formula(_)));
         let same_look = || {
-            let (l, r) = (look(a, p), look(b, p));
-            l == r || loose && !matches!(a.value(p), Value::Num(_)) && Style { format: r.format, ..l } == r
+            let (mut l, mut r) = (look(a, p), look(b, p));
+            if loose {
+                // В Numbers у ячейки всегда есть вертикальное выравнивание.
+                l.valign.get_or_insert(VAlign::Middle);
+                r.valign.get_or_insert(VAlign::Middle);
+                if !matches!(a.value(p), Value::Num(_)) {
+                    l.format = r.format;
+                }
+            }
+            l == r
         };
         // Прежняя версия могла держать вместо формулы число, которое правка рядом уже изменила.
         let stale = old && matches!((&x, &y), (Entry::Const(_), Entry::Formula(_)));
@@ -230,6 +267,7 @@ struct Looks {
     root: Node,
     fonts: Vec<String>,
     fills: Vec<String>,
+    borders: Vec<String>,
     numbers: Vec<(u32, String)>,
     xfs: Vec<String>,
 }
@@ -278,6 +316,59 @@ impl Looks {
         self.group("fills").len() + place(&mut self.fills, fill)
     }
 
+    /// При одной лишь перекраске сохраняем исходный пунктир, при смене штриха — цвет темы.
+    fn side(&self, n: &Node, from: Option<Line>, to: Option<Line>) -> String {
+        let (Some(a), Some(b)) = (from, to) else { return side_xml(&n.name, to) };
+        let tag = &self.xml[n.range.start..n.inner.start];
+        let open = if a.kind == b.kind { tag.to_owned() } else { retag(tag, &[("style", Some(line_style(b.kind)))]) };
+        if a.color == b.color {
+            return open + &self.xml[n.inner.start..n.range.end];
+        }
+        let color = line_color(b);
+        if n.inner.start == n.range.end {
+            return format!("{}>{color}</{}>", open.trim_end_matches("/>"), n.name);
+        }
+        let old = n.child("color").map_or(n.inner.start..n.inner.start, |c| c.range.clone());
+        open + &self.xml[n.inner.start..old.start] + &color + &self.xml[old.end..n.range.end]
+    }
+
+    /// Не меняем общий образец: копируем его с диагоналями и нетронутыми сторонами.
+    fn border(&mut self, base: usize, from: Borders, to: Borders) -> Result<usize, String> {
+        let group = self.group("borders");
+        let count = group.len();
+        let new = match group.get(base) {
+            Some(n) if n.inner.start != n.range.end => {
+                let mut edits = Splices::default();
+                let offset = n.range.start;
+                for (index, (i, name)) in SIDES.into_iter().enumerate() {
+                    if from[i] == to[i] {
+                        continue;
+                    }
+                    if let Some(old) = n.child(name) {
+                        edits.replace(old.range.start - offset..old.range.end - offset, self.side(old, from[i], to[i]));
+                    } else {
+                        let after = |c: &&Node| matches!(c.name.as_str(), "diagonal" | "vertical" | "horizontal" | "extLst")
+                            || SIDES[index + 1..].iter().any(|(_, side)| c.name == *side);
+                        let start = n.nodes().find(after).map_or(n.inner.end, |c| c.range.start);
+                        edits.insert(start - offset, side_xml(name, to[i]));
+                    }
+                }
+                edits.apply(self.raw(n))?
+            }
+            Some(n) => {
+                let tag = self.raw(n).trim_end_matches("/>");
+                let sides: String = SIDES.iter().map(|(i, name)| side_xml(name, to[*i])).collect();
+                format!("{tag}>{sides}</border>")
+            }
+            None => border_xml(to),
+        };
+        if count == 0 && self.borders.is_empty() {
+            // Образец номер ноль используется всеми ячейками без явных границ.
+            self.borders.push(border_xml(Borders::default()));
+        }
+        Ok(count + place(&mut self.borders, new))
+    }
+
     fn number(&mut self, f: Format) -> u32 {
         let (id, Some(code)) = number_format(f) else { return number_format(f).0 };
         let known = self.group("numFmts").into_iter().find(|n| n.attr("formatCode") == Some(&code));
@@ -301,9 +392,9 @@ impl Looks {
         }
         let xf = self.group("cellXfs").get(base).copied().ok_or_else(unknown)?;
         let id = |name: &str| xf.attr_as::<usize>(name).unwrap_or(0);
-        let (font, inner) = (id("fontId"), xf.inner.clone());
+        let (font, border, inner) = (id("fontId"), id("borderId"), xf.inner.clone());
         let mut tag = self.xml[xf.range.start..xf.inner.start].trim_end_matches('>').trim_end_matches('/').to_owned() + ">";
-        let align = xf.child("alignment").map(|a| a.range.clone());
+        let align = xf.child("alignment").map(|a| a.range.start..a.inner.start);
         let mut inside = self.xml[inner.clone()].to_owned();
         let mut set = |name: &str, apply: &str, id: usize| {
             tag = retag(&tag, &[(name, Some(&id.to_string())), (apply, Some("1"))]);
@@ -317,18 +408,17 @@ impl Looks {
         if from.format != to.format || reformat {
             set("numFmtId", "applyNumberFormat", self.number(to.format) as usize);
         }
-        if from.align != to.align {
-            let name = to.align.map(|a| match a {
-                HAlign::Left => "left",
-                HAlign::Center => "center",
-                HAlign::Right => "right",
-            });
+        if from.borders != to.borders {
+            set("borderId", "applyBorder", self.border(border, from.borders, to.borders)?);
+        }
+        let attrs = alignment(from, to);
+        if !attrs.is_empty() {
             match align {
                 Some(a) => {
-                    let new = retag(&self.xml[a.clone()], &[("horizontal", name)]);
+                    let new = retag(&self.xml[a.clone()], &attrs);
                     inside.replace_range(a.start - inner.start..a.end - inner.start, &new);
                 }
-                None => inside.insert_str(0, &format!(r#"<alignment horizontal="{}"/>"#, name.unwrap_or("general"))),
+                None => inside.insert_str(0, &retag("<alignment/>", &attrs)),
             }
             tag = retag(&tag, &[("applyAlignment", Some("1"))]);
         }
@@ -343,20 +433,26 @@ impl Looks {
             .iter()
             .map(|(id, code)| format!(r#"<numFmt numFmtId="{id}" formatCode="{}"/>"#, esc(code)))
             .collect();
-        for (name, new) in [("numFmts", &numbers), ("fonts", &self.fonts), ("fills", &self.fills), ("cellXfs", &self.xfs)] {
+        for (name, new) in [("numFmts", &numbers), ("fonts", &self.fonts), ("fills", &self.fills), ("borders", &self.borders), ("cellXfs", &self.xfs)] {
             if new.is_empty() {
                 continue;
             }
             let Some(g) = self.root.child(name) else {
-                // Числовых форматов в книге может не быть, а стоять они должны первыми.
-                e.insert(self.root.inner.start, format!(r#"<{name} count="{}">{}</{name}>"#, new.len(), new.concat()));
+                // Порядок групп в таблице стилей определён схемой Excel.
+                let groups = ["numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs"];
+                let later = |n: &&Node| !groups.iter().take_while(|g| **g != name).any(|g| *g == n.name);
+                let at = self.root.nodes().find(later).map_or(self.root.inner.end, |n| n.range.start);
+                e.insert(at, format!(r#"<{name} count="{}">{}</{name}>"#, new.len(), new.concat()));
                 continue;
             };
-            if g.inner.start == g.range.end {
-                return Err(unknown());
-            }
             let count = (g.nodes().count() + new.len()).to_string();
-            e.replace(g.range.start..g.inner.start, retag(&self.xml[g.range.start..g.inner.start], &[("count", Some(&count))]));
+            let open = g.range.start..g.inner.start;
+            let tag = retag(&self.xml[open.clone()], &[("count", Some(&count))]);
+            if g.inner.start == g.range.end {
+                e.replace(open, format!("{}>{}</{name}>", tag.trim_end_matches("/>"), new.concat()));
+                continue;
+            }
+            e.replace(open, tag);
             e.insert(g.inner.end, new.concat());
         }
         if e.is_empty() { Ok(None) } else { e.apply(&self.xml).map(Some) }
@@ -393,7 +489,7 @@ fn rows(root: &Node) -> Vec<Row<'_>> {
 }
 
 /// Места, где менять содержимое нельзя, и почему.
-fn locked(pkg: &mut Package, path: &str, root: &Node) -> Result<Vec<(Range, &'static str)>, String> {
+fn locked(pkg: &mut Package, path: &str, root: &Node, merging: &[Range]) -> Result<Vec<(Range, &'static str)>, String> {
     let mut out = Vec::new();
     for r in pkg.rels(path)? {
         let Some(n) = (if r.kind == "table" || r.kind == "pivotTable" { pkg.part(&r.target)? } else { None }) else { continue };
@@ -406,6 +502,10 @@ fn locked(pkg: &mut Package, path: &str, root: &Node) -> Result<Vec<(Range, &'st
         let whole = n.attr("ref").unwrap_or("");
         let count = |name: &str, usual: usize| n.attr_as::<usize>(name).unwrap_or(usual);
         for a in areas(whole) {
+            // Внутри таблицы можно менять значения, но Excel не разрешает объединять ячейки.
+            if merging.iter().any(|m| m.meets(a)) {
+                return Err(unknown());
+            }
             if count("headerRowCount", 1) > 0 {
                 out.push((Range::new(a.lo, Pos::new(a.lo.row, a.hi.col)), header));
             }
@@ -493,7 +593,7 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
         let same = positions(page, old).into_iter().all(|p| {
             look(page, p) == look(old, p) && values(p) && same_content(&content_of(page, &names, p), &content_of(old, &old_names, p))
         });
-        if same && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b)) {
+        if same && page.layout == old.layout && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b)) {
             continue;
         }
         if bytes == original {
@@ -523,7 +623,13 @@ fn patch_page(now: &Page, was: &Page, names: &Names, mut file: Opened) -> Result
     let mut edits = Splices::default();
     let mut formulas = false;
     let touched = cells(now, was, names, &mut file, &at.path, &xml, &root, &mut edits, &mut formulas, &mut changes)?;
+    if now.layout.frozen != was.layout.frozen {
+        layout::freeze(now.layout.frozen, &xml, &root, &mut edits);
+    }
     widths(now, was, &xml, &root, &mut edits);
+    if now.layout.merges != was.layout.merges {
+        layout::merge_changes(&now.layout.merges, &xml, &root, &mut edits);
+    }
     if edits.is_empty() {
         return file.pkg.rebuild(changes);
     }
@@ -793,16 +899,27 @@ fn cells(
         xml: styles_xml,
         fonts: Vec::new(),
         fills: Vec::new(),
+        borders: Vec::new(),
         numbers: Vec::new(),
         xfs: Vec::new(),
     };
-    let locked = locked(&mut file.pkg, path, root)?;
-    let merged: Vec<Range> = root
-        .child("mergeCells")
-        .iter()
-        .flat_map(|m| m.nodes())
-        .flat_map(|m| areas(m.attr("ref").unwrap_or("")))
-        .collect();
+    let mut merging = Vec::new();
+    if now.layout.merges != was.layout.merges {
+        let previous: BTreeSet<_> = was.layout.merges.iter().map(|m| (m.lo, m.hi)).collect();
+        merging.extend(now.layout.merges.iter().copied().filter(|m| !previous.contains(&(m.lo, m.hi))));
+    }
+    let locked = locked(&mut file.pkg, path, root, &merging)?;
+    // Области, выходящие за лист, не видны в модели, но Excel всё равно скрывает их ячейки.
+    let outside: Vec<_> = root.child("mergeCells").iter().flat_map(|g| g.all("mergeCell"))
+        .filter_map(layout::merge_range).filter(|m| on_sheet(m.lo) && !on_sheet(m.hi)).collect();
+    for m in merging {
+        if outside.iter().any(|r| r.meets(m)) {
+            return Err(unknown());
+        }
+        if let Some((_, why)) = locked.iter().find(|(r, _)| r.meets(m)) {
+            return Err(format!("{m}: {why}"));
+        }
+    }
     let rows = rows(root);
     let raw: HashMap<Pos, (&Row, &Node)> = rows.iter().flat_map(|r| r.cells.iter().map(move |(p, c)| (*p, (r, *c)))).collect();
     let since_1904 = file.cx.since_1904;
@@ -828,8 +945,8 @@ fn cells(
         if let Some((_, why)) = locked.iter().find(|(a, _)| a.contains(*p)) {
             return Err(format!("{p}: {why}"));
         }
-        let hidden = |m: &&Range| m.contains(*p) && m.lo != *p;
-        if merged.iter().any(|m| hidden(&m)) && content_of(now, names, *p) != Entry::Empty {
+        let hidden = now.layout.is_covered(*p) || outside.iter().any(|m| m.contains(*p) && m.lo != *p);
+        if hidden && content_of(now, names, *p) != Entry::Empty {
             return Err(tr!("{}: Excel hides this cell, because it is part of a merged area.", p));
         }
         let Some((_, c)) = raw.get(p) else { continue };
@@ -926,20 +1043,31 @@ fn cells(
     for p in fresh {
         lines.entry(p.row).or_default().push(p);
     }
+    let new_cells = !lines.is_empty();
+    for i in layout::rows(&now.layout).chain(layout::rows(&was.layout)) {
+        if now.layout.heights.get(&i) != was.layout.heights.get(&i) || now.layout.hidden.contains(&i) != was.layout.hidden.contains(&i) {
+            lines.entry(i).or_default();
+        }
+    }
     let data = root.child("sheetData").ok_or_else(unknown)?;
     let mut last_rows = String::new();
     for (line, list) in &lines {
-        let Some(r) = rows.iter().find(|r| r.number == line + 1) else {
-            let new: String = list.iter().map(|p| ready[p].as_str()).collect();
-            let new = format!(r#"<row r="{}">{new}</row>"#, line + 1);
-            match rows.iter().find(|r| r.number > line + 1) {
+        let next = rows.get(rows.partition_point(|r| r.number < line + 1));
+        let Some(r) = next.filter(|r| r.number == line + 1) else {
+            let cells: String = list.iter().map(|p| ready[p].as_str()).collect();
+            let new = format!("{}{cells}</row>", layout::new_row(&now.layout, *line));
+            match next {
                 Some(next) => edits.insert(next.node.range.start, new),
                 None => last_rows += &new,
             }
             continue;
         };
-        // `spans` лишь подсказывает, какие столбцы заняты, и теперь подсказывал бы неверно.
-        let tag = retag(&xml[r.node.range.start..r.node.inner.start], &[("spans", None)]);
+        let open = r.node.range.start..r.node.inner.start;
+        let tag = layout::row_tag(&xml[open.clone()], *line, &now.layout, &was.layout, !list.is_empty());
+        if list.is_empty() {
+            edits.replace(open, tag);
+            continue;
+        }
         if r.node.inner.start == r.node.range.end {
             let new: String = list.iter().map(|p| ready[p].as_str()).collect();
             let tag = tag.trim_end_matches("/>");
@@ -955,7 +1083,7 @@ fn cells(
     if !last_rows.is_empty() {
         append(xml, data, &last_rows, edits);
     }
-    if let Some(d) = root.child("dimension").filter(|_| !lines.is_empty()) {
+    if let Some(d) = root.child("dimension").filter(|_| new_cells) {
         edits.replace(d.range.clone(), "");
     }
     for (p, text) in ready {

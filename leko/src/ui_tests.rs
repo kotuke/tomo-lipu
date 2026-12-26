@@ -684,3 +684,132 @@ fn finding_crosses_sheets_and_replacing_is_one_step() {
     assert_eq!(ui.input("B2"), "2400");
     assert_eq!(ui.0.state.sight().sheet().pages()[1].input(Pos::parse("B5").unwrap()), "АВАНС 2400");
 }
+
+#[test]
+fn frozen_headers_stay_visible_and_take_clicks_after_scrolling_both_ways() {
+    let mut ui = Ui::new();
+    ui.click("B2");
+    ui.click_key("menu-lines");
+    ui.click_key("item-Freeze Above and Left");
+    assert_eq!(ui.0.state.sight().sheet().layout().frozen, (1, 1));
+    let start = ui.0.find("A1").unwrap();
+    let far = Pos::parse("CZ9000").unwrap();
+    ui.0.update(move |s: &mut App, tx| {
+        let mut d = s.desk();
+        d.sheet_mut().set_many([(Pos::new(0, far.col), "Top".into()), (Pos::new(far.row, 0), "Left".into()), (far, "Value".into())]);
+        d.select(far, far, tx);
+    });
+    ui.settle();
+    assert_eq!(ui.0.find("A1"), Some(start));
+    for k in ["CZ9000", "A9000", "CZ1", "A1"] {
+        ui.click_key(k);
+        assert_eq!(ui.selection(), k);
+    }
+    ui.click_key("menu-lines");
+    ui.click_key("item-Unfreeze Panes");
+    assert_eq!(ui.0.state.sight().sheet().layout().frozen, (0, 0));
+}
+
+#[test]
+fn rows_resize_and_wrap_without_changing_which_cell_is_under_the_mouse() {
+    let mut ui = Ui::new();
+    let grip = ui.0.find("row-grip-0").unwrap();
+    ui.drag(grip, (grip.0, grip.1 + 36.0));
+    let height = |ui: &Ui| ui.0.state.sight().geo().row_h(0);
+    assert_eq!(height(&ui), ROW + 36.0);
+    ui.click("A2");
+    assert_eq!(ui.selection(), "A1");
+    ui.click_key("menu-lines");
+    ui.click_key("item-Auto Row Height");
+    assert_eq!(height(&ui), ROW);
+    ui.paste("A very long line of text that needs to wrap to fit within column A.");
+    ui.click_key("menu-cells");
+    ui.click_key("item-Wrap Text");
+    assert!(height(&ui) > 2.0 * ROW);
+    ui.click_key("A2");
+    assert_eq!(ui.selection(), "A2");
+    ui.cmd('z');
+    assert_eq!(height(&ui), ROW);
+}
+
+#[test]
+fn merge_with_borders_and_unmerge_is_safe() {
+    let mut ui = Ui::new();
+    ui.drag(ui.at("B1"), ui.at("C1"));
+    let values = (ui.input("B1"), ui.input("C1"));
+    ui.click_key("menu-cells");
+    ui.click_key("item-Merge Cells");
+    assert!(ui.0.state.library.notice.take().is_some());
+    ui.0.update(|_: &mut App, _| {});
+    ui.settle();
+    assert_eq!(values, (ui.input("B1"), ui.input("C1")));
+    ui.click_key("new-doc");
+    ui.drag(ui.at("A1"), ui.at("C3"));
+    ui.click_key("menu-cells");
+    ui.click_key("item-Merge Cells");
+    ui.click("B2");
+    assert_eq!(ui.selection(), "A1:C3");
+    ui.click_key("menu-cells");
+    ui.click_key("item-Outside Borders");
+    assert!(ui.0.state.sight().sheet().style(Pos::new(2, 2)).borders[1].is_some());
+    ui.type_text("ok");
+    ui.key(Key::Enter);
+    assert_eq!((ui.input("A1").as_str(), ui.selection().as_str()), ("ok", "A4"));
+    ui.key(Key::Up);
+    ui.key(Key::Right);
+    assert_eq!(ui.selection(), "D1");
+    ui.key(Key::Left);
+    ui.click_key("menu-cells");
+    ui.click_key("item-Unmerge Cells");
+    assert_eq!(ui.selection(), "A1");
+    ui.cmd('z');
+    assert_eq!(ui.selection(), "A1:C3");
+}
+
+#[test]
+fn filtered_rows_are_skipped_by_arrows_and_clicks() {
+    let mut ui = Ui::new();
+    ui.click_key("new-doc");
+    ui.paste("Name\tPrice\nPear\t3\nApple\t2\nPear\t1\nTotal\t=SUM(B2:B4)");
+    ui.click("B2");
+    ui.click_key("menu-data");
+    ui.click_key("item-Sort Ascending");
+    assert_eq!((ui.input("B2"), ui.input("B4")), ("1".into(), "3".into()));
+    ui.click("A2");
+    ui.click_key("menu-data");
+    ui.click_key("item-filter-0");
+    assert_eq!(ui.0.state.sight().geo().row_h(2), 0.0);
+    ui.key(Key::Down);
+    assert_eq!(ui.selection(), "A4");
+    ui.click("B3");
+    assert_eq!(ui.selection(), "B4");
+    ui.click_key("menu-data");
+    ui.click_key("item-Show All Rows");
+    assert_eq!(ui.0.state.sight().geo().row_h(2), ROW);
+}
+
+#[test]
+fn clipboard_skips_hidden_rows_and_keeps_merged_areas() {
+    let mut ui = Ui::new();
+    ui.click_key("new-doc");
+    ui.paste("one\ntwo\nthree");
+    ui.0.update(|s: &mut App, _| s.desk().sheet_mut().lay(|l| { l.hidden.insert(1); }));
+    ui.settle();
+    ui.cmd('x');
+    assert_eq!(ui.input("A2"), "two");
+    ui.click("B1");
+    ui.paste("one\nthree");
+    assert_eq!((ui.input("B2"), ui.input("B3")), (String::new(), "three".into()));
+    ui.drag(ui.at("B1"), ui.at("C1"));
+    ui.click_key("menu-cells");
+    ui.click_key("item-Merge Cells");
+    ui.cmd('c');
+    ui.click("D1");
+    ui.paste("one\t");
+    assert_eq!(ui.selection(), "D1:E1");
+    ui.click("E1");
+    assert_eq!(ui.selection(), "D1:E1");
+    ui.cmd('z');
+    assert_eq!(ui.input("D1"), "");
+    assert_eq!(ui.0.state.sight().sheet().layout().merges.len(), 1);
+}

@@ -10,9 +10,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
-use shelf::{Notice, Shell, tr};
 use shelf::commands::{self, Lit};
 use shelf::find::{Finder, Found, Memo, Query};
+use shelf::{Notice, Shell, tr};
 
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
@@ -21,7 +21,8 @@ use crate::sheet::{HAlign, Page, PageId, Sheet, Style};
 
 pub const GUTTER: f32 = 44.0;
 pub const HEADER: f32 = 24.0;
-pub const ROW: f32 = 26.0;
+use crate::layout::Geo;
+pub use crate::layout::ROW;
 pub const MIN_COL: f32 = 28.0;
 
 pub const GRID: &str = "grid";
@@ -32,7 +33,8 @@ pub const NAME_FIELD: &str = "sheet-name";
 /// Насколько полно эта версия читает файлы. Растёт, когда Леко начинает понимать в них то, что раньше
 /// пропускал: документ прежней версии перечитывается, а его правки не стирают в файле незнакомое.
 /// 1: столбцы за Z.
-pub const GRADE: u32 = 1;
+/// 2: высота, объединения, закрепление и оформление границ.
+pub const GRADE: u32 = 2;
 
 /// Содержимое документа: книга со всеми листами.
 pub struct Book {
@@ -116,6 +118,8 @@ pub enum Menu {
     Color,
     Fill,
     Lines,
+    Cells,
+    Data,
     More,
 }
 
@@ -124,6 +128,9 @@ struct Copied {
     /// Показанный текст: так узнаём, что в системном буфере всё ещё наша копия.
     text: String,
     cells: Vec<Vec<(String, Style)>>,
+    /// Видимые строки исходника нужны для сдвига относительных ссылок после фильтрации.
+    rows: Vec<usize>,
+    merges: Vec<Range>,
     /// Вырезанные формулы переезжают как есть, скопированные сдвигают ссылки.
     cut: bool,
     /// Имя листа, с которого скопировали.
@@ -194,6 +201,9 @@ pub struct Editor {
     pub name: TextEdit,
     /// Что нашлось по запросу, по порядку листов и строк.
     found: Memo<Vec<(PageId, Pos)>>,
+    geo: Memo<Geo>,
+    /// Пока тянут мышью, высота видна, но ещё не попала в историю отмены.
+    sizing: Option<(usize, u32)>,
 }
 
 impl Default for Editor {
@@ -216,6 +226,8 @@ impl Default for Editor {
             naming: None,
             name: TextEdit::default(),
             found: Memo::default(),
+            geo: Memo::default(),
+            sizing: None,
         }
     }
 }
@@ -255,7 +267,12 @@ pub fn places<H: Host>(s: &H) -> Rc<Vec<(PageId, Pos)>> {
     let Some(q) = s.library().find.query() else { return Rc::default() };
     let sight = s.sight();
     sight.editor.found.get((sight.book.mark, sight.sheet().revision(), q.key()), || {
-        let on = |p: &'_ Page| p.cells().filter(|(at, input, _)| holds(p, *at, input, &q)).map(|(at, ..)| (p.id, at)).collect::<Vec<_>>();
+        let on = |p: &'_ Page| {
+            p.cells()
+                .filter(|(at, input, _)| !p.layout.hidden.contains(&at.row) && !p.layout.is_covered(*at) && holds(p, *at, input, &q))
+                .map(|(at, ..)| (p.id, at))
+                .collect::<Vec<_>>()
+        };
         sight.sheet().pages().iter().flat_map(on).collect()
     })
 }
@@ -335,6 +352,63 @@ impl Deref for Sight<'_> {
 }
 
 impl<'a> Sight<'a> {
+    pub fn selection(&self) -> Range {
+        self.sheet().layout().cover(self.editor.selection())
+    }
+
+    pub fn geo(&self) -> Rc<Geo> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        let sheet = self.sheet();
+        (self.book.mark, sheet.here_id(), sheet.revision(), self.sizing).hash(&mut hash);
+        for w in self.book.widths() {
+            w.to_bits().hash(&mut hash);
+        }
+        let mark = hash.finish();
+        self.editor.geo.get(mark, || {
+            let mut layout = sheet.layout().clone();
+            if let Some((r, h)) = self.sizing {
+                layout.resize(r, Some(h as f32));
+            }
+            let mut auto = std::collections::BTreeMap::new();
+            for (p, _, st) in sheet.cells().filter(|(_, _, st)| st.wrap) {
+                if layout.heights.contains_key(&p.row) || layout.hidden.contains(&p.row) {
+                    continue;
+                }
+                let end = match layout.merge_at(p) {
+                    Some(m) if m.lo != p || m.hi.row != p.row => continue,
+                    Some(m) => m.hi.col,
+                    None => p.col,
+                };
+                let width = self.book.widths()[p.col..=end].iter().sum::<f32>() - 16.0;
+                let font = crate::view::cell_font(st.bold, st.italic);
+                let (_, h) = rune::text::measure(&sheet.display(p), &[], font, Some(width.max(1.0)));
+                let height = auto.entry(p.row).or_insert(ROW);
+                *height = height.max((h + 8.0).ceil().min(crate::layout::MAX_ROW));
+            }
+            Geo::new(mark, self.book.widths(), &layout, &auto)
+        })
+    }
+
+    /// Если закреплённая часть не помещается в окне, не перекрываем ею весь лист.
+    pub fn pinned(&self, g: &Geo) -> (usize, usize) {
+        let [w, h] = self.scroll.get().viewport;
+        let (r, c) = self.sheet().layout().frozen;
+        (
+            if g.row_y(r) < (h - HEADER - ROW).max(ROW * 5.0) { r } else { 0 },
+            if g.col_x(c) < (w - GUTTER - MIN_COL).max(300.0) { c } else { 0 },
+        )
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Pos {
+        let g = self.geo();
+        let (r, c) = self.pinned(&g);
+        let [ox, oy] = self.scroll.get().offset;
+        let unpin = |p: f32, offset: f32, size: f32| if p - offset < size { p - offset } else { p };
+        let p = Pos::new(g.row_at(unpin(y, oy, g.row_y(r))), g.col_at(unpin(x, ox, g.col_x(c))));
+        self.sheet().layout().home(p)
+    }
+
     pub fn sheet(&self) -> &'a Sheet {
         &self.book.sheet
     }
@@ -402,7 +476,14 @@ pub fn key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn paste<H: Host>(_: &mut H, tx: &mut Tx) {
-    tx.read_clipboard(|s: &mut H, c, tx| s.desk().paste(c.text(), tx));
+    tx.read_clipboard(|s: &mut H, c, tx| {
+        if !s.desk().paste(c.text(), tx) {
+            s.library_mut().notice = Some(Notice {
+                title: tr!("Paste").into(),
+                lines: vec![tr!("Unmerge the destination cells or paste into a different area.").into()],
+            });
+        }
+    });
 }
 
 /// Добавляет строки или столбцы. Если места нет, об этом говорит окошко.
@@ -413,6 +494,14 @@ pub fn add_lines<H: Host>(s: &mut H, axis: Axis, after: bool, tx: &mut Tx) {
 }
 
 impl Desk<'_> {
+    pub(crate) fn sight(&self) -> Sight<'_> {
+        Sight { editor: self.editor, book: self.book }
+    }
+
+    pub fn selection(&self) -> Range {
+        self.sight().selection()
+    }
+
     pub fn sheet(&self) -> &Sheet {
         &self.book.sheet
     }
@@ -427,6 +516,14 @@ impl Desk<'_> {
             self.shown = self.sheet().here_id();
             self.editor.shape = Shape::of(self.book);
         }
+        if self.anchor == self.head {
+            let mut p = self.anchor;
+            if self.sheet().layout().hidden.contains(&p.row) {
+                p.row = self.sight().geo().visible(p.row, true);
+            }
+            self.anchor = self.sheet().layout().home(p);
+            self.head = self.anchor;
+        }
         let text = format::shown(self.sheet().input(self.anchor));
         self.field.replace_text(text);
     }
@@ -436,7 +533,7 @@ impl Desk<'_> {
         self.anchor = anchor;
         self.head = head;
         self.sync_field();
-        self.reveal(head, tx);
+        self.reveal(self.head, tx);
     }
 
     /// Прокручивает сетку ровно настолько, чтобы ячейка вышла из-под закреплённых заголовков.
@@ -459,10 +556,24 @@ impl Desk<'_> {
                 None
             }
         };
-        let doc = &*self.book;
+        let g = self.sight().geo();
+        let (r, c) = self.sight().pinned(&g);
+        let area = self.sheet().layout().merge_at(p).unwrap_or(Range::new(p, p));
+        let (w, h) = g.size(area);
         match axis {
-            Axis::Cols => shift(doc.col_x(p.col), doc.widths()[p.col], ox, vw - GUTTER).map_or((), |x| tx.scroll_to_x(GRID, x)),
-            Axis::Rows => shift(p.row as f32 * ROW, ROW, oy, vh - HEADER).map_or((), |y| tx.scroll_to_y(GRID, y)),
+            Axis::Cols if area.lo.col >= c => {
+                let pin = g.col_x(c);
+                if let Some(x) = shift(g.col_x(area.lo.col) - pin, w, ox, vw - GUTTER - pin) {
+                    tx.scroll_to_x(GRID, x);
+                }
+            }
+            Axis::Rows if area.lo.row >= r => {
+                let pin = g.row_y(r);
+                if let Some(y) = shift(g.row_y(area.lo.row) - pin, h, oy, vh - HEADER - pin) {
+                    tx.scroll_to_y(GRID, y);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -833,11 +944,20 @@ impl Desk<'_> {
     // --- Клавиатура ---------------------------------------------------------------------------
 
     fn step(&mut self, dr: isize, dc: isize, extend: bool, tx: &mut Tx) {
-        let from = if extend { self.head } else { self.anchor };
-        let to = Pos::new(
-            from.row.saturating_add_signed(dr).min(ROWS - 1),
-            from.col.saturating_add_signed(dc).min(COLS - 1),
-        );
+        let mut from = if extend { self.head } else { self.anchor };
+        if let Some(m) = self.sheet().layout().merge_at(from) {
+            if dr > 0 {
+                from.row = m.hi.row;
+            }
+            if dc > 0 {
+                from.col = m.hi.col;
+            }
+        }
+        let mut to = Pos::new(from.row.saturating_add_signed(dr).min(ROWS - 1), from.col.saturating_add_signed(dc).min(COLS - 1));
+        if dr != 0 {
+            to.row = self.sight().geo().visible(to.row, dr > 0);
+        }
+        to = self.sheet().layout().home(to);
         self.select(if extend { self.anchor } else { to }, to, tx);
     }
 
@@ -918,8 +1038,7 @@ impl Desk<'_> {
     // --- Мышь ---------------------------------------------------------------------------------
 
     fn pos_at(&self, d: &Drag) -> Pos {
-        let row = (d.y / ROW).floor().clamp(0.0, (ROWS - 1) as f32) as usize;
-        Pos::new(row, self.book.col_at(d.x))
+        self.sight().hit(d.x, d.y)
     }
 
     pub fn drag_cells(&mut self, d: &Drag, tx: &mut Tx) {
@@ -944,7 +1063,8 @@ impl Desk<'_> {
     }
 
     pub fn drag_rows(&mut self, row: usize, d: &Drag, tx: &mut Tx) {
-        let to = (row as f32 + (d.y / ROW).floor()).clamp(0.0, (ROWS - 1) as f32) as usize;
+        let g = self.sight().geo();
+        let to = g.row_at(g.row_y(row) + d.y);
         if d.phase == Phase::Down {
             self.commit(tx);
             let from = if d.press_mods().shift { self.anchor.row } else { row };
@@ -966,6 +1086,21 @@ impl Desk<'_> {
         if d.phase != Phase::Up {
             self.head = Pos::new(ROWS - 1, to);
             self.sync_field();
+        }
+    }
+
+    pub fn resize_row(&mut self, row: usize, d: &mut Drag) {
+        if d.phase == Phase::Down {
+            d.data = self.sight().geo().row_h(row);
+        }
+        if d.phase == Phase::Up {
+            self.sizing = None;
+            if !d.cancelled() && (d.dy.abs() >= 1.0 || d.clicks >= 2) {
+                let height = (d.clicks < 2).then_some(d.data + d.dy);
+                self.sheet_mut().lay(|l| l.resize(row, height));
+            }
+        } else {
+            self.sizing = Some((row, (d.data + d.dy).round() as u32));
         }
     }
 
@@ -991,12 +1126,11 @@ impl Desk<'_> {
             return;
         }
         let right = self.book.col_x(sel.hi.col) + self.book.widths()[sel.hi.col];
-        let bottom = (sel.hi.row + 1) as f32 * ROW;
-        let row = ((bottom + d.dy) / ROW).floor().clamp(0.0, (ROWS - 1) as f32) as usize;
+        let g = self.sight().geo();
+        let row = g.row_at(g.row_y(sel.hi.row + 1) + d.dy);
         let p = Pos::new(row, self.book.col_at(right + d.dx));
         let beyond = |v: usize, lo: usize, hi: usize| v.saturating_sub(hi).max(lo.saturating_sub(v));
-        let (rows, cols) =
-            (beyond(p.row, sel.lo.row, sel.hi.row), beyond(p.col, sel.lo.col, sel.hi.col));
+        let (rows, cols) = (beyond(p.row, sel.lo.row, sel.hi.row), beyond(p.col, sel.lo.col, sel.hi.col));
         self.filling = (rows + cols > 0).then(|| {
             let (a, b) = if rows >= cols {
                 (Pos::new(p.row.min(sel.lo.row), sel.lo.col), Pos::new(p.row.max(sel.hi.row), sel.hi.col))
@@ -1018,7 +1152,11 @@ impl Desk<'_> {
         f(self.sheet_mut());
         self.resettle();
         // Отмена открывает тот лист, где что-то изменилось.
-        if self.sheet().here_id() == was { self.sync_field() } else { self.arrive(tx) }
+        if self.sheet().here_id() == was {
+            self.sync_field()
+        } else {
+            self.arrive(tx)
+        }
         true
     }
 
@@ -1034,7 +1172,19 @@ impl Desk<'_> {
 
     pub fn clear(&mut self) {
         let r = self.selection();
-        self.sheet_mut().clear(r);
+        if self.sheet().layout().hidden.range(r.lo.row..=r.hi.row).next().is_some() {
+            let sheet = self.sheet();
+            let cells: Vec<_> = sheet
+                .cells()
+                .filter(|(p, v, _)| r.contains(*p) && !v.is_empty() && !sheet.layout().hidden.contains(&p.row))
+                .map(|(p, ..)| (p, String::new()))
+                .collect();
+            if !cells.is_empty() {
+                self.sheet_mut().set_many(cells);
+            }
+        } else {
+            self.sheet_mut().clear(r);
+        }
         self.sync_field();
     }
 
@@ -1121,43 +1271,58 @@ impl Desk<'_> {
 
     pub fn copy(&mut self, tx: &mut Tx) {
         let r = self.sheet().used(self.selection());
-        let rows = |f: &dyn Fn(Pos) -> String| {
-            (r.lo.row..=r.hi.row)
-                .map(|row| {
-                    (r.lo.col..=r.hi.col).map(|c| f(Pos::new(row, c))).collect::<Vec<_>>().join("\t")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
         let sheet = self.sheet();
-        let text = rows(&|p| quote_tsv(&sheet.display(p)));
-        let cells = (r.lo.row..=r.hi.row)
-            .map(|row| {
-                (r.lo.col..=r.hi.col)
-                    .map(|c| Pos::new(row, c))
-                    .map(|p| (sheet.input(p).to_owned(), sheet.style(p)))
-                    .collect()
-            })
+        let rows: Vec<_> = (r.lo.row..=r.hi.row).filter(|row| !sheet.layout().hidden.contains(row)).collect();
+        let text = rows
+            .iter()
+            .map(|&row| (r.lo.col..=r.hi.col).map(|c| quote_tsv(&sheet.display(Pos::new(row, c)))).collect::<Vec<_>>().join("\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let merges = sheet.layout().merges.iter().copied().filter(|m| r.contains(m.lo) && r.contains(m.hi)).collect();
+        let cells = rows
+            .iter()
+            .copied()
+            .map(|row| (r.lo.col..=r.hi.col).map(|c| Pos::new(row, c)).map(|p| (sheet.input(p).to_owned(), sheet.style(p))).collect())
             .collect();
         let page = &self.sheet().pages()[self.sheet().here()];
         let page = (page.id, page.name.clone());
-        self.copied = Some(Copied { from: r, text: text.clone(), cells, cut: false, page, shape: Shape::of(self.book) });
+        self.copied = Some(Copied { from: r, text: text.clone(), cells, rows, merges, cut: false, page, shape: Shape::of(self.book) });
         tx.copy(text);
     }
 
-    fn paste(&mut self, text: &str, tx: &mut Tx) {
+    fn paste(&mut self, text: &str, tx: &mut Tx) -> bool {
         let o = self.selection().lo;
+        let g = self.sight().geo();
+        let start = g.before(o.row);
+        let dest = |p: Pos| Some(Pos::new(*g.shown.get(start + p.row - o.row)? as usize, p.col));
         let inside = |p: &Pos| p.row < ROWS && p.col < COLS;
+        let mut merges = Vec::new();
         // Если в буфере всё ещё наша копия, вставляем формулы и оформление, а не показанный текст.
         let own = self.copied.as_ref().filter(|c| c.text == text);
         let ops = own.map(|c| c.shape.ops(self.book)).unwrap_or_default();
-        let cells: Vec<(Pos, String, Option<Style>)> = if let Some(Copied { from, cells, cut, page, .. }) = own {
+        let cells: Vec<(Pos, String, Option<Style>)> = if let Some(Copied { from, cells, cut, page, rows, merges: source, .. }) = own {
+            for m in source {
+                let place = |p: Pos| {
+                    let row = rows.binary_search(&p.row).ok()?;
+                    dest(Pos::new(o.row + row, o.col + p.col - from.lo.col)).filter(inside)
+                };
+                let (Some(a), Some(b)) = (place(m.lo), place(m.hi)) else { return false };
+                let r = Range::new(a, b);
+                if b.row - a.row != m.hi.row - m.lo.row || r.crosses(self.sheet().layout().frozen) {
+                    return false;
+                }
+                merges.push(r);
+            }
             let moved = *cut && page.0 != self.sheet().here_id();
-            let from = ops.iter().filter(|(id, _, _)| *id == page.0).fold(from.lo, |p, (_, _, op)| follow(*op, p));
-            let (dr, dc) = (o.row as isize - from.row as isize, o.col as isize - from.col as isize);
+            let origin = |i: usize| {
+                ops.iter().filter(|(id, _, _)| *id == page.0).fold(Pos::new(rows[i], from.lo.col), |p, (_, _, op)| follow(*op, p))
+            };
             let most = Pos::new(ROWS - 1, COLS - 1);
             grid(o, cells.iter().map(|r| r.iter().cloned()))
-                .map(|(p, (mut input, style))| {
+                .filter_map(|(p, (mut input, style))| {
+                    let from = origin(p.row - o.row);
+                    let p = dest(p)?;
+                    let (dr, dc) = (p.row as isize - from.row as isize, o.col as isize - from.col as isize);
                     for (id, name, op) in &ops {
                         if input.starts_with('=') {
                             input = reline(&input, name, *id == page.0, *op, most);
@@ -1168,27 +1333,34 @@ impl Desk<'_> {
                         true if !cut => crate::formula::shift(&input, dr, dc),
                         _ => input,
                     };
-                    (p, input, Some(style))
+                    Some((p, input, Some(style)))
                 })
                 .collect()
         } else {
-            grid(o, parse_tsv(text).into_iter().map(Vec::into_iter)).map(|(p, t)| (p, format::typed(&t), None)).collect()
+            grid(o, parse_tsv(text).into_iter().map(Vec::into_iter))
+                .filter_map(|(p, t)| Some((dest(p)?, format::typed(&t), None)))
+                .collect()
         };
         let cells: Vec<_> = cells.into_iter().filter(|(p, _, _)| inside(p)).collect();
-        let Some(hi) = cells.iter().map(|(p, _, _)| *p).reduce(|a, b| Range::new(a, b).hi) else { return };
+        let Some(hi) = cells.iter().map(|(p, _, _)| *p).reduce(|a, b| Range::new(a, b).hi) else { return true };
+        let target = Range::new(o, hi);
+        if !target.is_single() && self.sheet().layout().merges.iter().any(|m| m.meets(target) && !merges.contains(m)) {
+            return false;
+        }
+        let depth = self.sheet().depth();
         self.sheet_mut().paste(cells);
+        if !merges.is_empty() {
+            self.sheet_mut().lay(|l| merges.into_iter().for_each(|m| l.merge(m)));
+            self.sheet_mut().join(depth);
+        }
         self.select(o, hi, tx);
+        true
     }
 }
 
 /// Раскладывает строки по ячейкам, начиная с `o`.
-fn grid<T>(
-    o: Pos,
-    rows: impl Iterator<Item = impl Iterator<Item = T>>,
-) -> impl Iterator<Item = (Pos, T)> {
-    rows.enumerate().flat_map(move |(r, row)| {
-        row.enumerate().map(move |(c, v)| (Pos::new(o.row + r, o.col + c), v))
-    })
+fn grid<T>(o: Pos, rows: impl Iterator<Item = impl Iterator<Item = T>>) -> impl Iterator<Item = (Pos, T)> {
+    rows.enumerate().flat_map(move |(r, row)| row.enumerate().map(move |(c, v)| (Pos::new(o.row + r, o.col + c), v)))
 }
 
 fn quote_tsv(s: &str) -> String {

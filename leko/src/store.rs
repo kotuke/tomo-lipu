@@ -8,10 +8,11 @@ use shelf::{Body, Imported};
 use crate::csv;
 use crate::currency::Currency;
 use crate::format::{Format, parse_input};
-use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
-use crate::sheets::Grids;
+use crate::formula::{COLS, OLD_ROWS, Pos, ROWS, Range};
+use crate::layout::Layout;
 use crate::lines::Lines;
-use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, WIDTH, first_name};
+use crate::sheet::{Alert, Borders, HAlign, Line, LineKind, Page, PageId, Sheet, Style, VAlign, WIDTH, first_name};
+use crate::sheets::Grids;
 use crate::state::{Book, GRADE, MIN_COL};
 use crate::xlsx::{self, numbers};
 
@@ -39,7 +40,9 @@ impl Body for Book {
             let last = p.widths.iter().rposition(|w| *w != WIDTH).map_or(0, |i| i + 1);
             let widths: Vec<Value> = p.widths[..last].iter().map(|w| f64::from(*w).into()).collect();
             let cells: Vec<Value> = p.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
-            let mut page = vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
+            let mut page =
+                vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
+            page.extend(save_layout(&p.layout).map(|v| ("look", v)));
             // Вставленные и удалённые строки, о которых файл ещё не знает.
             if !p.ops().is_empty() {
                 let (now, file) = p.lines();
@@ -77,6 +80,9 @@ impl Body for Book {
             page.fill(cells);
             for (w, v) in page.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
                 *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
+            }
+            if let Some(v) = v.get("look") {
+                page.layout = load_layout(v)?;
             }
             if let Some(v) = v.get("lines") {
                 let [rows, cols, old_rows, old_cols] = v.as_array()? else { return None };
@@ -176,6 +182,73 @@ impl Body for Book {
     }
 }
 
+/// Вид листа. `None`, если он обычный.
+pub fn save_layout(l: &Layout) -> Option<Value> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    let mut put = |key: &str, v: Value| out.push((key.to_owned(), v));
+    if !l.merges.is_empty() {
+        put("merges", l.merges.iter().map(|m| Value::from(m.to_string())).collect::<Vec<_>>().into());
+    }
+    if !l.heights.is_empty() {
+        put("heights", l.heights.iter().map(|(r, h)| json!([*r as i64, f64::from(*h)])).collect::<Vec<_>>().into());
+    }
+    if !l.hidden.is_empty() {
+        put("hidden", l.hidden.iter().map(|r| Value::from(*r as i64)).collect::<Vec<_>>().into());
+    }
+    if l.frozen != (0, 0) {
+        put("frozen", json!([l.frozen.0 as i64, l.frozen.1 as i64]));
+    }
+    (!out.is_empty()).then(|| Value::Object(out.into_iter().collect()))
+}
+
+pub fn load_layout(v: &Value) -> Option<Layout> {
+    let mut l = Layout::default();
+    let line = |v: &Value, most: usize| usize::try_from(v.as_u64()?).ok().filter(|n| *n < most);
+    for (key, v) in v.as_object()?.iter() {
+        let list = v.as_array()?;
+        match key.as_str() {
+            "merges" => {
+                for m in list {
+                    let (a, b) = m.as_str()?.split_once(':')?;
+                    l.merge(Range::new(Pos::parse(a)?, Pos::parse(b)?));
+                }
+            }
+            "heights" => {
+                for h in list {
+                    let [r, h] = h.as_array()? else { return None };
+                    l.resize(line(r, ROWS)?, Some(h.as_f64()? as f32));
+                }
+            }
+            "hidden" => l.hidden = list.iter().map(|r| line(r, ROWS)).collect::<Option<_>>()?,
+            "frozen" => l.frozen = (line(list.first()?, ROWS)?, line(list.get(1)?, COLS)?),
+            _ => return None,
+        }
+    }
+    Some(l)
+}
+
+const KINDS: [(LineKind, &str); 6] = [
+    (LineKind::Thin, "thin"),
+    (LineKind::Medium, "medium"),
+    (LineKind::Thick, "thick"),
+    (LineKind::Dashed, "dashed"),
+    (LineKind::Dotted, "dotted"),
+    (LineKind::Double, "double"),
+];
+
+/// Линия в виде `thin` или `thin-ff0000`.
+fn save_line(l: Line) -> String {
+    let kind = KINDS.iter().find(|(k, _)| *k == l.kind).map_or("thin", |(_, name)| name);
+    l.color.map_or(kind.to_owned(), |c| format!("{kind}-{c:06x}"))
+}
+
+fn load_line(s: &str) -> Option<Line> {
+    let (kind, color) = s.split_once('-').map_or((s, None), |(k, c)| (k, Some(c)));
+    let kind = KINDS.iter().find(|(_, name)| *name == kind)?.0;
+    let color = color.map(|c| u32::from_str_radix(c, 16)).transpose().ok()?;
+    Some(Line { kind, color })
+}
+
 /// Только отличия от оформления по умолчанию.
 pub fn save_style(st: Style) -> Value {
     let mut out: Vec<(String, Value)> = Vec::new();
@@ -207,6 +280,20 @@ pub fn save_style(st: Style) -> Value {
             HAlign::Right => "right",
         };
         put("align", name.into());
+    }
+    if let Some(a) = st.valign {
+        let name = match a {
+            VAlign::Top => "top",
+            VAlign::Middle => "middle",
+            VAlign::Bottom => "bottom",
+        };
+        put("valign", name.into());
+    }
+    if st.wrap {
+        put("wrap", true.into());
+    }
+    if st.borders != Borders::default() {
+        put("borders", st.borders.iter().map(|b| b.map_or(Value::Null, |l| save_line(l).into())).collect::<Vec<_>>().into());
     }
     if let Some(a) = st.alert {
         let name = match a {
@@ -246,6 +333,19 @@ pub fn load_style(v: &Value) -> Option<Style> {
                     _ => return None,
                 })
             }
+            "valign" => {
+                st.valign = Some(match v.as_str()? {
+                    "top" => VAlign::Top,
+                    "middle" => VAlign::Middle,
+                    "bottom" => VAlign::Bottom,
+                    _ => return None,
+                })
+            }
+            "wrap" => st.wrap = v.as_bool()?,
+            "borders" => {
+                let line = |v: &Value| if v.is_null() { Some(None) } else { load_line(v.as_str()?).map(Some) };
+                st.borders = v.as_array()?.iter().map(line).collect::<Option<Vec<_>>>()?.try_into().ok()?;
+            }
             "alert" => {
                 st.alert = Some(match v.as_str()? {
                     "negative" => Alert::Negative,
@@ -270,13 +370,40 @@ mod tests {
     }
 
     #[test]
+    fn layout_and_cell_style_travel_together() {
+        let mut b = Book::default();
+        let r = Range::new(Pos::parse("AZ3").unwrap(), Pos::parse("BA4").unwrap());
+        let s = &mut b.sheet;
+        s.set(r.hi, "Hello");
+        let start = s.depth();
+        assert_eq!(s.merge(r), 0);
+        s.restyle(r, |st| {
+            st.wrap = true;
+            st.valign = Some(VAlign::Bottom);
+            st.borders = [Some(Line { kind: LineKind::Dashed, color: Some(0x1200ff) }), None, None, None];
+        });
+        s.lay(|l| {
+            l.resize(3, Some(72.0));
+            l.hidden.insert(6);
+            l.frozen = (2, 1);
+        });
+        s.join(start);
+        let expected = (s.layout().clone(), s.style(r.lo));
+        assert!(s.undo());
+        assert_eq!((s.input(r.hi), s.layout(), s.style(r.lo)), ("Hello", &Layout::default(), Style::default()));
+        assert!(s.redo());
+        let back = reload(&b);
+        assert_eq!((back.sheet.layout().clone(), back.sheet.style(r.lo)), expected);
+        assert_eq!(back.sheet.input(r.lo), "Hello");
+        assert_eq!(back.sheet.input(r.hi), "");
+    }
+
+    #[test]
     fn every_sample_reads_back_the_same() {
         for d in crate::samples::all(0) {
             let back = reload(&d);
             assert_eq!(back.widths(), d.widths());
-            let cells = |b: &Book| -> Vec<_> {
-                b.sheet.cells().map(|(p, i, st)| (p, i.to_owned(), st, b.sheet.display(p))).collect()
-            };
+            let cells = |b: &Book| -> Vec<_> { b.sheet.cells().map(|(p, i, st)| (p, i.to_owned(), st, b.sheet.display(p))).collect() };
             assert_eq!(cells(&back), cells(&d), "{}", d.title);
         }
     }

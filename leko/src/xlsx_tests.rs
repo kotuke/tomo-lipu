@@ -166,16 +166,14 @@ fn values_and_styles_are_read() {
     let shown = |p: &str| s.display(at(p));
     assert_eq!([shown("A1"), shown("B1"), shown("C1")], ["plain", "rich ", ""]);
     assert_eq!([shown("B3"), shown("C3"), shown("D3"), shown("E3")], ["Dec 31, 2026", "36:00", "Dec 31, 2026 18:00", "10.00"]);
-    assert_eq!([shown("A4"), shown("B4"), shown("C4")], ["TRUE", "#N/A", "two lines"]);
+    assert_eq!([shown("A4"), shown("B4"), shown("C4")], ["TRUE", "#N/A", "two\nlines"]);
     let st = s.style(at("B3"));
     assert_eq!((st.bold, st.italic, st.color, st.fill), (true, false, Some(0xFF0000), Some(0x00FF00)));
     assert_eq!((st.align, st.format), (Some(HAlign::Center), Format::Date));
     assert_eq!(docs[0].body.widths()[1..4], [140.0, 140.0, 104.0]);
     assert_eq!(notes, [
         "2 cells beyond column ZZ or row 10,000 were left out.",
-        "1 cell had line breaks, now spaces.",
         "1 hidden row or column is now visible.",
-        "1 merged area was split into cells.",
         "1 amount lost its currency symbol.",
         "2 times became text.",
     ]);
@@ -269,4 +267,100 @@ fn broken_workbooks_are_refused() {
     for cut in (0..good.len()).step_by(37) {
         let _ = read(good[..cut].to_vec());
     }
+}
+
+#[test]
+fn layout_and_borders_round_trip_even_without_values() {
+    let mut book = Book::default();
+    book.sheet.lay(|l| {
+        l.resize(0, Some(40.0));
+        l.resize(7, Some(35.0));
+        l.hidden.extend([0, 2, 9999]);
+        l.frozen = (2, 1);
+        l.merge(Range::new(at("B2"), at("E3")));
+    });
+    book.sheet.set(at("B2"), "один\nдва\r\nтри");
+    let line = |kind, color| Some(Line { kind, color });
+    book.sheet.restyle(Range::new(at("B2"), at("B2")), |s| {
+        s.borders = [line(LineKind::Thin, None), line(LineKind::Medium, Some(0)), line(LineKind::Thick, Some(0x102030)), None];
+        s.valign = Some(VAlign::Middle);
+        s.wrap = true;
+    });
+    book.sheet.restyle(Range::new(at("H8"), at("J8")), |s| {
+        s.borders = [line(LineKind::Double, None), None, line(LineKind::Dashed, None), line(LineKind::Dotted, Some(0xABCDEF))];
+        s.valign = Some(VAlign::Bottom);
+    });
+    book.sheet.add_page("Пустой".into());
+    book.sheet.lay(|l| l.frozen = (0, 3));
+    let back = round_trip(&book);
+    assert!(is_same(&book, &back));
+    assert_eq!(back.sheet.pages()[0].input(at("B2")), "один\nдва\r\nтри");
+    let mut pkg = Package::open(write(&book).unwrap()).unwrap();
+    let first = pkg.part("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let pane = first.find(&["sheetViews", "sheetView", "pane"]).unwrap();
+    assert_eq!((pane.attr("topLeftCell"), pane.attr("activePane")), (Some("B3"), Some("bottomRight")));
+    let rows = first.child("sheetData").unwrap().all("row").collect::<Vec<_>>();
+    assert_eq!(rows.iter().filter_map(|n| n.attr("r")).collect::<Vec<_>>(), ["1", "2", "3", "8", "10000"]);
+    assert_eq!((rows[0].attr("ht"), rows[0].attr("hidden")), (Some("30"), Some("1")));
+    let styles = pkg.part("xl/styles.xml").unwrap().unwrap();
+    let borders = styles.child("borders").unwrap();
+    assert_eq!(borders.attr("count"), Some("3"));
+    let first = borders.all("border").nth(1).unwrap();
+    assert_eq!(first.child("right").unwrap().attr("style"), Some("medium"));
+    assert_eq!(first.find(&["bottom", "color"]).unwrap().attr("rgb"), Some("FF102030"));
+    let second = pkg.part("xl/worksheets/sheet2.xml").unwrap().unwrap();
+    let pane = second.find(&["sheetViews", "sheetView", "pane"]).unwrap();
+    assert_eq!((pane.attr("topLeftCell"), pane.attr("activePane"), pane.attr("ySplit")), (Some("D1"), Some("topRight"), None));
+}
+
+#[test]
+fn imported_layout_and_styles_survive_partial_changes() {
+    let file = File {
+        styles: concat!(
+            r#"<borders count="2"><border/><border diagonalUp="1"><left style="dashDot"><color indexed="10"/></left>"#,
+            r#"<bottom style="double"/><diagonal style="hair"/></border></borders>"#,
+            r#"<cellXfs count="2"><xf/><xf borderId="1"><alignment horizontal="centerContinuous" vertical="top" wrapText="true" indent="1"></alignment><protection locked="1"/></xf></cellXfs>"#,
+        ),
+        ..File::sheet(concat!(
+            r#"<sheetViews><sheetView workbookViewId="0"><pane state="frozenSplit" xSplit="2.0" ySplit="3" topLeftCell="F15"/></sheetView></sheetViews>"#,
+            r#"<sheetData><row hidden="true" ht="18"><c s="1"/><c s="1"/></row><row ht="bad"/></sheetData>"#,
+            r#"<mergeCells><mergeCell ref="D2:F3"/></mergeCells>"#,
+        ))
+    };
+    let (sheet, notes) = file.one();
+    assert!(notes.is_empty(), "{notes:?}");
+    let l = sheet.layout();
+    assert_eq!((l.frozen, l.heights[&0], l.hidden.contains(&0)), ((3, 2), 24.0, true));
+    assert_eq!(l.merges, [Range::new(at("D2"), at("F3"))]);
+    let a = sheet.style(at("A1"));
+    assert_eq!(a.borders[LEFT], Some(Line { kind: LineKind::Dashed, color: Some(0xFF0000) }));
+    assert_eq!((a.wrap, a.valign, a.align), (true, Some(VAlign::Top), Some(HAlign::Center)));
+    let mut b = Book::new(sheet);
+    b.sheet.restyle(Range::new(at("A1"), at("A1")), |s| {
+        s.valign = None;
+        s.wrap = false;
+        s.borders[RIGHT] = Some(Line { kind: LineKind::Thick, color: Some(0x0000FF) });
+        s.borders[TOP] = Some(Line { kind: LineKind::Medium, color: None });
+        s.borders[BOTTOM] = None;
+    });
+    let edited = patch(&b, file.bytes(), "").unwrap();
+    assert!(is_same(&b, &read(edited.clone()).unwrap()[0].body));
+    let mut pkg = Package::open(edited.clone()).unwrap();
+    let xml = pkg.text("xl/st.xml").unwrap().unwrap();
+    assert!(xml.contains(file.styles.split("</borders>").next().unwrap().trim_start_matches(r#"<borders count="2">"#)));
+    let root = ooxml::parse(&xml).unwrap();
+    let border = root.child("borders").unwrap().all("border").last().unwrap();
+    assert_eq!(border.attr("diagonalUp"), Some("1"));
+    assert_eq!(border.child("diagonal").unwrap().attr("style"), Some("hair"));
+    assert_eq!(border.child("left").unwrap().attr("style"), Some("dashDot"));
+    assert_eq!(border.nodes().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["left", "right", "top", "bottom", "diagonal"]);
+    let xf = root.child("cellXfs").unwrap().all("xf").last().unwrap();
+    let alignment = xf.child("alignment").unwrap();
+    assert_eq!((alignment.attr("horizontal"), alignment.attr("indent")), (Some("centerContinuous"), Some("1")));
+    assert_eq!(xf.child("protection").unwrap().attr("locked"), Some("1"));
+    b.sheet.restyle(Range::new(at("A1"), at("A1")), |s| s.borders[LEFT].as_mut().unwrap().color = Some(0x00DEAD));
+    let recolored = patch(&b, edited, "").unwrap();
+    let xml = Package::open(recolored.clone()).unwrap().text("xl/st.xml").unwrap().unwrap();
+    assert!(xml.contains(r#"<left style="dashDot"><color rgb="FF00DEAD"/></left>"#));
+    assert!(is_same(&b, &read(recolored).unwrap()[0].body));
 }

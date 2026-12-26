@@ -6,9 +6,11 @@
 pub mod commands;
 mod csv;
 mod currency;
+mod data;
 pub mod format;
 pub mod formula;
 mod html;
+pub mod layout;
 mod lines;
 pub mod samples;
 pub mod sheet;

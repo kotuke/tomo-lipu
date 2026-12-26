@@ -14,7 +14,7 @@ use iwork::calc::{TYPE_CELL_RECORD_TILE, TYPE_ENGINE, TYPE_OWNER_DEPENDENCIES};
 use iwork::drawable::{Color, Fill};
 use iwork::formula::{Ast, column_letters, function_name, node};
 use iwork::pb::{Message, Value as Pb, decode_nested};
-use iwork::style::{get_path, property, reference_at};
+use iwork::style::{IS_VARIATION, get_path, property, reference_at, refresh_override_count, set_path};
 use iwork::table::{Align, CellFormat, CellRange, CellRecord, CellRef, Decimal, Format as There, FormatSlot, Uuid, decode_cell, encode_row, reference, row_cells};
 use iwork::{CellValue, Document, Package, Refusal, TableInfo, TextLook};
 
@@ -31,6 +31,10 @@ const GROWTH: usize = 200;
 
 fn broken(e: impl std::fmt::Display) -> String {
     tr!("The Numbers file can’t be read: {}", e)
+}
+
+fn unsafe_edit() -> String {
+    tr!("This file is built in a way that can’t be changed safely.").to_owned()
 }
 
 /// Файл и его таблицы в том порядке, в каком они стоят листами у нас.
@@ -73,12 +77,13 @@ impl Opened {
         let looks = Looks { doc: &self.doc, fills: self.doc.cell_styles().into_iter().map(|s| (s.identifier, s.fill)).collect() };
         let pages = self.tables.iter().enumerate().map(|(i, t)| self.page(i, t, &looks, lost)).collect();
         lost.add("chart isn’t shown here.", "charts aren’t shown here.", self.doc.charts().len());
-        settle(pages, &Context { strings: Vec::new(), styles: Styles::default(), since_1904: false, stale: false }, lost)
+        let layouts = self.tables.iter().map(layout).collect();
+        settle_with_layout(pages, layouts, &Context { strings: Vec::new(), styles: Styles::default(), since_1904: false, stale: false }, lost)
     }
 
     fn page(&self, at: usize, t: &TableInfo, looks: &Looks, lost: &mut Losses) -> Raw {
         let mut cells = BTreeMap::new();
-        let (mut outside, mut breaks) = (0, 0);
+        let mut outside = 0;
         for c in t.cells() {
             if c.row >= ROWS || c.column >= COLS {
                 outside += usize::from(!c.value.is_empty());
@@ -91,8 +96,7 @@ impl Opened {
             let saved = match &c.value {
                 CellValue::Empty | CellValue::Span => Saved::Nothing,
                 CellValue::Text(s) | CellValue::RichText(s) => {
-                    breaks += usize::from(s.trim_end().contains('\n'));
-                    Saved::Text(s.trim_end().replace(['\n', '\r', '\u{2028}', '\u{2029}'], " "))
+                    Saved::Text(s.trim_end().replace(['\r', '\u{2028}', '\u{2029}'], "\n"))
                 }
                 CellValue::Number(n) | CellValue::Currency(n) => Saved::Num(n.to_f64()),
                 CellValue::Bool(b) => Saved::Bool(*b),
@@ -114,12 +118,11 @@ impl Opened {
             }
         }
         lost.add(OUTSIDE.0, OUTSIDE.1, outside);
-        lost.add("cell had line breaks, now spaces.", "cells had line breaks, now spaces.", breaks);
-        lost.add("merged area was split into cells.", "merged areas were split into cells.", t.merges.len());
+        lost.add("merged area was split into cells.", "merged areas were split into cells.", t.merges.iter().filter(|m| merged(m).is_none()).count());
         lost.add(
             "hidden row or column is now visible.",
             "hidden rows or columns are now visible.",
-            t.row_extents.iter().chain(&t.column_extents).filter(|e| e.hidden()).count(),
+            t.column_extents.iter().take(COLS).filter(|e| e.hidden()).count(),
         );
         let width = |c: usize| if c < t.columns { (t.column_width(c) as f32).max(MIN_COL) } else { WIDTH };
         Raw { id: self.id(at), name: self.names[at].clone(), widths: std::array::from_fn(width), cells }
@@ -213,6 +216,33 @@ fn first_function(ast: &Ast) -> &'static str {
     ast.nodes.iter().find_map(|n| function_name(n.function()?.0)).unwrap_or("NUMBERS")
 }
 
+/// Объединение за краем листа не обрезаем: при записи обрезок заменил бы весь диапазон.
+fn merged(m: &iwork::table::Merge) -> Option<Range> {
+    let row = m.row.checked_add(m.rows.checked_sub(1)?)?;
+    let col = m.column.checked_add(m.columns.checked_sub(1)?)?;
+    (row < ROWS && col < COLS).then(|| Range::new(Pos::new(m.row, m.column), Pos::new(row, col)))
+}
+
+fn layout(t: &TableInfo) -> Layout {
+    let mut l = Layout { merges: t.merges.iter().filter_map(merged).collect(), ..Layout::default() };
+    l.merges.sort_by_key(|m| m.lo);
+    for (r, e) in t.row_extents.iter().take(ROWS).enumerate() {
+        if e.hidden() {
+            l.hidden.insert(r);
+        }
+        if e.size.is_some_and(f32::is_finite) {
+            l.resize(r, e.size);
+        }
+    }
+    if t.header_rows_frozen {
+        l.frozen.0 = (t.header_rows as usize).min(ROWS - 1);
+    }
+    if t.header_columns_frozen {
+        l.frozen.1 = (t.header_columns as usize).min(COLS - 1);
+    }
+    l
+}
+
 /// Часть таблицы: сама таблица, шапка, левый столбец или итоги. У каждой своё оформление.
 fn area(t: &TableInfo, row: usize, col: usize) -> u32 {
     if row < t.header_rows as usize {
@@ -262,7 +292,23 @@ impl Looks<'_> {
         let area = |text: u32| reference_at(&self.doc.archive(t.model).ok()?, &[slot + text, 1]);
         let cell = own(record.and_then(|r| r.cell_style_id)).or_else(|| area(0));
         let text = own(record.and_then(|r| r.text_style_id)).or_else(|| area(6));
-        let mut st = Style { fill: self.fill(cell), ..Style::default() };
+        // TST.CellStyleArchive: перенос и выравнивание, как и заливка, наследуются по отдельности.
+        let props = self.chain(cell).filter_map(|id| decode_nested(self.doc.archive(id).ok()?.bytes(11)?));
+        let (mut wrap, mut vertical) = (None, None);
+        for bag in props {
+            wrap = wrap.or_else(|| bag.varint(3));
+            vertical = vertical.or_else(|| bag.varint(8));
+            if wrap.is_some() && vertical.is_some() {
+                break;
+            }
+        }
+        let valign = match vertical {
+            Some(0) => Some(VAlign::Top),
+            Some(1) => Some(VAlign::Middle),
+            Some(2) => Some(VAlign::Bottom),
+            _ => None,
+        };
+        let mut st = Style { fill: self.fill(cell), wrap: wrap == Some(1), valign, ..Style::default() };
         let chain: Vec<Message> = self.chain(text).filter_map(|id| self.doc.archive(id).ok()).collect();
         let find = |path: &[u32]| chain.iter().find_map(|m| get_path(m, path));
         let on = |path: &[u32]| matches!(find(path), Some(Pb::Varint(1)));
@@ -331,6 +377,9 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut file = Opened::new(&original)?;
     let mut was = file.read(&mut Losses::default());
     let same = |(a, b): (&Page, &Page)| a.id == b.id && a.name == b.name;
+    if !now.whole && now.grade < 2 {
+        return Err(unsafe_edit());
+    }
     if was.pages().len() != now.sheet.pages().len() || !was.pages().iter().zip(now.sheet.pages()).all(same) {
         return Err(tr!("Sheets of a Numbers file can only be added, renamed, moved or removed in Numbers.").into());
     }
@@ -344,20 +393,28 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
             }
         }
     }
-    let full = super::patch::learned(now, was.pages());
-    let now = full.as_ref().unwrap_or(now);
+    let mut full = super::patch::learned(now, was.pages());
     // Потом недостающие строки: оформление они берут у таблицы, и дальше сверяемся уже с ним.
     let mut grown = false;
-    for (i, page) in now.sheet.pages().iter().enumerate() {
+    for (i, page) in full.as_ref().unwrap_or(now).sheet.pages().iter().enumerate() {
         let old = &was.pages()[i];
-        let touched = positions(page, old).into_iter().filter(|p| page.entry(*p) != old.entry(*p) || look(page, *p) != look(old, *p));
-        let (rows, cols) = touched.fold((0, 0), |(r, c), p| (r.max(p.row + 1), c.max(p.col + 1)));
-        grown |= grow(&mut file.doc, &file.tables[i], rows, cols)?;
+        let info = &file.tables[i];
+        if page.layout.hidden != old.layout.hidden {
+            return Err(tr!("Rows in a Numbers file can only be hidden or shown in Numbers.").into());
+        }
+        let rows = page.layout.heights.keys().next_back().map_or(0, |r| r + 1);
+        let cols = (info.columns..COLS).rfind(|c| page.widths[*c] != old.widths[*c]).map_or(0, |c| c + 1);
+        let touched = positions(page, old).into_iter().filter(|p| page.entry(*p) != old.entry(*p) || page.style(*p) != old.style(*p));
+        let end = touched.chain(page.layout.merges.iter().map(|m| m.hi));
+        let (rows, cols) = end.fold((rows, cols), |(r, c), p| (r.max(p.row + 1), c.max(p.col + 1)));
+        grown |= grow(&mut file.doc, info, rows, cols)?;
     }
     if grown {
         file = Opened::new(&saved(&file.doc)?)?;
         was = file.read(&mut Losses::default());
+        full = super::patch::learned(now, was.pages());
     }
+    let now = full.as_ref().unwrap_or(now);
     let names = Names::of(&now.sheet);
     for (i, page) in now.sheet.pages().iter().enumerate() {
         let table = file.tables[i].identifier.get();
@@ -368,6 +425,10 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         return Err(tr!("This change would damage the Numbers file: {}", new));
     }
     saved(&file.doc)
+}
+
+fn area_of(r: Range) -> CellRange {
+    CellRange { start: CellRef::Index(r.lo.row, r.lo.col), end: CellRef::Index(r.hi.row, r.hi.col) }
 }
 
 /// Вставляет или удаляет строки и столбцы. За краем таблицы двигать нечего.
@@ -415,9 +476,8 @@ fn lines(doc: &mut Document, t: &TableInfo, was: &Page, op: Op) -> Result<bool, 
     }
     for m in moved {
         let old = Range::new(Pos::new(m.row, m.column), Pos::new(m.row + m.rows - 1, m.column + m.columns - 1));
-        let area = |r: Range| CellRange { start: CellRef::Index(r.lo.row, r.lo.col), end: CellRef::Index(r.hi.row, r.hi.col) };
         if let Some(r) = op.range(old, Pos::new(usize::MAX, usize::MAX)).filter(|r| !r.is_single()) {
-            doc.table_mut(t.identifier).and_then(|mut t| t.merge(area(r))).map_err(broken)?;
+            doc.table_mut(t.identifier).and_then(|mut t| t.merge(area_of(r))).map_err(broken)?;
         }
     }
     if !op.insert {
@@ -511,8 +571,45 @@ impl Editor<'_> {
         let all = positions(now, was);
         let moved: Vec<Pos> =
             all.iter().copied().filter(|p| !same_content(&content_of(now, names, *p), &content_of(was, names, *p))).collect();
-        let restyled: Vec<Pos> = all.iter().copied().filter(|p| look(now, *p) != look(was, *p)).collect();
+        let mut restyled = Vec::new();
+        let mut flow = BTreeSet::new();
+        for p in all {
+            let (a, mut b) = (was.style(p), now.style(p));
+            if b.borders != a.borders {
+                return Err(tr!("{}: cell borders can only be changed in Numbers.", p));
+            }
+            if b.alert != a.alert {
+                return Err(tr!("{}: conditional highlighting can only be changed in Numbers.", p));
+            }
+            // На месте обычного выравнивания Леко уже записал середину. Не заводим новый
+            // вариант стиля на каждом следующем автосохранении.
+            if b.valign.is_none() && a.valign == Some(VAlign::Middle) {
+                b.valign = a.valign;
+            }
+            if a.wrap != b.wrap || a.valign != b.valign {
+                flow.insert(p);
+            }
+            if (Style { wrap: b.wrap, valign: b.valign, ..a }) != b {
+                restyled.push(p);
+            }
+        }
         let info = self.info()?;
+        let (from, to) = (&was.layout, &now.layout);
+        if from.frozen != to.frozen {
+            self.freeze(&info, to.frozen)?;
+        }
+        // Крейт не пишет под объединением. Снимаем старые до правок, ставим новые после
+        // очистки значений и формул. Нетронутые объединения крейту не отдаём.
+        let mut merge: Vec<_> = to.merges.iter().copied().filter(|r| !from.merges.contains(r)).collect();
+        for &r in &from.merges {
+            if to.merges.contains(&r) {
+                if !restyled.iter().chain(&flow).any(|p| *p != r.lo && r.contains(*p)) {
+                    continue;
+                }
+                merge.push(r);
+            }
+            self.doc.table_mut(self.table).and_then(|mut t| t.unmerge((r.lo.row, r.lo.col))).map_err(Self::refused(r.lo))?;
+        }
         let recounted: Vec<Pos> = info
             .formula_cells()
             .into_iter()
@@ -526,13 +623,43 @@ impl Editor<'_> {
         for &p in &recounted {
             self.recount(p)?;
         }
-        for &p in &restyled {
+        for p in restyled {
             self.style(p)?;
+        }
+        if !flow.is_empty() {
+            self.flows(&self.info()?, flow)?;
+        }
+        for r in merge {
+            if r.cells().skip(1).any(|p| !now.input(p).is_empty()) {
+                return Err(tr!("{}: this cell is part of a merged area.", r.lo));
+            }
+            self.doc.table_mut(self.table).and_then(|mut t| t.merge(area_of(r))).map_err(Self::refused(r.lo))?;
         }
         for c in (0..COLS.min(info.columns)).filter(|c| (now.widths[*c] - was.widths[*c]).abs() >= 0.5) {
             self.doc.table_mut(self.table).and_then(|mut t| t.column_width(c, Some(now.widths[c]))).map_err(broken)?;
         }
+        for r in (0..ROWS.min(info.rows)).filter(|r| from.heights.get(r) != to.heights.get(r)) {
+            self.doc.table_mut(self.table).and_then(|mut t| t.row_height(r, to.heights.get(&r).copied())).map_err(broken)?;
+        }
         Ok(())
+    }
+
+    /// В Numbers закрепляется шапка целиком. Размер шапки менять нельзя: от него зависят формулы.
+    fn freeze(&mut self, info: &TableInfo, (rows, cols): (usize, usize)) -> Result<(), String> {
+        if (rows != 0 && rows != info.header_rows as usize) || (cols != 0 && cols != info.header_columns as usize) {
+            return Err(tr!("Only header rows and columns can be frozen in a Numbers file.").into());
+        }
+        if self.doc.patched_objects().iter().any(|(id, _)| *id == info.model) {
+            return Err(unsafe_edit());
+        }
+        let mut model = self.doc.archive(info.model).map_err(broken)?;
+        if rows != self.was.layout.frozen.0 {
+            model.set_in_order(12, Pb::Varint(u64::from(rows > 0)));
+        }
+        if cols != self.was.layout.frozen.1 {
+            model.set_in_order(13, Pb::Varint(u64::from(cols > 0)));
+        }
+        self.doc.set_archive_for(info.model, &model).map_err(broken)
     }
 
     fn info(&self) -> Result<TableInfo, String> {
@@ -642,6 +769,74 @@ impl Editor<'_> {
             return Ok(());
         }
         self.doc.table_mut(self.table).and_then(|mut t| t.format(at, &want)).map(|_| ()).map_err(refused)
+    }
+
+    /// В новом столбце бывают тысячи ячеек с одной правкой. Крейт заводит один вариант
+    /// стиля на весь прямоугольник, если у ячеек одна и та же основа.
+    fn flows(&mut self, info: &TableInfo, mut pending: BTreeSet<Pos>) -> Result<(), String> {
+        let used: BTreeSet<_> = self.doc.cell_styles().into_iter().filter_map(|s| match s.fill {
+            Some(Fill::Color(c)) => Some(rgb(c.red, c.green, c.blue, c.alpha)),
+            _ => None,
+        }).collect();
+        let marker = (0..=0xFFFFFF).find(|n| !used.contains(n)).ok_or_else(unsafe_edit)?;
+        while let Some(p) = pending.pop_first() {
+            let key = |q: Pos| {
+                let (a, b) = (self.was.style(q), self.now.style(q));
+                let own = info.cell(q.row, q.col).and_then(|c| c.record.cell_style_id);
+                (area(info, q.row, q.col), own, a.wrap, a.valign, b.wrap, b.valign)
+            };
+            let start = key(p);
+            let same = |q| pending.contains(&q) && key(q) == start;
+            let mut end = p;
+            while same(Pos::new(p.row, end.col + 1)) {
+                end.col += 1;
+            }
+            while (p.col..=end.col).all(|c| same(Pos::new(end.row + 1, c))) {
+                end.row += 1;
+            }
+            let r = Range::new(p, end);
+            for q in r.cells().skip(1) {
+                pending.remove(&q);
+            }
+            self.flow(info, r, color(marker))?;
+        }
+        Ok(())
+    }
+
+    /// У крейта нет отдельной правки переноса и выравнивания по высоте. Через заливку
+    /// отсутствующим в файле цветом он создаёт новый вариант со всеми ссылками и счётчиками.
+    /// Убеждаемся, что стиль новый и только наш, возвращаем заливку и меняем нужные поля.
+    fn flow(&mut self, info: &TableInfo, r: Range, marker: Color) -> Result<(), String> {
+        let p = r.lo;
+        let (from, to) = (self.was.style(p), self.now.style(p));
+        let own = |t: &TableInfo, p: Pos| {
+            let key = t.cell(p.row, p.col)?.record.cell_style_id?;
+            t.side_tables().styles.entries.get(&key)?.reference
+        };
+        let old = own(info, p).map(|id| self.doc.archive(id)).transpose().map_err(broken)?;
+        let fill = old.filter(|s| get_path(s, IS_VARIATION) == Some(Pb::Varint(1))).and_then(|s| get_path(&s, &[11, 1]));
+        let next = self.doc.next_object_identifier();
+        self.doc.table_mut(self.table).and_then(|mut t| t.fill(area_of(r), marker)).map_err(Self::refused(p))?;
+        let after = self.info()?;
+        let id = own(&after, p).filter(|id| *id >= next).ok_or_else(unsafe_edit)?;
+        if r.cells().any(|q| own(&after, q) != Some(id)) {
+            return Err(unsafe_edit());
+        }
+        let mut style = self.doc.archive(id).map_err(broken)?;
+        set_path(&mut style, &[11, 1], fill).map_err(broken)?;
+        if from.wrap != to.wrap {
+            set_path(&mut style, &[11, 3], Some(Pb::Varint(u64::from(to.wrap)))).map_err(broken)?;
+        }
+        if from.valign != to.valign {
+            let value = match to.valign.unwrap_or(VAlign::Middle) {
+                VAlign::Top => 0,
+                VAlign::Middle => 1,
+                VAlign::Bottom => 2,
+            };
+            set_path(&mut style, &[11, 8], Some(Pb::Varint(value))).map_err(broken)?;
+        }
+        refresh_override_count(&mut style, &[], &[11]);
+        self.doc.set_archive_for(id, &style).map_err(broken)
     }
 
     fn style(&mut self, p: Pos) -> Result<(), String> {

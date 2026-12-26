@@ -77,8 +77,8 @@ fn inserted_rows_move_everything_below() {
     })
     .unwrap();
     has(&one(&out), &[
-        // Новые строки с рамками соседа, а его высота осталась у него.
-        r#"<row r="3"><c r="A3" s="2"><v>15</v></c></row><row r="4"><c r="A4" s="2"/></row>"#,
+        // Новые строки с рамками и высотой соседа.
+        r#"<row r="3" ht="30" customHeight="1"><c r="A3" s="2"><v>15</v></c></row><row r="4" ht="30" customHeight="1"><c r="A4" s="2"/></row>"#,
         r#"<row r="2" ht="30" customHeight="1">"#,
         r#"<c r="B5"><f>A5"#,
         "<f>A5*$A$1</f><v>20</v>",

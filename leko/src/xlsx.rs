@@ -14,7 +14,8 @@ use shelf::tr;
 use crate::currency::Currency;
 use crate::format::{self, Format};
 use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, map_sheets, sheet_prefix, sheet_ref, shift, whole_columns};
-use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, WIDTH};
+use crate::layout::Layout;
+use crate::sheet::{Alert, BOTTOM, Borders, HAlign, LEFT, Line, LineKind, Page, PageId, RIGHT, Sheet, Style, TOP, VAlign, WIDTH};
 use crate::state::{Book, MIN_COL};
 
 #[path = "numbers.rs"]
@@ -25,6 +26,8 @@ mod ods;
 mod xls;
 #[path = "xls_lock.rs"]
 mod xls_lock;
+#[path = "xlsx_layout.rs"]
+mod layout;
 #[path = "xlsx_patch.rs"]
 mod patch;
 
@@ -258,6 +261,72 @@ fn color(n: Option<&Node>, theme: &[u32]) -> Option<u32> {
     Some(tinted(base, n.attr_as("tint").unwrap_or(0.0)))
 }
 
+/// В XML стороны идут в этом порядке; в модели — по часовой стрелке.
+const SIDES: [(usize, &str); 4] = [(LEFT, "left"), (RIGHT, "right"), (TOP, "top"), (BOTTOM, "bottom")];
+
+fn line(n: &Node, theme: &[u32]) -> Option<Line> {
+    let kind = match n.attr("style")? {
+        "thin" | "hair" => LineKind::Thin,
+        "medium" => LineKind::Medium,
+        "thick" => LineKind::Thick,
+        "dashed" | "mediumDashed" | "dashDot" | "mediumDashDot" | "dashDotDot" | "mediumDashDotDot" | "slantDashDot" => LineKind::Dashed,
+        "dotted" => LineKind::Dotted,
+        "double" => LineKind::Double,
+        _ => return None,
+    };
+    Some(Line { kind, color: color(n.child("color"), theme) })
+}
+
+fn line_style(kind: LineKind) -> &'static str {
+    match kind {
+        LineKind::Thin => "thin",
+        LineKind::Medium => "medium",
+        LineKind::Thick => "thick",
+        LineKind::Dashed => "dashed",
+        LineKind::Dotted => "dotted",
+        LineKind::Double => "double",
+    }
+}
+
+fn line_color(line: Line) -> String {
+    line.color.map_or(String::new(), |c| format!(r#"<color rgb="FF{c:06X}"/>"#))
+}
+
+fn side_xml(name: &str, line: Option<Line>) -> String {
+    let Some(line) = line else { return format!("<{name}/>") };
+    format!(r#"<{name} style="{}">{}</{name}>"#, line_style(line.kind), line_color(line))
+}
+
+fn border_xml(borders: Borders) -> String {
+    let sides: String = SIDES.iter().map(|(i, name)| side_xml(name, borders[*i])).collect();
+    format!("<border>{sides}<diagonal/></border>")
+}
+
+/// Только изменённые атрибуты: у остальных в файле могут быть значения, которых мы не знаем.
+fn alignment(from: Style, to: Style) -> Vec<(&'static str, Option<&'static str>)> {
+    let mut set = Vec::new();
+    if from.align != to.align {
+        let name = to.align.map(|a| match a {
+            HAlign::Left => "left",
+            HAlign::Center => "center",
+            HAlign::Right => "right",
+        });
+        set.push(("horizontal", name));
+    }
+    if from.valign != to.valign {
+        let name = to.valign.map(|a| match a {
+            VAlign::Top => "top",
+            VAlign::Middle => "center",
+            VAlign::Bottom => "bottom",
+        });
+        set.push(("vertical", name));
+    }
+    if from.wrap != to.wrap {
+        set.push(("wrapText", to.wrap.then_some("1")));
+    }
+    set
+}
+
 #[derive(Default)]
 struct Styles {
     cells: Vec<(Style, Kind)>,
@@ -282,6 +351,7 @@ impl Styles {
             .collect();
         let fonts = list("fonts", "font");
         let fills = list("fills", "fill");
+        let borders = list("borders", "border");
         let cells = list("cellXfs", "xf")
             .into_iter()
             .map(|xf| {
@@ -298,12 +368,26 @@ impl Styles {
                 if let Some(p) = pattern.filter(|p| p.attr("patternType") == Some("solid")) {
                     st.fill = color(p.child("fgColor"), theme);
                 }
-                st.align = match xf.child("alignment").and_then(|a| a.attr("horizontal")) {
-                    Some("left") => Some(HAlign::Left),
-                    Some("center" | "centerContinuous") => Some(HAlign::Center),
-                    Some("right") => Some(HAlign::Right),
-                    _ => None,
-                };
+                if let Some(a) = xf.child("alignment") {
+                    st.align = match a.attr("horizontal") {
+                        Some("left") => Some(HAlign::Left),
+                        Some("center" | "centerContinuous") => Some(HAlign::Center),
+                        Some("right") => Some(HAlign::Right),
+                        _ => None,
+                    };
+                    st.valign = match a.attr("vertical") {
+                        Some("top") => Some(VAlign::Top),
+                        Some("center") => Some(VAlign::Middle),
+                        Some("bottom") => Some(VAlign::Bottom),
+                        _ => None,
+                    };
+                    st.wrap = is_on(a, "wrapText");
+                }
+                if let Some(border) = borders.get(id("borderId")) {
+                    for (i, name) in SIDES {
+                        st.borders[i] = border.child(name).and_then(|n| line(n, theme));
+                    }
+                }
                 (st, kind)
             })
             .collect();
@@ -476,8 +560,10 @@ impl Opened {
     /// Все видимые листы. Формулы сверяются с файлом вместе: они ссылаются друг на друга.
     fn read(&mut self, lost: &mut Losses) -> Result<Sheet, String> {
         let mut pages = Vec::new();
+        let mut layouts = Vec::new();
         for s in self.sheets(lost) {
-            let (widths, cells) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost)?;
+            let (widths, cells, layout) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost)?;
+            layouts.push(layout);
             pages.push(Raw { id: s.id, name: s.name, widths, cells });
         }
         if pages.is_empty() {
@@ -487,7 +573,7 @@ impl Opened {
         // Номер вкладки считает и скрытые листы.
         let listed: Vec<&str> = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr("name")).collect();
         let open = listed.get(open).and_then(|name| pages.iter().position(|p| p.name == *name)).unwrap_or(0);
-        let mut sheet = settle(pages, &self.cx, lost);
+        let mut sheet = settle_with_layout(pages, layouts, &self.cx, lost);
         sheet.open(open);
         let ids = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr_as("sheetId")).max();
         sheet.reserve(ids.unwrap_or(0));
@@ -513,7 +599,7 @@ fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, Strin
 
 type Cells = BTreeMap<Pos, Cell>;
 
-fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) -> Result<([f32; COLS], Cells), String> {
+fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) -> Result<([f32; COLS], Cells, Layout), String> {
     let xml = pkg.text(path)?.ok_or(tr!("A sheet is missing from the file."))?;
     let mut outside = 0;
     // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
@@ -530,11 +616,12 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
     })?;
     drop(xml);
     lost.add(OUTSIDE.0, OUTSIDE.1, outside);
-    let mut cells = read_cells(&root, cx, lost);
+    let mut layout = layout::read(&root);
+    let mut cells = read_cells(&root, cx, &mut layout);
     read_rules(&root, &cx.styles, &mut cells, lost);
     let mut widths = [WIDTH; COLS];
 
-    let mut hidden = root.child("sheetData").map_or(0, |d| d.all("row").filter(|r| is_on(r, "hidden")).count());
+    let mut hidden = 0;
     for c in root.child("cols").iter().flat_map(|c| c.all("col")) {
         let (Some(min), Some(max)) = (c.attr_as::<usize>("min"), c.attr_as::<usize>("max")) else { continue };
         if is_on(c, "hidden") {
@@ -549,7 +636,6 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
     lost.add("hidden row or column is now visible.", "hidden rows or columns are now visible.", hidden);
 
     let count = |group: &str| root.child(group).map_or(0, |g| g.nodes().count());
-    lost.add("merged area was split into cells.", "merged areas were split into cells.", count("mergeCells"));
     lost.add("link became plain text.", "links became plain text.", count("hyperlinks"));
     lost.add("input rule was left out.", "input rules were left out.", count("dataValidations"));
     for r in pkg.rels(path)? {
@@ -564,22 +650,24 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
             lost.add("comment was left out.", "comments were left out.", n);
         }
     }
-    Ok((widths, cells))
+    Ok((widths, cells, layout))
 }
 
 fn is_on(n: &Node, attr: &str) -> bool {
     matches!(n.attr(attr), Some("1" | "true"))
 }
 
-fn read_cells(root: &Node, cx: &Context, lost: &mut Losses) -> BTreeMap<Pos, Cell> {
+fn read_cells(root: &Node, cx: &Context, layout: &mut Layout) -> Cells {
     let mut cells = BTreeMap::new();
     // Общая формула записана целиком только в первой ячейке, остальные ссылаются на неё номером.
     let mut shared: HashMap<&str, (Pos, String)> = HashMap::new();
-    let mut breaks = 0;
     let mut row = 0;
     for r in root.child("sheetData").iter().flat_map(|d| d.all("row")) {
         // Номера строк и ячеек необязательны: без них содержимое идёт подряд.
         row = r.attr_as::<usize>("r").unwrap_or(row + 1);
+        if (1..=ROWS).contains(&row) {
+            layout::read_row(layout, row - 1, r);
+        }
         let mut col = 0;
         for c in r.all("c") {
             let p = c.attr("r").and_then(address).unwrap_or(Pos::new(row.saturating_sub(1), col));
@@ -589,7 +677,7 @@ fn read_cells(root: &Node, cx: &Context, lost: &mut Losses) -> BTreeMap<Pos, Cel
             }
             let v = c.child("v").map(Node::text);
             let number = |v: &str| v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
-            let mut saved = match (c.attr("t"), v) {
+            let saved = match (c.attr("t"), v) {
                 (Some("inlineStr"), _) => Saved::Text(c.child("is").map(string).unwrap_or_default()),
                 (_, None) => Saved::Nothing,
                 (Some("s"), Some(v)) => {
@@ -602,12 +690,6 @@ fn read_cells(root: &Node, cx: &Context, lost: &mut Losses) -> BTreeMap<Pos, Cel
                 (_, Some(v)) if v.trim().is_empty() => Saved::Nothing,
                 (_, Some(v)) => number(&v).map_or_else(|| Saved::Text(v), Saved::Num),
             };
-            if let Saved::Text(t) = &mut saved
-                && t.contains(['\n', '\r'])
-            {
-                *t = t.replace("\r\n", " ").replace(['\n', '\r'], " ");
-                breaks += 1;
-            }
             let formula = c.child("f").and_then(|f| {
                 let src = f.text();
                 let id = f.attr("si").filter(|_| f.attr("t") == Some("shared"));
@@ -631,7 +713,6 @@ fn read_cells(root: &Node, cx: &Context, lost: &mut Losses) -> BTreeMap<Pos, Cel
             }
         }
     }
-    lost.add("cell had line breaks, now spaces.", "cells had line breaks, now spaces.", breaks);
     cells
 }
 
@@ -693,6 +774,10 @@ fn constant(c: &Cell, since_1904: bool) -> (String, Format) {
 
 /// Собирает книгу и сверяет формулы со значениями из файла.
 fn settle(pages: Vec<Raw>, cx: &Context, lost: &mut Losses) -> Sheet {
+    settle_with_layout(pages, Vec::new(), cx, lost)
+}
+
+fn settle_with_layout(pages: Vec<Raw>, layouts: Vec<Layout>, cx: &Context, lost: &mut Losses) -> Sheet {
     type At = (usize, Pos);
     let mut amounts = 0;
     let mut times = 0;
@@ -730,13 +815,14 @@ fn settle(pages: Vec<Raw>, cx: &Context, lost: &mut Losses) -> Sheet {
         }
     }
     let build = |ready: &[BTreeMap<Pos, (String, Style)>]| {
-        let page = |(raw, cells): (&Raw, &BTreeMap<Pos, (String, Style)>)| {
+        let pages = pages.iter().zip(ready).enumerate().map(|(i, (raw, cells))| {
             let mut page = Page::new(raw.id, raw.name.clone());
             page.widths = raw.widths;
+            page.layout = layouts.get(i).cloned().unwrap_or_default();
             page.fill(cells.iter().map(|(p, (input, st))| (*p, input.clone(), *st)));
             page
-        };
-        Sheet::from_pages(pages.iter().zip(ready).map(page).collect())
+        });
+        Sheet::from_pages(pages.collect())
     };
     let mut sheet = build(&ready);
     // Ошибка в одной формуле портит все зависимые, поэтому сначала заменяются только те, чьи
@@ -896,7 +982,9 @@ fn foreign_formula(src: &str, names: &Names) -> Option<String> {
 /// Обратное к [`unescape`]: текст, похожий на код символа, не должен превратиться в символ.
 fn escape(s: &str) -> String {
     let looks = |i: usize| unescape(&s[i..]).len() != s[i..].len();
-    if s.contains("_x") && looks(0) { s.replace("_x", "_x005F_x") } else { s.to_owned() }
+    let text = if s.contains("_x") && looks(0) { s.replace("_x", "_x005F_x") } else { s.to_owned() };
+    // XML нормализует возврат каретки, а Excel хранит его как код символа.
+    if text.contains('\r') { text.replace('\r', "_x000D_") } else { text }
 }
 
 fn number_format(f: Format) -> (u32, Option<String>) {
@@ -932,6 +1020,7 @@ impl<T: PartialEq> Table<T> {
 fn style_sheet(styles: &[Style]) -> String {
     let mut fonts = Table(vec![(false, false, None)]);
     let mut fills = Table(vec![None]);
+    let mut borders = Table(vec![Borders::default()]);
     let mut numbers: Table<(u32, String)> = Table(Vec::new());
     let mut xfs = String::new();
     for st in styles {
@@ -945,22 +1034,20 @@ fn style_sheet(styles: &[Style]) -> String {
         if let Some(code) = code {
             numbers.id((number, code));
         }
-        let align = st.align.map(|a| match a {
-            HAlign::Left => "left",
-            HAlign::Center => "center",
-            HAlign::Right => "right",
-        });
+        let border = borders.id(st.borders);
         let _ = write!(
             xfs,
-            r#"<xf numFmtId="{number}" fontId="{font}" fillId="{fill}" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1""#
+            r#"<xf numFmtId="{number}" fontId="{font}" fillId="{fill}" borderId="{border}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1""#
         );
-        match align {
-            Some(a) => {
-                let _ = write!(xfs, r#" applyAlignment="1"><alignment horizontal="{a}"/></xf>"#);
-            }
-            None => xfs += "/>",
+        let attrs = alignment(Style::default(), *st);
+        if attrs.is_empty() {
+            xfs += "/>";
+        } else {
+            let a = ooxml::retag("<alignment/>", &attrs);
+            let _ = write!(xfs, r#" applyAlignment="1">{a}</xf>"#);
         }
     }
+    let borders_xml: String = borders.0.iter().copied().map(border_xml).collect();
     let numbers_xml: String = numbers
         .0
         .iter()
@@ -993,7 +1080,7 @@ fn style_sheet(styles: &[Style]) -> String {
             r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{}"#,
             r#"<fonts count="{}">{}</fonts>"#,
             r#"<fills count="{}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>{}</fills>"#,
-            r#"<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#,
+            r#"<borders count="{}">{}</borders>"#,
             r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
             r#"<cellXfs count="{}">{}</cellXfs>"#,
             r#"<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#,
@@ -1004,6 +1091,8 @@ fn style_sheet(styles: &[Style]) -> String {
         fonts_xml,
         fills.0.len() + 1,
         fills_xml,
+        borders.0.len(),
+        borders_xml,
         styles.len(),
         xfs,
     )
@@ -1101,30 +1190,24 @@ const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 /// Ячейки, столбцы и правила одного листа. Стили складываются в общую таблицу.
 fn page_xml(page: &Page, names: &Names, styles: &mut Table<Style>) -> String {
     let mut rows = String::new();
-    let mut row = None;
     let mut alerts: [Vec<Pos>; 2] = Default::default();
-    for (p, input, st) in page.cells() {
-        // Пометки уходят в условное форматирование, в стиле ячейки их нет.
-        let id = styles.id(Style { alert: None, ..st });
-        match st.alert {
-            Some(Alert::Negative) => alerts[0].push(p),
-            Some(Alert::OverOne) => alerts[1].push(p),
-            None => {}
-        }
-        if input.is_empty() && id == 0 {
-            continue;
-        }
-        if row != Some(p.row) {
-            if row.is_some() {
-                rows += "</row>";
+    let mut cells = page.cells().peekable();
+    let lines: std::collections::BTreeSet<_> = layout::rows(&page.layout).chain(page.cells().map(|(p, ..)| p.row)).collect();
+    for row in lines {
+        rows += &layout::new_row(&page.layout, row);
+        while let Some((p, input, st)) = cells.next_if(|(p, ..)| p.row == row) {
+            // Пометки уходят в условное форматирование, в стиле ячейки их нет.
+            let id = styles.id(Style { alert: None, ..st });
+            match st.alert {
+                Some(Alert::Negative) => alerts[0].push(p),
+                Some(Alert::OverOne) => alerts[1].push(p),
+                None => {}
             }
-            let _ = write!(rows, r#"<row r="{}">"#, p.row + 1);
-            row = Some(p.row);
+            if !input.is_empty() || id != 0 {
+                let (kind, inside) = content(&page.value(p), input, st.format, false, names);
+                rows += &cell_xml(p, id, kind, &inside);
+            }
         }
-        let (kind, inside) = content(&page.value(p), input, st.format, false, names);
-        rows += &cell_xml(p, id, kind, &inside);
-    }
-    if row.is_some() {
         rows += "</row>";
     }
     let cols: String = page
@@ -1146,7 +1229,9 @@ fn page_xml(page: &Page, names: &Names, styles: &mut Table<Style>) -> String {
             )
         })
         .collect();
-    format!(r#"<worksheet xmlns="{NS}"><sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols><sheetData>{rows}</sheetData>{rules}</worksheet>"#)
+    let views = layout::views(page.layout.frozen);
+    let merges = layout::merges(&page.layout.merges);
+    format!(r#"<worksheet xmlns="{NS}">{views}<sheetFormatPr defaultRowHeight="15"/><cols>{cols}</cols><sheetData>{rows}</sheetData>{merges}{rules}</worksheet>"#)
 }
 
 pub fn write(book: &Book) -> Result<Vec<u8>, String> {
