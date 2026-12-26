@@ -1,8 +1,11 @@
 //! Окно заметки: панель инструментов, исходный текст с живым оформлением и страница для чтения.
 
+use std::ops::Range;
+
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, Cx, El, Icon, LineFill, Span, Tx, col, el, row, text, text_input};
-use rune_kit::{Kit, Markdown, MarkdownStyle};
+use rune_kit::{Highlight, Kit, Markdown, MarkdownStyle};
+use shelf::find::{self, FOUND_MARK};
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, ink, muted, tone, white};
 use shelf::words::{counts, grouped};
 use shelf::encoding::Encoding;
@@ -37,7 +40,7 @@ shelf::palette! {
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let main = col().key("note-editor").child(toolbar(s, cx)).child(page::<H>(s.sight()));
+    let main = col().key("note-editor").child(toolbar(s, cx)).children(find::bar(s)).child(page(s));
     ui::frame(s, cx, main, menu(s))
 }
 
@@ -91,7 +94,7 @@ fn more<H: Host>() -> El {
 }
 
 /// Таблица сеткой. Ячейка правится на месте, строки и столбцы — в меню по правому щелчку.
-fn grid<H: Host>(s: Sight, i: usize, t: &Table) -> El {
+fn grid<H: Host>(s: Sight, places: &[Range<usize>], i: usize, t: &Table) -> El {
     let src = &s.edit().text;
     // Ширина столбца по самому длинному слову и длине текста, как в готовых таблицах.
     let weight = |c: usize| {
@@ -105,7 +108,7 @@ fn grid<H: Host>(s: Sight, i: usize, t: &Table) -> El {
     let weights: Vec<f32> = (0..t.columns()).map(weight).collect();
     let rows = (0..t.rows.len()).map(|r| {
         let head = r == 0;
-        let cells = weights.iter().enumerate().map(|(c, w)| grid_cell::<H>(s, i, t, r, c, *w));
+        let cells = weights.iter().enumerate().map(|(c, w)| grid_cell::<H>(s, places, i, t, r, c, *w));
         row()
             .key(format!("row-{i}-{r}"))
             .w_full()
@@ -119,7 +122,7 @@ fn grid<H: Host>(s: Sight, i: usize, t: &Table) -> El {
     col().key(format!("table-{i}")).w_full().pb(4.0).role("table").child(sheet)
 }
 
-fn grid_cell<H: Host>(s: Sight, i: usize, t: &Table, r: usize, c: usize, weight: f32) -> El {
+fn grid_cell<H: Host>(s: Sight, places: &[Range<usize>], i: usize, t: &Table, r: usize, c: usize, weight: f32) -> El {
     let head = r == 0;
     let base = TextStyle { line_height: 21.0, ..font(14.0, if head { 600.0 } else { 400.0 }) };
     let align = match t.sides[c] {
@@ -140,6 +143,13 @@ fn grid_cell<H: Host>(s: Sight, i: usize, t: &Table, r: usize, c: usize, weight:
     let place = t.rows.get(r).and_then(|r| r.get(c));
     let edited = place.is_some_and(|p| commands::lit(s.note).iter().any(|l| l.start < p.end && p.start < l.end));
     let frame = if edited { frame.fill(ui::edited()) } else { frame };
+    // Текст ячейки показан без разметки, поэтому найденное отмечает вся она.
+    let near = place.map_or(0..0, |p| places.partition_point(|m| m.start < p.start)..places.partition_point(|m| m.start < p.end));
+    let here = find::at(s.edit(), places).is_some_and(|at| near.contains(&at));
+    let frame = match near.is_empty() {
+        true => frame,
+        false => frame.fill(if here { find::here_tint() } else { find::match_tint() }),
+    };
     let editing = s.editor.cell.as_ref().filter(|e| (e.table, e.row, e.column) == (i, r, c));
     if let Some(e) = editing {
         let field = text_input(&e.edit, base)
@@ -196,7 +206,7 @@ fn look(r: std::ops::Range<usize>, look: Look) -> Span {
     }
 }
 
-fn editor<H: Host>(s: Sight) -> El {
+fn editor<H: Host>(s: Sight, places: &[Range<usize>]) -> El {
     let scan = s.scan();
     let (a, b) = s.edit().range();
     // Знаки возвращаются, как только курсор или выделение касаются их куска.
@@ -219,7 +229,7 @@ fn editor<H: Host>(s: Sight) -> El {
         .label(tr!("Note"))
         .placeholder(tr!("Start writing…"), muted())
         .caret(accent(), accent().alpha(0.22))
-        .spans(scan.looks.iter().map(|(r, l)| look(r.clone(), *l)).chain(edits).collect::<Vec<_>>())
+        .spans(scan.looks.iter().map(|(r, l)| look(r.clone(), *l)).chain(edits).chain(find::spans(s.edit(), places)).collect::<Vec<_>>())
         .strikes(strikes(&scan))
         .replace_ranges(veils.flat_map(|v| v.parts.iter().cloned()))
         .conceal(hidden)
@@ -232,9 +242,11 @@ fn editor<H: Host>(s: Sight) -> El {
         .on_input_key(|s: &mut H, ev, tx| s.desk().editor_key(ev, tx))
         .on_edit(|s: &mut H| &mut s.desk().note.edit);
     let here = commands::here(s.note).map(|r| r.start).filter(|p| s.edit().text.is_char_boundary(*p));
-    let here = here.map(|p| tables.iter().find(|t| t.range.contains(&p)).map_or(p, |t| t.range.start.saturating_sub(1)));
+    let above = |p: usize| tables.iter().find(|t| t.range.contains(&p)).map_or(p, |t| t.range.start.saturating_sub(1));
+    let here = here.map(above);
     let field = ui::edit_mark(field, here);
-    tables.iter().enumerate().fold(field, |f, (i, t)| f.line_widget_auto(t.range.start.saturating_sub(1), grid::<H>(s, i, t)))
+    let field = find::mark(field, find::at(s.edit(), places).map(|i| above(places[i].start)));
+    tables.iter().enumerate().fold(field, |f, (i, t)| f.line_widget_auto(t.range.start.saturating_sub(1), grid::<H>(s, places, i, t)))
 }
 
 /// Код и разметку проверка правописания не касается.
@@ -247,7 +259,16 @@ fn strikes(scan: &Scan) -> Vec<(usize, usize, Option<Color>)> {
     struck.map(|i| (i.open.end, i.close.start, Some(muted()))).collect()
 }
 
-fn reader<H: Host>(s: Sight) -> El {
+fn reader<H: Host>(s: &H) -> El {
+    let marks = page_places(s);
+    let here = find::at(s.sight().edit(), &places(s));
+    let marks = marks.iter().enumerate().map(|(i, r)| {
+        let on = Some(i) == here;
+        let look = Highlight::new().bg(if on { find::here_tint() } else { find::match_tint() }).pad(0.0);
+        (r.clone(), if on { look.key(FOUND_MARK) } else { look })
+    });
+    let marks: Vec<_> = marks.collect();
+    let s = s.sight();
     let head = |size: f32, lh: f32| TextStyle { line_height: lh, ..font(size, 650.0) };
     let style = MarkdownStyle::neutral(false)
         .text(ink())
@@ -268,6 +289,7 @@ fn reader<H: Host>(s: Sight) -> El {
         .selection(accent().alpha(0.22));
     Markdown::new(s.page())
         .key("reader")
+        .highlights(marks)
         .style(style)
         .selectable(true)
         .scroll_wide(true)
@@ -280,7 +302,8 @@ fn reader<H: Host>(s: Sight) -> El {
         .min_h(PAGE_H - 2.0 * PAD)
 }
 
-fn page<H: Host>(s: Sight) -> El {
+fn page<H: Host>(h: &H) -> El {
+    let s = h.sight();
     // Простой текст это чаще настройки и журналы: им нужна ширина, а не поля.
     let (width, side, top) = if s.plain().is_some() { (1080.0, 32.0, 28.0) } else { (PAGE_W, 76.0, PAD) };
     let sheet = col()
@@ -292,7 +315,7 @@ fn page<H: Host>(s: Sight) -> El {
         .border(1.0, tone(0xE4DFF0, 0xE2E2E6))
         .radius(3.0)
         .shadow(2.0, 14.0, tone(0x4A3585, 0x000000).alpha(0.08))
-        .child(if s.is_reading() { reader::<H>(s) } else { editor::<H>(s) });
+        .child(if s.is_reading() { reader(h) } else { editor::<H>(s, &places(h)) });
     let desk = col()
         .key(PAGE)
         .w_full()
@@ -368,13 +391,17 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                 ("Insert Code Block", |s, tx| s.desk().code_block(tx)),
                 ("Insert Divider", |s, tx| s.desk().divider(tx)),
             ];
-            let files: [(&str, Action<H>); 3] = [
+            let files: [(&str, Action<H>); 4] = [
+                ("Find…", |s, tx| {
+                    s.desk().menu = None;
+                    s.start_find(tx);
+                }),
                 ("Export…", H::export),
                 ("Rename…", H::start_rename),
                 ("Move to Trash…", H::ask_delete),
             ];
-            let [export, rest @ ..] = files;
-            let files = [export].into_iter().chain(s.cloud_items()).chain(rest);
+            let [find, export, rest @ ..] = files;
+            let files = [find, export].into_iter().chain(s.cloud_items()).chain(rest);
             // Вставлять в простой текст нечего.
             let edits = edits.into_iter().take(if sight.plain().is_some() { 2 } else { 5 });
             for (name, f) in edits.filter(|_| !sight.is_reading()).chain(files) {

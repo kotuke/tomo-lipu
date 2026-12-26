@@ -16,6 +16,6 @@ pub mod state;
 mod text;
 mod view;
 
-pub use state::{Desk, Editor, Host, Sight};
+pub use state::{Desk, Editor, Host, Sight, finder};
 pub use text::Text;
 pub use view::view;

@@ -2,6 +2,7 @@
 
 use pona::{Editor, Host, Note, samples};
 use rune::{Color, Key, KeyEvent, MenuItem, Tx};
+use shelf::find::Finder;
 use shelf::ui::Theme;
 use shelf::{Library, Shell, library_folder, tr};
 
@@ -78,6 +79,10 @@ impl Shell for App {
 
     fn library_mut(&mut self) -> &mut Library<Note> {
         &mut self.library
+    }
+
+    fn finder(&self) -> Option<Finder<Self>> {
+        Some(pona::finder())
     }
 
     fn leave(&mut self, _: &mut Tx) {

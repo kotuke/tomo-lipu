@@ -3,10 +3,12 @@
 //! Редактор не знает, в каком окне он стоит: окно реализует [`Host`] и отдаёт ему состояние и
 //! открытую заметку.
 
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
 use std::rc::Rc;
 
 use rune::{Key, KeyEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
+use rune_kit::{Case, Markdown};
+use shelf::find::{self, FOUND_MARK, Finder, Found, Memo};
 use shelf::ui::{EDIT_MARK, LINK_FIELD};
 use shelf::words::link_url;
 use shelf::encoding::Encoding;
@@ -63,6 +65,9 @@ pub struct Editor {
     pub link: TextEdit,
     /// Введённый адрес не похож на адрес.
     pub bad_link: bool,
+    /// Что нашлось по запросу.
+    found: Memo<Vec<Range<usize>>>,
+    pages: Memo<Vec<Vec<Range<usize>>>>,
 }
 
 /// Окно, в котором открыта заметка.
@@ -179,6 +184,75 @@ impl<'a> Sight<'a> {
     pub fn page(&self) -> &'a str {
         let text = &self.edit().text;
         &text[front_matter(text)..]
+    }
+}
+
+// --- Поиск ----------------------------------------------------------------------------------------
+
+/// Совпадения на странице для чтения. Каждое это несколько кусков, если внутри него сменилось начертание.
+pub fn page_places<H: Host>(s: &H) -> Rc<Vec<Vec<Range<usize>>>> {
+    let f = &s.library().find;
+    if f.query().is_none() {
+        return Rc::default();
+    }
+    let sight = s.sight();
+    let (page, case) = (sight.page(), if f.case { Case::Sensitive } else { Case::Insensitive });
+    sight.editor.pages.get((page, &f.query.text, f.case), || Markdown::find(page, &f.query.text, case))
+}
+
+/// Места, где встретился запрос. В таблице это только текст ячеек: черты между ними не видны.
+pub fn places<H: Host>(s: &H) -> Rc<Vec<Range<usize>>> {
+    let Some(q) = s.library().find.query() else { return Rc::default() };
+    let sight = s.sight();
+    let text = &sight.edit().text;
+    if sight.is_reading() {
+        let skip = front_matter(text);
+        let whole = |r: &Vec<Range<usize>>| Some(skip + r.first()?.start..skip + r.last()?.end);
+        return Rc::new(page_places(s).iter().filter_map(whole).collect());
+    }
+    sight.editor.found.get((text, q.key(), sight.plain().is_some()), || {
+        let tables = sight.tables();
+        let seen = |r: &Range<usize>| {
+            let table = tables.iter().find(|t| t.range.start < r.end && r.start < t.range.end);
+            table.is_none_or(|t| t.rows.iter().flatten().any(|c| c.start <= r.start && r.end <= c.end))
+        };
+        q.places(text).into_iter().filter(seen).collect()
+    })
+}
+
+pub fn finder<H: Host>() -> Finder<H> {
+    Finder {
+        found: |s| {
+            let all = places(s);
+            Found { count: all.len(), at: find::at(s.sight().edit(), &all) }
+        },
+        seek: |s, to, tx| {
+            s.desk().store_cell();
+            let all = places(s);
+            if find::seek(s.desk().edit_mut(), &all, to) {
+                tx.scroll_center_unless_visible_in(PAGE, FOUND_MARK);
+            }
+        },
+        swap: |s, all, _| {
+            s.desk().store_cell();
+            // Меняется исходный текст, поэтому он и должен быть виден.
+            s.desk().reading = false;
+            let places = places(s);
+            let with = s.library().find.with.text.clone();
+            let tables = s.sight().tables();
+            find::swap(s.desk().edit_mut(), &places, all, |r| {
+                let inside = tables.iter().any(|t| t.range.contains(&r.start));
+                if inside { table::untyped(&with) } else { with.clone() }
+            })
+        },
+        seed: |s| {
+            let s = s.sight();
+            match &s.editor.cell {
+                Some(c) => c.edit.selected().to_owned(),
+                None => s.edit().selected().to_owned(),
+            }
+        },
+        leave: |s, tx| if s.sight().is_reading() { tx.blur() } else { tx.focus(EDITOR, false) },
     }
 }
 

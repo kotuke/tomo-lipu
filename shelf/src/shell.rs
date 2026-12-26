@@ -9,6 +9,7 @@ use rune::{
     PopupMenu, QuitResponse, Titlebar, Tx,
 };
 
+use crate::find::{self, Finder, Seek};
 use crate::google::{Cloud, Side, Wish, wake_with};
 use crate::icloud::{Arrival, Spot};
 use crate::library::{Body, Doc, Kind, Library, Notice, last_placement, library_folder};
@@ -57,6 +58,27 @@ pub trait Shell: Sized + 'static {
 
     /// Текущий документ тот же, но в него пришли чужие правки.
     fn refreshed(&mut self, _: &mut Tx) {}
+
+    /// Как искать в открытом документе. `None`, если в нём не ищут.
+    fn finder(&self) -> Option<Finder<Self>> {
+        None
+    }
+
+    fn start_find(&mut self, tx: &mut Tx) {
+        find::open(self, false, tx);
+    }
+
+    fn start_replace(&mut self, tx: &mut Tx) {
+        find::open(self, true, tx);
+    }
+
+    fn find_next(&mut self, tx: &mut Tx) {
+        find::go(self, Seek::Next, tx);
+    }
+
+    fn find_previous(&mut self, tx: &mut Tx) {
+        find::go(self, Seek::Back, tx);
+    }
 
     /// Кнопки самого приложения в конце панели инструментов.
     fn corner(&self) -> Option<El> {
@@ -660,6 +682,11 @@ pub trait Shell: Sized + 'static {
             (Key::Command('o'), true) if !product::<Self>().is_empty() => self.pick_google(tx),
             (Key::Command('e'), true) => self.export(tx),
             (Key::Command(','), false) => self.show_settings(tx),
+            (Key::Command('f'), false) if !ev.mods.alt => self.start_find(tx),
+            // Ctrl+H это замена во всех редакторах Windows.
+            (Key::Command('f' | 'h'), false) => self.start_replace(tx),
+            (Key::Command('g'), false) => self.find_next(tx),
+            (Key::Command('g'), true) => self.find_previous(tx),
             _ => return self.own_shortcut(ev, tx),
         }
         true
@@ -842,6 +869,13 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
     items.push(file("Connect iCloud…", "connect-icloud", S::connect_icloud));
     items.push(file("Connect to a Server…", "connect-server", S::connect_server));
     items.push(file("Save to the Server…", "save-server", S::put_open_doc));
+    let edit = |name: &'static str, id: &str, f: fn(&mut S, &mut Tx)| MenuItem::new(t(name), f).id(id).menu("Edit");
+    items.extend([
+        edit("Find…", "find", S::start_find).key_equivalent(key("mod+f")),
+        edit("Find Next", "find-next", S::find_next).key_equivalent(key("mod+g")),
+        edit("Find Previous", "find-previous", S::find_previous).key_equivalent(key("mod+shift+g")),
+        edit("Find and Replace…", "find-replace", S::start_replace).key_equivalent(key("mod+alt+f")),
+    ]);
     let about = "orderFrontStandardAboutPanel:";
     items.push(MenuItem::new(tr!("Check for Updates…"), S::check_updates).id("updates").after(about));
     let settings = MenuItem::new(tr!("Settings…"), S::show_settings).id("settings").after(about);

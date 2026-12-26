@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune::{Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
 use shelf::{Notice, Shell, tr};
 use shelf::commands::{self, Lit};
+use shelf::find::{Finder, Found, Memo, Query};
 
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
 use crate::lines::{Axis, Lines, Op, reline};
-use crate::sheet::{HAlign, PageId, Sheet, Style};
+use crate::sheet::{HAlign, Page, PageId, Sheet, Style};
 
 pub const GUTTER: f32 = 44.0;
 pub const HEADER: f32 = 24.0;
@@ -183,6 +184,8 @@ pub struct Editor {
     /// Лист, который сейчас переименовывают, и поле с именем.
     pub naming: Option<PageId>,
     pub name: TextEdit,
+    /// Что нашлось по запросу, по порядку листов и строк.
+    found: Memo<Vec<(PageId, Pos)>>,
 }
 
 /// Ссылка, вписанная в формулу мышью.
@@ -201,6 +204,72 @@ struct Spot {
     anchor: Pos,
     head: Pos,
     offset: [f32; 2],
+}
+
+// --- Поиск ----------------------------------------------------------------------------------------
+
+/// Есть ли запрос в ячейке. Ищем то, что видно, и то, что набрано. Формулу видно только по её
+/// результату, а в ней самой ищет запрос, который начинается со знака `=`.
+fn holds(page: &Page, p: Pos, input: &str, q: &Query) -> bool {
+    let formula = input.starts_with('=');
+    if formula && q.starts_with('=') {
+        return q.has(input);
+    }
+    !input.is_empty() && (q.has(&page.display(p)) || !formula && q.has(&format::shown(input)))
+}
+
+/// Ячейки, где встретился запрос.
+pub fn places<H: Host>(s: &H) -> Rc<Vec<(PageId, Pos)>> {
+    let Some(q) = s.library().find.query() else { return Rc::default() };
+    let sight = s.sight();
+    sight.editor.found.get((sight.book.mark, sight.sheet().revision(), q.key()), || {
+        let on = |p: &'_ Page| p.cells().filter(|(at, input, _)| holds(p, *at, input, &q)).map(|(at, ..)| (p.id, at)).collect::<Vec<_>>();
+        sight.sheet().pages().iter().flat_map(on).collect()
+    })
+}
+
+/// Порядок найденного: место листа, потом место ячейки.
+fn rank(s: Sight, (page, p): (PageId, Pos)) -> (usize, Pos) {
+    (s.sheet().place_of(page).unwrap_or(usize::MAX), p)
+}
+
+fn here(s: Sight, all: &[(PageId, Pos)]) -> Option<usize> {
+    let now = rank(s, (s.sheet().here_id(), s.anchor));
+    all.binary_search_by_key(&now, |at| rank(s, *at)).ok()
+}
+
+/// Нашёлся ли запрос в ячейке открытого листа.
+pub fn is_found(s: Sight, all: &[(PageId, Pos)], p: Pos) -> bool {
+    all.binary_search_by_key(&rank(s, (s.sheet().here_id(), p)), |at| rank(s, *at)).is_ok()
+}
+
+pub fn finder<H: Host>() -> Finder<H> {
+    Finder {
+        found: |s| {
+            let all = places(s);
+            Found { count: all.len(), at: here(s.sight(), &all) }
+        },
+        seek: |s, to, tx| {
+            let all = places(s);
+            let sight = s.sight();
+            let now = rank(sight, (sight.sheet().here_id(), sight.anchor));
+            let after = all.partition_point(|at| rank(sight, *at) < now);
+            if let Some(i) = to.pick(all.len(), here(sight, &all), after) {
+                s.desk().show(all[i], tx);
+            }
+        },
+        swap: |s, all, tx| {
+            s.desk().commit(tx);
+            let places = places(s);
+            let Some(q) = s.library().find.query() else { return 0 };
+            let with = s.library().find.with.text.clone();
+            let picked = if all { places.to_vec() } else { here(s.sight(), &places).map(|i| places[i]).into_iter().collect() };
+            s.desk().swap(&q, &with, picked)
+        },
+        // Ячейка выделена всегда, и это не значит, что ищут именно её.
+        seed: |_| String::new(),
+        leave: |_, tx| tx.blur(),
+    }
 }
 
 /// Окно, в котором открыта таблица.
@@ -363,6 +432,45 @@ impl Desk<'_> {
             Axis::Cols => shift(doc.col_x(p.col), doc.widths()[p.col], ox, vw - GUTTER).map_or((), |x| tx.scroll_to_x(GRID, x)),
             Axis::Rows => shift(p.row as f32 * ROW, ROW, oy, vh - HEADER).map_or((), |y| tx.scroll_to_y(GRID, y)),
         }
+    }
+
+    /// Открывает лист и выделяет на нём ячейку.
+    fn show(&mut self, (page, p): (PageId, Pos), tx: &mut Tx) {
+        self.commit(tx);
+        if let Some(at) = self.sheet().place_of(page).filter(|at| *at != self.sheet().here()) {
+            self.open_page(at, tx);
+        }
+        self.select(p, p, tx);
+    }
+
+    /// Заменяет текст в ячейках одним шагом отмены. Там, где искомое видно только в результате формулы или
+    /// в знаках формата, менять нечего.
+    fn swap(&mut self, q: &Query, with: &str, places: Vec<(PageId, Pos)>) -> usize {
+        let sheet = self.sheet_mut();
+        let mut count = 0;
+        let depth = sheet.depth();
+        for at in 0..sheet.pages().len() {
+            let page = &sheet.pages()[at];
+            let mut edits = Vec::new();
+            for (_, p) in places.iter().filter(|(id, _)| *id == page.id) {
+                let input = page.input(*p);
+                if input.starts_with('=') {
+                    let (new, n) = if q.starts_with('=') { q.swap(input, with) } else { continue };
+                    edits.push((*p, new, n));
+                } else {
+                    let (new, n) = q.swap(&format::shown(input), with);
+                    edits.push((*p, format::typed(&new), n));
+                }
+            }
+            edits.retain(|(_, _, n)| *n > 0);
+            count += edits.len();
+            if !edits.is_empty() {
+                sheet.on(at, |s| s.set_many(edits.into_iter().map(|(p, new, _)| (p, new))));
+            }
+        }
+        sheet.join(depth);
+        self.sync_field();
+        count
     }
 
     /// Показывает ячейку, которую помощник поправил последней.

@@ -2,6 +2,7 @@
 
 use nimi::{Editor, Host, Text, samples};
 use rune::{Color, Tx};
+use shelf::find::Finder;
 use shelf::ui::Theme;
 use shelf::{Library, Shell, library_folder};
 
@@ -65,6 +66,10 @@ impl Shell for App {
 
     fn library_mut(&mut self) -> &mut Library<Text> {
         &mut self.library
+    }
+
+    fn finder(&self) -> Option<Finder<Self>> {
+        Some(nimi::finder())
     }
 
     fn leave(&mut self, _: &mut Tx) {
