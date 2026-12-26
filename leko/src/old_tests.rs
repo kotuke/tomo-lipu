@@ -24,13 +24,13 @@ fn the_same_workbook_opens_from_every_format() {
         assert_eq!(at(1, "B1").1, "90000", "{ext}");
         assert!(at(1, "B1").0.starts_with("=SUMIF(Расходы!A2:A3,"), "{ext}");
         assert_eq!(at(1, "C1").1, "5", "{ext}");
-        assert_eq!(at(1, "D1"), pair("62500.25", "62500.25"), "{ext}: незнакомая функция остаётся значением");
+        assert_eq!(at(1, "D1"), pair("=MEDIAN(Расходы!B2:B3)", "62500.25"), "{ext}");
         let head = s.pages()[0].style(Pos::new(0, 0));
         assert_eq!((head.bold, head.color, head.fill, head.align), (true, Some(0xFF0000), Some(0xFFFF99), Some(crate::sheet::HAlign::Center)), "{ext}");
         assert_eq!(s.pages()[0].style(Pos::new(1, 1)).format, Format::Currency(Currency::Rub), "{ext}");
         assert!((160.0..185.0).contains(&s.pages()[0].widths[0]), "{ext}: {}", s.pages()[0].widths[0]);
         assert!(s.pages()[0].widths[1] > 110.0, "{ext}: сумма помещается целиком");
-        assert_eq!(d.notes.into_notes(), ["1 formula was replaced with its value."], "{ext}");
+        assert!(d.notes.into_notes().is_empty(), "{ext}");
     }
 }
 

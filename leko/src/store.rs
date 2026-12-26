@@ -54,6 +54,7 @@ impl Body for Book {
         json!({
             "rows": self.rows as i64,
             "grade": i64::from(self.grade),
+            "serials": true,
             "currencies": self.currencies,
             "whole": self.whole,
             "open": self.sheet.here() as i64,
@@ -63,6 +64,9 @@ impl Body for Book {
     }
 
     fn load(v: &Value) -> Option<Self> {
+        // grade относится к чтению внешнего файла. Локальную книгу можно сохранить и снова
+        // открыть до того, как станет доступен оригинал: не сдвигаем её даты второй раз.
+        let old = v.get("serials").is_none();
         let currencies = v.get("currencies").and_then(Value::as_bool).unwrap_or(false);
         let page = |v: &Value, id: PageId, name: String| {
             let mut cells = Vec::new();
@@ -74,7 +78,21 @@ impl Body for Book {
                 if !currencies && matches!(parse_input(&input).1, Format::Currency(_)) && !input.trim_start_matches('-').starts_with('$') {
                     input.insert(0, '\'');
                 }
-                cells.push((p, input, load_style(style)?));
+                let style = load_style(style)?;
+                if old {
+                    // Даты, записанные словами, уже читаются правильно. Меняем только прежний числовой
+                    // ввод в формате даты. Время прежняя версия считала текстом.
+                    match parse_input(&input) {
+                        (crate::formula::Value::Num(_), Format::Time | Format::DateTime) | (crate::formula::Value::Err(_), _) => {
+                            input.insert(0, '\'')
+                        }
+                        (crate::formula::Value::Num(n), f) if f != Format::Date && style.format == Format::Date => {
+                            input = crate::format::exact(crate::format::from_days(n), Format::Date);
+                        }
+                        _ => {}
+                    }
+                }
+                cells.push((p, input, style));
             }
             let mut page = Page::new(id, name);
             page.fill(cells);
@@ -259,6 +277,8 @@ pub fn save_style(st: Style) -> Value {
         Format::Currency(Currency::Usd) => put("format", "currency".into()),
         Format::Currency(c) => put("format", format!("currency-{}", c.id()).into()),
         Format::Percent(d) => put("format", format!("percent{d}").into()),
+        Format::Time => put("format", "time".into()),
+        Format::DateTime => put("format", "datetime".into()),
         Format::Date => put("format", "date".into()),
     }
     if st.bold {
@@ -316,6 +336,8 @@ pub fn load_style(v: &Value) -> Option<Style> {
                     "number" => Format::Number,
                     // Так доллар записан с тех времён, когда других валют не было.
                     "currency" => Format::Currency(Currency::Usd),
+                    "time" => Format::Time,
+                    "datetime" => Format::DateTime,
                     "date" => Format::Date,
                     s if s.starts_with("currency-") => Format::Currency(Currency::from_id(&s["currency-".len()..])?),
                     s => Format::Percent(s.strip_prefix("percent")?.parse().ok()?),
@@ -432,6 +454,17 @@ mod tests {
         assert!(old.is_outdated());
         assert_eq!(shown(&old)[..2], ["5 ₽", "$9.00"]);
         assert_eq!(old.sheet.value(Pos::new(0, 0)), crate::formula::Value::Text("5 ₽".into()));
+    }
+
+    #[test]
+    fn old_numeric_dates_keep_the_day_and_old_clocks_stay_text() {
+        let v = r#"{"widths":[],"cells":[["A1","0",{"format":"date"}],["A2","Jan 1, 1970",{"format":"date"}],["A3","12:30",{}],["A4","=A1=A2",{}]]}"#;
+        let b = Book::load(&parse_owned(v).unwrap()).unwrap();
+        let p = |i| Pos::new(i, 0);
+        assert_eq!(b.sheet.display(p(0)), "Jan 1, 1970");
+        assert_eq!(b.sheet.display(p(3)), "TRUE");
+        assert_eq!(b.sheet.value(p(2)), crate::formula::Value::Text("12:30".into()));
+        assert_eq!(reload(&b).sheet.value(p(0)), crate::formula::Value::Num(25569.0));
     }
 
     #[test]

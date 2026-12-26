@@ -320,11 +320,16 @@ impl<'a> Page8<'a> {
                     continue;
                 }
                 ';' => out.push(','),
+                '|' => out.push(';'),
                 c => out.push(c),
             }
             rest = &rest[c.len_utf8()..];
         }
-        whole_columns(&out)
+        crate::calc::map_calls(&whole_columns(&out), |name| {
+            let upper = name.to_ascii_uppercase();
+            let bare = upper.strip_prefix("COM.MICROSOFT.").or_else(|| upper.strip_prefix("ORG.OPENOFFICE."))?;
+            crate::calc::find(bare).map(|f| f.name.to_owned())
+        })
     }
 
     fn reference(&self, r: &str) -> String {
@@ -431,7 +436,7 @@ fn serial(s: &str) -> Option<f64> {
     let mut clock = time.unwrap_or_default().trim_end_matches('Z').split(':').map(|p| p.parse::<f64>().unwrap_or(0.0));
     let mut next = || clock.next().unwrap_or(0.0);
     let secs = next() * 3600.0 + next() * 60.0 + next();
-    to_serial(format::days_from_civil(sign * y, m, d) as f64).map(|n| n + secs / 86_400.0)
+    Some(format::serial_of(sign * y, m, d) as f64 + secs / 86_400.0)
 }
 
 /// `PT12H30M00S` долей суток.

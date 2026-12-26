@@ -5,10 +5,11 @@ use std::rc::Rc;
 
 use shelf::tr;
 
+use crate::calc::{At, Board, Moment};
 use crate::format::{self, Format};
+use crate::formula::{COLS, CalcError, Expr, Pos, ROWS, Range, Value, rename_sheet, shift};
 use crate::layout::Layout;
 use crate::lines::{Axis, FRESH, Lines, Op, reline};
-use crate::formula::{COLS, CalcError, Expr, Lookup, Pos, ROWS, Range, Value, rename_sheet, shift};
 
 const UNDO_LIMIT: usize = 100;
 /// Ширина нового столбца.
@@ -243,7 +244,19 @@ impl Cell {
         self.content = match input.strip_prefix('=') {
             _ if input.trim().is_empty() => Content::Empty,
             Some(src) => match Expr::parse(src) {
-                Ok(e) => Content::Formula(Rc::new(e)),
+                Ok(e) => {
+                    if self.style.format == Format::General
+                        && let Expr::Call(name, _) = &e
+                    {
+                        self.style.format = match name.as_str() {
+                            "TODAY" | "DATE" | "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" => Format::Date,
+                            "NOW" => Format::DateTime,
+                            "TIME" => Format::Time,
+                            _ => Format::General,
+                        };
+                    }
+                    Content::Formula(Rc::new(e))
+                }
                 Err(e) => Content::Broken(e),
             },
             None => {
@@ -268,6 +281,7 @@ pub struct Page {
     pub layout: Layout,
     cells: Cells,
     values: HashMap<Pos, Value>,
+    pub(crate) volatile: HashSet<Pos>,
     /// Что показывает Google, если лист связан с ним.
     given: HashMap<Pos, Given>,
     /// Номера строк и столбцов: сейчас и в файле, с которым связан документ. По разнице видно, что
@@ -303,29 +317,6 @@ pub fn first_name() -> String {
     tr!("Sheet{}", 1)
 }
 
-/// Листы, какими их видит формула с листа `here`.
-struct World<'a> {
-    pages: &'a [Page],
-    names: &'a HashMap<String, usize>,
-    here: usize,
-}
-
-impl Lookup for World<'_> {
-    fn value(&self, p: Pos) -> Value {
-        self.pages[self.here].values.value(p)
-    }
-
-    fn far(&self, name: &str) -> Option<&dyn Lookup> {
-        Some(&self.pages[*self.names.get(&name.to_lowercase())?].values)
-    }
-}
-
-impl Lookup for HashMap<Pos, Value> {
-    fn value(&self, p: Pos) -> Value {
-        self.get(&p).cloned().unwrap_or_default()
-    }
-}
-
 /// Сводка по выделению для плашки внизу окна.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Summary {
@@ -337,7 +328,18 @@ pub struct Summary {
 
 impl Page {
     pub fn new(id: PageId, name: impl Into<String>) -> Self {
-        Self { id, name: name.into(), widths: [WIDTH; COLS], layout: Layout::default(), cells: Cells::new(), values: HashMap::new(), given: HashMap::new(), lines: Default::default(), file: Default::default() }
+        Self {
+            id,
+            name: name.into(),
+            widths: [WIDTH; COLS],
+            layout: Layout::default(),
+            cells: Cells::new(),
+            values: HashMap::new(),
+            volatile: HashSet::new(),
+            given: HashMap::new(),
+            lines: Default::default(),
+            file: Default::default(),
+        }
     }
 
     /// Чем строки и столбцы листа отличаются от файла.
@@ -401,7 +403,7 @@ impl Page {
     }
 
     pub fn value(&self, p: Pos) -> Value {
-        self.values.value(p)
+        self.values.get(&p).cloned().unwrap_or_default()
     }
 
     pub fn display(&self, p: Pos) -> String {
@@ -485,6 +487,9 @@ impl Page {
         self.cells.values().any(|c| {
             refs.clear();
             if let Content::Formula(e) = &c.content {
+                if e.is_volatile() || e.uses(&["INDIRECT"]) {
+                    return true;
+                }
                 e.refs(&mut refs);
             }
             refs.iter().any(|(name, _)| name.is_some())
@@ -573,8 +578,12 @@ impl Sheet {
         let mut new = self.layout().clone();
         f(&mut new);
         if new != *self.layout() {
+            let rows = new.hidden != self.layout().hidden;
             self.checkpoint();
             self.lay_on(new);
+            if rows {
+                self.recalc();
+            }
         }
     }
 
@@ -1331,96 +1340,96 @@ impl Sheet {
         self.calc(&(0..self.pages.len()).collect::<Vec<_>>());
     }
 
-    /// Полный пересчёт листов `which` в порядке зависимостей (алгоритм Кана). Обход итеративный,
-    /// поэтому длинная цепочка ссылок не упирается в стек, а всё, что осталось после обхода, стоит в
-    /// цикле или ссылается на него.
+    /// Обход в глубину без рекурсии. Вычислитель сам запрашивает недостающую ячейку: так мы учитываем
+    /// и адреса, известные только при вычислении, и то, какая ветвь IF действительно понадобилась.
     fn calc(&mut self, which: &[usize]) {
-        type At = (usize, Pos);
-        let names: HashMap<String, usize> = self.pages.iter().enumerate().map(|(i, p)| (p.name.to_lowercase(), i)).collect();
-        // Ячейки, которые в Google отличаются: результатам, что зависят от них, верить уже нельзя.
-        let mut stale: HashSet<At> = HashSet::new();
-        for i in which.iter().copied() {
-            let Page { cells, values, given, .. } = &mut self.pages[i];
-            values.clear();
-            if given.is_empty() {
-                continue;
+        let names = self.pages.iter().enumerate().map(|(i, p)| (p.name.to_lowercase(), i)).collect();
+        let mut board = Board::new(self.pages.len(), names, Moment::now());
+        let mut formulas = Vec::new();
+        let mut changed = HashSet::new();
+        for &i in which {
+            let page = &mut self.pages[i];
+            page.volatile.clear();
+            board.hidden[i].clone_from(&page.layout.hidden);
+            if !page.given.is_empty() {
+                for p in page.cells.keys().chain(page.given.keys()) {
+                    if !is_same(page.cells.get(p), page.given.get(p).map(|g| &g.entry)) {
+                        changed.insert((i, *p));
+                        board.mark((i, *p), false, true);
+                    }
+                }
+                // Результаты формул массива Google лежат в пустых ячейках.
+                for (&p, g) in &page.given {
+                    if g.entry == Entry::Empty && !changed.contains(&(i, p)) {
+                        board.put((i, p), g.value.clone());
+                    }
+                }
             }
-            let differs = |p: &&Pos| !is_same(cells.get(p), given.get(p).map(|g| &g.entry));
-            stale.extend(cells.keys().chain(given.keys()).filter(differs).map(|p| (i, *p)));
-            // Результаты формул массива лежат в пустых ячейках.
-            for (p, g) in given.iter().filter(|(p, g)| g.entry == Entry::Empty && !stale.contains(&(i, **p))) {
-                values.insert(*p, g.value.clone());
-            }
-        }
-        let changed = stale.clone();
-        let mut waiting: HashMap<At, usize> = HashMap::new();
-        let mut users: HashMap<At, Vec<At>> = HashMap::new();
-        for i in which.iter().copied() {
-            let mut values = std::mem::take(&mut self.pages[i].values);
-            let page = &self.pages[i];
-            for (p, cell) in &page.cells {
-                let at = (i, *p);
+            for (&p, cell) in &page.cells {
+                let at = (i, p);
                 match &cell.content {
                     Content::Empty => {}
-                    Content::Const(v) => {
-                        values.insert(*p, v.clone());
-                    }
+                    Content::Const(v) => board.put(at, v.clone()),
                     Content::Broken(e) => {
-                        // Формулу, которую здесь не разобрать, посчитал Google.
-                        let given = page.given.get(p).filter(|_| !stale.contains(&at));
-                        values.insert(*p, given.map_or(Value::Err(*e), |g| g.value.clone()));
+                        let given = page.given.get(&p).filter(|_| !changed.contains(&at));
+                        board.put(at, given.map_or(Value::Err(*e), |g| g.value.clone()));
                     }
                     Content::Formula(e) => {
-                        let mut refs = Vec::new();
-                        e.refs(&mut refs);
-                        let mut n = 0;
-                        for (name, range) in refs {
-                            let there = name.map_or(Some(i), |name| names.get(&name.to_lowercase()).copied());
-                            let Some(there) = there else { continue };
-                            for dep in range.cells() {
-                                if matches!(self.pages[there].cells.get(&dep), Some(Cell { content: Content::Formula(_), .. })) {
-                                    users.entry((there, dep)).or_default().push(at);
-                                    n += 1;
-                                } else if changed.contains(&(there, dep)) {
-                                    stale.insert(at);
-                                }
+                        board.expect(at, e);
+                        formulas.push(at);
+                    }
+                }
+            }
+        }
+        let mut path: Vec<At> = Vec::new();
+        let mut active = HashSet::new();
+        for start in formulas {
+            if board.waiting(start.0, Range::new(start.1, start.1)).is_none() {
+                continue;
+            }
+            path.push(start);
+            active.insert(start);
+            while let Some(&at @ (i, p)) = path.last() {
+                let page = &mut self.pages[i];
+                let Content::Formula(e) = &page.cells[&p].content else { unreachable!() };
+                let result = match board.eval(e, at) {
+                    Ok(v) => v,
+                    Err(dep) if active.insert(dep) => {
+                        path.push(dep);
+                        continue;
+                    }
+                    Err(dep) => {
+                        // Цикл нельзя спрятать IFERROR внутри самого цикла.
+                        while let Some(node) = path.pop() {
+                            active.remove(&node);
+                            board.settle(node, Value::Err(CalcError::Cycle));
+                            if node == dep {
+                                break;
                             }
                         }
-                        waiting.insert(at, n);
+                        continue;
                     }
-                }
-            }
-            self.pages[i].values = values;
-        }
-        let mut ready: Vec<At> = waiting.iter().filter(|(_, n)| **n == 0).map(|(at, _)| *at).collect();
-        while let Some(at) = ready.pop() {
-            waiting.remove(&at);
-            let (i, p) = at;
-            let page = &self.pages[i];
-            if let Some(Cell { content: Content::Formula(e), .. }) = page.cells.get(&p) {
-                let given = page.given.get(&p).filter(|g| g.entry != Entry::Empty);
-                let v = match given {
-                    Some(g) if !stale.contains(&at) => g.value.clone(),
-                    // Устаревший результат полезнее ошибки: Google скоро пришлёт новый.
-                    Some(g) if !changed.contains(&at) && !e.supported() => g.value.clone(),
-                    _ => e.eval(&World { pages: &self.pages, names: &names, here: i }),
                 };
-                self.pages[i].values.insert(p, v);
-            }
-            for user in users.remove(&at).unwrap_or_default() {
-                if stale.contains(&at) {
-                    stale.insert(user);
+                let volatile = board.volatile.get();
+                if volatile {
+                    page.volatile.insert(p);
                 }
-                if let Some(n) = waiting.get_mut(&user) {
-                    *n -= 1;
-                    if *n == 0 {
-                        ready.push(user);
-                    }
-                }
+                let stale = volatile || changed.contains(&at) || board.stale.get();
+                let given = page.given.get(&p).filter(|g| g.entry != Entry::Empty);
+                let result = match given {
+                    Some(g) if !stale || (!changed.contains(&at) && !e.supported()) => g.value.clone(),
+                    _ => result,
+                };
+                board.mark(at, volatile, stale);
+                board.settle(at, result);
+                active.remove(&at);
+                path.pop();
             }
         }
-        for (i, p) in waiting.into_keys() {
-            self.pages[i].values.insert(p, Value::Err(CalcError::Cycle));
+        for &i in which {
+            let values = &mut self.pages[i].values;
+            values.clear();
+            values.extend(board.take(i));
         }
     }
 }

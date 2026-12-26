@@ -3,12 +3,14 @@
 //! Собственного окна здесь нет. Окно держит [`Editor`] и открытую [`Book`], реализует [`Host`],
 //! рисует [`view`] и передаёт клавиши в [`key`].
 
+mod calc;
 pub mod commands;
 mod csv;
 mod currency;
 mod data;
 pub mod format;
 pub mod formula;
+mod hints;
 mod html;
 pub mod layout;
 mod lines;

@@ -32,7 +32,7 @@ static ALL: [Command; 9] = [
     FIND,
     Command {
         name: "write",
-        about: "Write a block of cells, as if typed. For merged cells write only to the top left. Formulas start with = and use English function names, commas between arguments and a point in decimals. Strings such as $5, 10% or 2027-04-10 become amounts, percents and dates; a leading ' keeps text as it is.",
+        about: "Write a block of cells, as if typed. For merged cells write only to the top left. Formulas start with = and use English function names, commas between arguments and a point in decimals. Examples: =XLOOKUP(A2,D2:D9,E2:E9), =SUMIFS(B2:B9,A2:A9,\">0\"), =TODAY(), =TEXT(C1,\"yyyy-mm-dd\"). Strings such as $5, 10% or 2027-04-10 become amounts, percents and dates; a leading ' keeps text as it is.",
         params: &[
             Param::must("at", Kind::Text, "The top left cell, such as B2."),
             Param::must("rows", Kind::Cells, "Rows of cells. null leaves a cell as it is, an empty string clears it."),

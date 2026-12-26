@@ -133,8 +133,21 @@ Right-click a cell, a row number or a column letter to add or delete rows and
 columns, or press `⌥` with an arrow to add one on that side. Formulas on every sheet
 follow. Merged cells, charts and conditional formatting in the file move along.
 Select several rows to add as many at once.
-There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
-cells to see their sum, average and count. A sheet holds up to 10,000 rows
+
+Leko calculates 200 functions. Start typing a name in English or Russian (`VLOOKUP`
+or `ВПР`), choose with the arrow keys and press Tab or Enter to insert it.
+For example, `=XLOOKUP(A2,D2:D9,E2:E9,"Missing")` finds a price by name, and
+`=SUMIFS(B2:B9,A2:A9,"Tea*",B2:B9,">0")` adds positive amounts for names starting
+with Tea. `?` matches one character; `~*` matches a literal asterisk.
+
+Dates use Excel serial numbers, so `=TODAY()+7` is a week from today and
+`=TEXT(A2,"yyyy-mm-dd")` formats a date as text. `TODAY`, `NOW`, `RAND` and
+`RANDBETWEEN` refresh when you open or edit a workbook. Array constants and
+calculations like `=SUMPRODUCT((A2:A9>0)*B2:B9)` work inside formulas; results
+don't spill into adjacent cells. `INDIRECT` uses A1 addresses. When Leko can't
+reproduce a saved Excel result, it shows the saved value instead.
+
+Select cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 702 columns (up to ZZ), and Leko says so when a file has more.
 
 CSV files from Excel, Google Sheets and other programs open with the right columns

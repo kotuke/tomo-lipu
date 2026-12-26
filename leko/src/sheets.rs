@@ -14,8 +14,6 @@ use crate::sheet::{Entry, Given, HAlign, Line, LineKind, Page, PageId, Patch, Sh
 use crate::state::{Book, MIN_COL};
 use crate::store::{load_layout, load_style, save_layout, save_style};
 
-/// Google считает дни от 1899-12-30, приложение от 1970-01-01.
-const EPOCH: f64 = 25_569.0;
 /// Ширина столбца в новой таблице Google.
 const WIDTH: u32 = 100;
 /// Размер листа, который Google создаёт сам.
@@ -70,7 +68,9 @@ fn read_format(v: Option<&Json>) -> Format {
             let decimals = pattern.split_once('.').map_or(0, |(_, d)| d.bytes().take_while(|b| *b == b'0').count());
             Format::Percent(decimals.min(6) as u8)
         }
-        Some("DATE" | "DATE_TIME") => Format::Date,
+        Some("DATE") => Format::Date,
+        Some("DATE_TIME") => Format::DateTime,
+        Some("TIME") => Format::Time,
         _ => Format::General,
     }
 }
@@ -83,6 +83,8 @@ fn write_format(f: Format) -> Option<Json> {
         Format::Currency(c) => of("CURRENCY", &c.code()),
         Format::Percent(0) => of("PERCENT", "0%"),
         Format::Percent(d) => of("PERCENT", &format!("0.{}%", "0".repeat(usize::from(d)))),
+        Format::Time => of("TIME", "h:mm:ss"),
+        Format::DateTime => of("DATE_TIME", "mmm d, yyyy h:mm:ss"),
         Format::Date => of("DATE", "mmm d, yyyy"),
     }
 }
@@ -121,7 +123,7 @@ fn write_color(c: u32) -> Json {
 fn read_value(v: Option<&Json>, f: Format) -> Value {
     let Some(v) = v else { return Value::Empty };
     if let Some(n) = v.get("numberValue").and_then(Json::as_f64) {
-        return Value::Num(if f == Format::Date { n - EPOCH } else { n });
+        return Value::Num(if f.has_date() && n < 61.0 { n - 1.0 } else { n });
     }
     if let Some(t) = v.get("stringValue").and_then(Json::as_str) {
         return Value::Text(t.to_owned());
@@ -132,6 +134,8 @@ fn read_value(v: Option<&Json>, f: Format) -> Value {
     match at(v, &["errorValue", "type"]).and_then(Json::as_str) {
         None => Value::Empty,
         Some("DIVIDE_BY_ZERO") => Value::Err(CalcError::Div0),
+        Some("REF") => Value::Err(CalcError::Ref),
+        Some("N_A") => Value::Err(CalcError::Na),
         Some("NAME") => Value::Err(CalcError::Name),
         Some("NUM") => Value::Err(CalcError::Num),
         Some("ERROR") => Value::Err(CalcError::Syntax),
@@ -525,9 +529,9 @@ fn cell_data(patch: &Patch, new: &Known, moved: bool) -> (Vec<&'static str>, Jso
     if patch.input.is_some() || moved {
         let v = match &new.entry {
             Entry::Empty => None,
-            Entry::Formula(f) => Some(json!({ "formulaValue": f.clone() })),
+            Entry::Formula(f) => Some(json!({ "formulaValue": crate::calc::unprefixed(f) })),
             Entry::Const(Value::Num(n)) => {
-                let shift = if new.style.format == Format::Date { EPOCH } else { 0.0 };
+                let shift = if new.style.format.has_date() && *n < 60.0 { 1.0 } else { 0.0 };
                 Some(json!({ "numberValue": *n + shift }))
             }
             Entry::Const(Value::Bool(b)) => Some(json!({ "boolValue": *b })),
@@ -734,7 +738,7 @@ impl Grid {
         let last = self.widths.iter().rposition(|w| *w != WIDTH).map_or(0, |i| i + 1);
         let widths: Vec<Json> = self.widths[..last].iter().map(|w| i64::from(*w).into()).collect();
         let look = self.look.as_ref().map_or(Json::Null, |l| save_layout(l).unwrap_or(json!({})));
-        json!({ "rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells, "look": look })
+        json!({ "serials":true,"rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells, "look": look })
     }
 
     fn load(v: &Json) -> Option<Self> {
@@ -750,24 +754,30 @@ impl Grid {
                 "e" => {
                     use CalcError::{Cycle, Div0, Name, Num, Syntax};
                     let text = v.as_str()?;
-                    let known = [Syntax, Name, CalcError::Value, Div0, Num, Cycle];
+                    let known = [Syntax, Name, CalcError::Value, Div0, Num, Cycle, CalcError::Ref, CalcError::Na];
                     Value::Err(known.into_iter().find(|e| e.to_string() == text)?)
                 }
                 _ => return None,
             })
         };
         let mut cells = BTreeMap::new();
+        let old = v.get("serials").is_none();
         for c in v.get("cells")?.as_array()? {
             let [p, entry, style, shown, text] = c.as_array()? else { return None };
+            let style = load_style(style)?;
+            let read = |v: &Json| match value(v)? {
+                Value::Num(n) if old && style.format.has_date() => Some(Value::Num(crate::format::from_days(n))),
+                v => Some(v),
+            };
             let entry = match entry.get("f") {
                 Some(f) => Entry::Formula(f.as_str()?.to_owned()),
-                None => match value(entry)? {
+                None => match read(entry)? {
                     Value::Empty => Entry::Empty,
                     v => Entry::Const(v),
                 },
             };
             let p = Pos::parse(p.as_str()?)?;
-            let known = Known { entry, style: load_style(style)?, value: value(shown)?, text: text.as_str()?.to_owned() };
+            let known = Known { entry, style, value: read(shown)?, text: text.as_str()?.to_owned() };
             cells.insert(p, known);
         }
         let look = match v.get("look") {
@@ -878,9 +888,9 @@ impl Grid {
             if patch == Patch::default() {
                 continue;
             }
-            // Дата в Google это другое число, поэтому вместе с форматом меняется и значение.
-            let is_date = |k: &Known| k.style.format == Format::Date;
-            let moved = is_date(&old) != is_date(&new) && matches!(new.entry, Entry::Const(Value::Num(_)));
+            // До марта 1900 Google и Excel считают дни по-разному.
+            let is_date = |k: &Known| k.style.format.has_date();
+            let moved = is_date(&old) != is_date(&new) && matches!(new.entry, Entry::Const(Value::Num(n)) if n<61.0);
             let (mask, data) = cell_data(&patch, &new, moved);
             cells.push((p, mask, data));
             if new.entry == Entry::Empty && new.style == Style::default() {
@@ -1345,11 +1355,11 @@ mod tests {
         let mut s = Sync::open(google.port, "budget");
         assert_eq!((s.see("A2"), s.see("B5")), ("Rent".into(), "1525.5".into()));
         assert!(s.book.sheet.style(p("A1")).bold);
-        // Такой функции здесь нет, но результат и его запись известны от Google.
+        // Пока данные не менялись, видна запись Google, затем свой результат.
         assert_eq!(s.see("A7"), "85,50 €");
         s.book.sheet.set(p("B3"), "100");
         assert_eq!(s.see("B5"), "1540", "своё считаем сразу");
-        assert_eq!(s.see("A7"), "85,50 €", "чужое ждёт ответа Google");
+        assert_eq!(s.see("A7"), "100", "VLOOKUP пересчитывается сразу");
         assert_eq!(s.push(), 1);
         google.lock(|g| {
             let g = g.sheets.get_mut("budget").unwrap();
@@ -1416,7 +1426,7 @@ mod tests {
         s.book.sheet.restyle(Range::new(p("B1"), p("B1")), |st| st.format = Format::Date);
         s.round();
         let sent = google.lock(|g| g.sheets["dates"].tabs[0].cells[&(0, 1)].value.clone().unwrap());
-        assert_eq!(sent.get("numberValue").and_then(Json::as_f64), Some(20_000.0 + EPOCH));
+        assert_eq!(sent.get("numberValue").and_then(Json::as_f64), Some(20_000.0));
     }
 
     fn range(a: &str, b: &str) -> Range {
