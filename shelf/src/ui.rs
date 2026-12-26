@@ -77,7 +77,7 @@ pub fn edit_mark(field: El, at: Option<usize>) -> El {
 
 /// Полка, документ и панель приложения вместе не помещаются: полка уступает место.
 fn is_tight<S: Shell>(s: &S, cx: &Cx<S>) -> bool {
-    s.has_aside() && cx.window_size().0 < 1000.0
+    s.has_aside() && cx.window_size().0 < 1100.0
 }
 
 /// Собирает окно: боковая панель слева, `main` справа, поверх меню и вопрос об удалении.

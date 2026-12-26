@@ -641,6 +641,32 @@ pub trait Shell: Sized + 'static {
         }
     }
 
+    /// Клавиши, которые не забрало поле с курсором. `true`, если клавиша пригодилась.
+    fn key(&mut self, _: &KeyEvent, _: &mut Tx) -> bool {
+        false
+    }
+
+    /// Сочетания из строки меню. У окна со своим заголовком в Windows её нет, и сочетания остались бы без неё.
+    fn shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.library().has_dialog() {
+            return false;
+        }
+        match (&ev.key, ev.mods.shift) {
+            (Key::Command('n'), false) => self.new_doc_of(0, tx),
+            (Key::Command('o'), false) => self.import(tx),
+            (Key::Command('o'), true) if !product::<Self>().is_empty() => self.pick_google(tx),
+            (Key::Command('e'), true) => self.export(tx),
+            (Key::Command(','), false) => self.show_settings(tx),
+            _ => return self.own_shortcut(ev, tx),
+        }
+        true
+    }
+
+    /// То же для [`Self::own_menu`].
+    fn own_shortcut(&mut self, _: &KeyEvent, _: &mut Tx) -> bool {
+        false
+    }
+
     /// Пункты строки меню, которые есть только у этого приложения.
     fn own_menu() -> Vec<MenuItem<Self>> {
         Vec::new()
@@ -751,10 +777,9 @@ pub const OPEN_FILE: &str = "open-file://";
 pub fn window<S: Shell>(
     init: fn() -> S,
     view: fn(&S, &mut Cx<S>) -> El,
-    on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
 ) -> App<S> {
     let app = App::new(AppSpec::<S> {
-        on_key,
+        on_key: Some(|s, ev, tx| !cfg!(target_os = "macos") && s.shortcut(ev, tx) || s.key(ev, tx)),
         poll: Some(S::poll),
         min_size: Some((760.0, 420.0)),
         ..AppSpec::new(S::title(), (1180.0, 696.0), init, view)
@@ -776,27 +801,28 @@ pub fn window<S: Shell>(
 
 /// Строка меню на языке интерфейса.
 fn menu<S: Shell>() -> Vec<MenuItem<S>> {
+    // `mod` это Cmd в macOS и Ctrl в Windows.
     let key = |k: &str| k.parse().expect("сочетание задано верно");
     let file = |name: &'static str, id: &str, f: fn(&mut S, &mut Tx)| MenuItem::new(t(name), f).id(id).menu("File");
     let mut items = Vec::new();
     if let [_] = S::Body::KINDS {
-        items.push(file(S::NEW_DOC, "new-doc", S::new_doc).key_equivalent(key("cmd+n")));
+        items.push(file(S::NEW_DOC, "new-doc", S::new_doc).key_equivalent(key("mod+n")));
     } else {
         // Пункт меню принимает только функцию, поэтому номер вида в ней постоянный.
         let make: [fn(&mut S, &mut Tx); 4] =
             [|s, tx| s.new_doc_of(0, tx), |s, tx| s.new_doc_of(1, tx), |s, tx| s.new_doc_of(2, tx), |s, tx| s.new_doc_of(3, tx)];
         for (i, (k, f)) in S::Body::KINDS.iter().zip(make).enumerate() {
             let item = file(k.new_doc, &format!("new-doc-{i}"), f);
-            items.push(if i == 0 { item.key_equivalent(key("cmd+n")) } else { item });
+            items.push(if i == 0 { item.key_equivalent(key("mod+n")) } else { item });
         }
     }
     items.extend([
-        file("Import…", "import", S::import).key_equivalent(key("cmd+o")),
-        file("Export…", "export", S::export).key_equivalent(key("cmd+shift+e")),
+        file("Import…", "import", S::import).key_equivalent(key("mod+o")),
+        file("Export…", "export", S::export).key_equivalent(key("mod+shift+e")),
     ]);
     if !product::<S>().is_empty() {
         items.extend([
-            file("Open from Google Drive…", "open-google", S::pick_google).key_equivalent(key("cmd+shift+o")),
+            file("Open from Google Drive…", "open-google", S::pick_google).key_equivalent(key("mod+shift+o")),
             file("Save to Google", "save-google", S::save_to_google),
             file("Open in Browser", "browse", S::open_in_browser),
             file("Sign Out of Google", "sign-out", S::sign_out),
@@ -808,7 +834,7 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
     let about = "orderFrontStandardAboutPanel:";
     items.push(MenuItem::new(tr!("Check for Updates…"), S::check_updates).id("updates").after(about));
     let settings = MenuItem::new(tr!("Settings…"), S::show_settings).id("settings").after(about);
-    items.push(settings.key_equivalent(key("cmd+,")));
+    items.push(settings.key_equivalent(key("mod+,")));
     items.push(file("Rename…", "rename", S::start_rename));
     items.push(file("Move to Trash…", "delete", S::ask_delete));
     items.extend(S::own_menu());

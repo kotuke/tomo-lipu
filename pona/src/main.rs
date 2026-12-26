@@ -1,7 +1,7 @@
 //! Pona: заметки в Markdown на Rust и Rune.
 
 use pona::{Editor, Host, Note, samples};
-use rune::{Color, MenuItem, Tx};
+use rune::{Color, Key, KeyEvent, MenuItem, Tx};
 use shelf::ui::Theme;
 use shelf::{Library, Shell, library_folder, tr};
 
@@ -52,7 +52,15 @@ impl Shell for App {
 
     fn own_menu() -> Vec<MenuItem<Self>> {
         let item = MenuItem::new(tr!("Reading View"), |s: &mut Self, tx| s.desk().toggle_reading(tx)).id("reading").menu("View");
-        vec![item.key_equivalent("cmd+e".parse().expect("сочетание задано верно"))]
+        vec![item.key_equivalent("mod+e".parse().expect("сочетание задано верно"))]
+    }
+
+    fn own_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let ours = ev.key == Key::Command('e') && !ev.mods.shift;
+        if ours {
+            self.desk().toggle_reading(tx);
+        }
+        ours
     }
 
     fn theme() -> Theme {
@@ -82,7 +90,7 @@ impl Shell for App {
 }
 
 fn window() -> rune::App<App> {
-    shelf::window(App::default, pona::view, None)
+    shelf::window(App::default, pona::view)
 }
 
 fn main() {
