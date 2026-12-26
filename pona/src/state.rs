@@ -6,7 +6,7 @@
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, PointerPress, PopupItem, PopupMenu, TextEdit, Tx};
 use shelf::ui::LINK_FIELD;
 use shelf::words::link_url;
 use shelf::{Notice, Shell, tr};
@@ -14,9 +14,11 @@ use shelf::{Notice, Shell, tr};
 use crate::edit::{self, Kind};
 use crate::note::Note;
 use crate::scan::{Scan, Style, front_matter};
+use crate::table::{self, Change, Press, Table};
 
 pub const EDITOR: &str = "editor";
 pub const PAGE: &str = "page";
+pub const CELL: &str = "table-cell";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
@@ -36,12 +38,24 @@ pub const KINDS: [(&str, Kind); 4] = [
 const TABLE: &str = "| Column | Column |\n|--------|--------|\n|        |        |";
 const TABLE_RU: &str = "| Столбец | Столбец |\n|---------|---------|\n|         |         |";
 
+/// Ячейка таблицы, которую сейчас правят. В заметку текст попадает, когда правка закончена.
+pub struct CellEdit {
+    /// Номер таблицы среди тех, что показаны сеткой.
+    pub table: usize,
+    pub row: usize,
+    pub column: usize,
+    pub edit: TextEdit,
+    /// Что лежало в заметке, когда правка началась: чужую правку она не затрёт.
+    was: String,
+}
+
 /// Открытое меню, вид страницы и ввод ссылки. Сама заметка лежит у окна.
 #[derive(Default)]
 pub struct Editor {
     pub menu: Option<Menu>,
     /// Вместо исходного текста показана готовая страница.
     pub reading: bool,
+    pub cell: Option<CellEdit>,
     /// Адрес в окошке ссылки.
     pub link: TextEdit,
     /// Введённый адрес не похож на адрес.
@@ -113,7 +127,16 @@ impl<'a> Sight<'a> {
         self.note.scan()
     }
 
+    /// Таблицы, которые видны сеткой.
+    pub fn tables(&self) -> Vec<Table> {
+        table::shown_tables(&self.scan(), &self.edit().text).into_iter().cloned().collect()
+    }
+
     pub fn has(&self, style: Style) -> bool {
+        if let Some(c) = &self.editor.cell {
+            let (a, b) = c.edit.range();
+            return Scan::new(&c.edit.text).around(style, a, b).is_some();
+        }
         let (a, b) = self.edit().range();
         self.note.scan().around(style, a, b).is_some()
     }
@@ -147,6 +170,36 @@ impl<'a> Sight<'a> {
     }
 }
 
+/// Меню ячейки: строки, столбцы и вся таблица.
+pub fn cell_menu<H: Host>(_: &mut H, table: usize, row: usize, column: usize, at: PointerPress, tx: &mut Tx) {
+    let mut menu = PopupMenu::new();
+    // Над заголовками строк не бывает.
+    if row > 0 {
+        menu = menu.item(PopupItem::new("above", tr!("Add Row Above")));
+    }
+    let menu = menu
+        .item(PopupItem::new("below", tr!("Add Row Below")))
+        .item(PopupItem::new("before", tr!("Add Column Before")))
+        .item(PopupItem::new("after", tr!("Add Column After")))
+        .separator()
+        .item(PopupItem::new("row", tr!("Delete Row")))
+        .item(PopupItem::new("column", tr!("Delete Column")))
+        .item(PopupItem::new("table", tr!("Delete Table")));
+    tx.popup_menu(menu, at, move |s: &mut H, picked, tx| {
+        let change = match picked {
+            Some("above") => Change::AddRow(row),
+            Some("below") => Change::AddRow(row + 1),
+            Some("before") => Change::AddColumn(column),
+            Some("after") => Change::AddColumn(column + 1),
+            Some("row") => Change::DropRow(row),
+            Some("column") => Change::DropColumn(column),
+            Some("table") => Change::Drop,
+            _ => return,
+        };
+        s.desk().change_table(table, change, tx);
+    });
+}
+
 /// Нажатие на ссылку в режиме чтения.
 pub fn follow<H: Host>(s: &mut H, url: &str, tx: &mut Tx) {
     let web = ["https://", "http://", "mailto:"].iter().any(|p| url.to_lowercase().starts_with(p));
@@ -172,6 +225,7 @@ impl Desk<'_> {
     /// Окно сейчас покажет другую заметку или закроется.
     pub fn leave(&mut self) {
         self.menu = None;
+        self.store_cell();
         // Незаконченный ввод иероглифов иначе пропал бы при смене заметки.
         self.edit_mut().finish_composition();
     }
@@ -190,6 +244,7 @@ impl Desk<'_> {
     /// Меняет текст кнопкой или пунктом меню и возвращает курсор в заметку.
     pub fn change(&mut self, tx: &mut Tx, f: impl FnOnce(&mut TextEdit, &Scan)) {
         self.menu = None;
+        self.store_cell();
         self.reading = false;
         self.edit_mut().finish_composition();
         let scan = self.note.scan();
@@ -198,6 +253,12 @@ impl Desk<'_> {
     }
 
     pub fn style(&mut self, style: Style, tx: &mut Tx) {
+        if let Some(c) = &mut self.cell {
+            c.edit.finish_composition();
+            let scan = Scan::new(&c.edit.text);
+            edit::toggle(&mut c.edit, &scan, style);
+            return tx.focus(CELL, false);
+        }
         self.change(tx, |e, s| edit::toggle(e, s, style));
     }
 
@@ -214,10 +275,18 @@ impl Desk<'_> {
     }
 
     pub fn table(&mut self, tx: &mut Tx) {
-        // Выделен заголовок первого столбца: его сразу можно назвать.
-        // Выделен первый заголовок: его и переименуют первым.
-        let (table, first) = if shelf::lang::is_russian() { (TABLE_RU, 2..16) } else { (TABLE, 2..8) };
-        self.change(tx, |e, _| edit::insert_block(e, table, first));
+        let table = if shelf::lang::is_russian() { TABLE_RU } else { TABLE };
+        self.change(tx, |e, _| {
+            edit::insert_block(e, table, 0..0);
+        });
+        let at = self.edit().range().0;
+        let Some(i) = self.tables().iter().position(|t| t.range.start == at) else { return };
+        // Первый заголовок выделен целиком: его и назовут первым.
+        self.edit_cell(i, 0, 0, tx);
+        if let Some(c) = &mut self.cell {
+            let end = c.edit.text.len();
+            c.edit.set_selection(0, end);
+        }
     }
 
     pub fn divider(&mut self, tx: &mut Tx) {
@@ -226,6 +295,7 @@ impl Desk<'_> {
 
     pub fn toggle_reading(&mut self, tx: &mut Tx) {
         self.menu = None;
+        self.store_cell();
         self.edit_mut().finish_composition();
         self.reading = !self.reading;
         tx.scroll_to_y(PAGE, 0.0);
@@ -236,6 +306,19 @@ impl Desk<'_> {
         // Enter и Tab во время ввода иероглифов принадлежат списку вариантов.
         if self.edit().is_composing() {
             return false;
+        }
+        let press = match &ev.key {
+            Key::Backspace => Some(Press::Back),
+            Key::Delete => Some(Press::Forward),
+            Key::Enter | Key::Command('v') => Some(Press::Insert),
+            Key::Text(t) if !ev.mods.cmd && !ev.mods.ctrl && !t.chars().any(char::is_control) => Some(Press::Insert),
+            _ => None,
+        };
+        if let Some(press) = press {
+            let scan = self.note.scan();
+            if !scan.tables.is_empty() && table::guard(self.edit_mut(), &scan, press) {
+                return true;
+            }
         }
         match &ev.key {
             Key::Command('b') => self.style(Style::Bold, tx),
@@ -251,7 +334,99 @@ impl Desk<'_> {
         true
     }
 
+    // --- Таблицы --------------------------------------------------------------------------------
+
+    fn tables(&self) -> Vec<Table> {
+        table::shown_tables(&self.note.scan(), &self.edit().text).into_iter().cloned().collect()
+    }
+
+    /// Начинает правку ячейки. Незаконченная правка другой ячейки сначала записывается.
+    pub fn edit_cell(&mut self, table: usize, row: usize, column: usize, tx: &mut Tx) {
+        self.store_cell();
+        self.menu = None;
+        let tables = self.tables();
+        let Some(t) = tables.get(table).filter(|t| row < t.rows.len() && column < t.columns()) else { return };
+        let was = t.raw(&self.edit().text, row, column).to_owned();
+        let mut edit = TextEdit::new(table::typed(&was));
+        let end = edit.text.len();
+        edit.set_caret(end);
+        self.cell = Some(CellEdit { table, row, column, edit, was });
+        tx.focus_when_shown(CELL, false);
+    }
+
+    /// Записывает правку ячейки, не трогая фокус.
+    pub fn store_cell(&mut self) {
+        let Some(mut c) = self.cell.take() else { return };
+        c.edit.finish_composition();
+        let raw = table::untyped(&c.edit.text);
+        if raw == table::untyped(&table::typed(&c.was)) {
+            return;
+        }
+        let tables = self.tables();
+        // Пока ячейку правили, таблица могла прийти другой: в чужую ячейку не пишем.
+        if let Some(t) = tables.get(c.table).filter(|t| t.raw(&self.edit().text, c.row, c.column) == c.was) {
+            t.put(self.edit_mut(), c.row, c.column, &raw);
+        }
+    }
+
+    pub fn cell_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(c) = &self.cell else { return false };
+        if c.edit.is_composing() {
+            return false;
+        }
+        let (table, row, column) = (c.table, c.row, c.column);
+        let shift = ev.mods.shift;
+        match &ev.key {
+            Key::Command('b') => self.style(Style::Bold, tx),
+            Key::Command('i') => self.style(Style::Italic, tx),
+            Key::Escape => {
+                self.cell = None;
+                tx.focus(EDITOR, false);
+            }
+            // С Shift Enter переносит строку внутри ячейки.
+            Key::Enter if !shift && !ev.mods.cmd => {
+                self.store_cell();
+                if self.tables().get(table).is_some_and(|t| row + 1 < t.rows.len()) {
+                    self.edit_cell(table, row + 1, column, tx);
+                } else {
+                    tx.focus(EDITOR, false);
+                }
+            }
+            Key::Tab => {
+                self.store_cell();
+                let Some(t) = self.tables().get(table).cloned() else { return true };
+                let (n, at) = (t.columns(), row * t.columns() + column);
+                if shift && at == 0 {
+                    self.edit_cell(table, 0, 0, tx);
+                } else if shift {
+                    self.edit_cell(table, (at - 1) / n, (at - 1) % n, tx);
+                } else {
+                    // За последней ячейкой начинается новая строка.
+                    if at + 1 == t.rows.len() * n {
+                        t.change(self.edit_mut(), Change::AddRow(t.rows.len()));
+                    }
+                    self.edit_cell(table, (at + 1) / n, (at + 1) % n, tx);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Меняет строку или столбец таблицы.
+    pub fn change_table(&mut self, table: usize, change: Change, tx: &mut Tx) {
+        self.store_cell();
+        let Some(t) = self.tables().get(table).cloned() else { return };
+        t.change(self.edit_mut(), change);
+        match change {
+            Change::AddRow(at) => self.edit_cell(table, at.max(1), 0, tx),
+            Change::AddColumn(at) => self.edit_cell(table, 0, at, tx),
+            _ => tx.focus(EDITOR, false),
+        }
+    }
+
     pub fn open_link(&mut self, tx: &mut Tx) {
+        self.store_cell();
         let (a, b) = self.edit().range();
         let url = self.note.scan().around(Style::Link, a, b).map(|i| i.url.clone()).unwrap_or_default();
         self.link.replace_text(url);

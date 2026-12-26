@@ -270,3 +270,33 @@ fn everything_is_shown_in_russian() {
         ui.settle();
     });
 }
+
+#[test]
+fn a_table_is_edited_cell_by_cell() {
+    let mut ui = Ui::new();
+    ui.click_key("new-doc");
+    ui.0.state.desk().edit_mut().replace_text("# T\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nend");
+    ui.settle();
+    ui.click_key("cell-0-1-1");
+    ui.type_text("5|");
+    ui.key(Key::Tab);
+    ui.settle();
+    assert!(ui.text().contains("| 1   | 25\\|"), "{}", ui.text());
+    ui.type_text("new");
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!(ui.text(), "# T\n\n| a   | b    |\n| --- | ---- |\n| 1   | 25\\| |\n| new |      |\n\nend");
+    // Набор в строке перед таблицей не делает её обычным текстом.
+    ui.0.state.desk().edit_mut().set_caret(4);
+    ui.click_key(EDITOR);
+    ui.0.state.desk().edit_mut().set_caret(4);
+    ui.type_text("x");
+    assert!(ui.text().starts_with("# T\nx\n\n| a "), "{}", ui.text());
+    assert!(ui.0.find("cell-0-0-0").is_some());
+    // Escape правку отменяет.
+    ui.click_key("cell-0-0-0");
+    ui.type_text("zzz");
+    ui.key(Key::Escape);
+    ui.settle();
+    assert!(!ui.text().contains("zzz") && ui.0.state.sight().editor.cell.is_none());
+}

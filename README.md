@@ -99,8 +99,9 @@ long card numbers or `03/04/2026` stay as they are in the file.
 ## <img src="docs/images/icon-pona.png" alt="" width="32" height="32" align="top"> Pona
 
 Notes in Markdown. The signs show only while the caret is inside them, and the
-text stays exactly as you typed it. In the reading view (`⌘E`) tables line up
-and tasks can be checked off.
+text stays exactly as you typed it. Tables are shown as tables: click a cell to edit
+it, press Tab to move on, right-click to add or delete rows and columns. In the reading
+view (`⌘E`) tasks can be checked off.
 
 <p align="center">
   <picture>

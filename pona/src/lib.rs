@@ -9,6 +9,7 @@ mod note;
 pub mod samples;
 mod scan;
 pub mod state;
+pub mod table;
 mod view;
 
 pub use note::Note;

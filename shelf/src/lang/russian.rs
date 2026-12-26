@@ -438,4 +438,14 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Where to save “{}”", "Куда сохранить «{}»"),
     ("Find a folder", "Найти папку"),
     ("No folders found", "Папок не нашлось"),
+
+    // Таблицы в Markdown
+    ("Add Row Above", "Добавить строку выше"),
+    ("Add Row Below", "Добавить строку ниже"),
+    ("Add Column Before", "Добавить столбец слева"),
+    ("Add Column After", "Добавить столбец справа"),
+    ("Delete Row", "Удалить строку"),
+    ("Delete Column", "Удалить столбец"),
+    ("Delete Table", "Удалить таблицу"),
+    ("Empty cell", "Пустая ячейка"),
 ];
