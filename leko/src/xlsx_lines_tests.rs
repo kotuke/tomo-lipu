@@ -271,7 +271,7 @@ fn libreoffice_agrees() {
 /// Программы, которые сами не считают, показывают записанное в файле: после удаления это новые суммы.
 #[test]
 fn sums_in_the_file_are_counted_again() {
-    let out = edit(&rich(), |s| s.delete(Axis::Rows, 2, 1)).unwrap();
+    let out = edit(&rich(), |s| s.sheet.delete(Axis::Rows, 2, 1)).unwrap();
     assert!(one(&out).contains("<f>SUM(A2:A3)</f><v>40</v>"), "{}", one(&out));
     assert!(part(&out, "xl/worksheets/sheet2.xml").contains("<f>SUM(One!A2:A3)</f><v>40</v>"));
 }

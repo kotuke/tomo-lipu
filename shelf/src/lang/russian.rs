@@ -423,12 +423,12 @@ pub static WORDS: &[(&str, &str)] = &[
         "Правее столбца Z есть данные, которых здесь не видно. Удалите столбцы в Excel.",
     ),
     (
-        "Rows of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.",
-        "Строки этой таблицы можно вставить и удалить только в Numbers: на них держатся формулы, фильтры или объединённые ячейки.",
+        "These rows can only be inserted or deleted in Numbers: a filter, highlighting or formulas of other tables depend on them.",
+        "Эти строки можно вставить и удалить только в Numbers: на них держится фильтр, выделение по условию или формулы других таблиц.",
     ),
     (
-        "Columns of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.",
-        "Столбцы этой таблицы можно вставить и удалить только в Numbers: на них держатся формулы, фильтры или объединённые ячейки.",
+        "These columns can only be inserted or deleted in Numbers: a filter, highlighting or formulas of other tables depend on them.",
+        "Эти столбцы можно вставить и удалить только в Numbers: на них держится фильтр, выделение по условию или формулы других таблиц.",
     ),
     ("Sheet{}", "Лист{}"),
     ("Sheets", "Листы"),

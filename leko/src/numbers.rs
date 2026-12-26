@@ -15,12 +15,12 @@ use iwork::drawable::{Color, Fill};
 use iwork::formula::{Ast, column_letters, function_name, node};
 use iwork::pb::{Message, Value as Pb, decode_nested};
 use iwork::style::{get_path, property, reference_at};
-use iwork::table::{Align, CellFormat, CellRecord, Decimal, Format as There, FormatSlot, Uuid, decode_cell, encode_row, reference, row_cells};
+use iwork::table::{Align, CellFormat, CellRange, CellRecord, CellRef, Decimal, Format as There, FormatSlot, Uuid, decode_cell, encode_row, reference, row_cells};
 use iwork::{CellValue, Document, Package, Refusal, TableInfo, TextLook};
 
 use super::patch::{content_of, look, near, positions, same_content};
 use super::*;
-use crate::lines::{Axis, Op};
+use crate::lines::{Axis, Op, reline};
 use crate::sheet::Entry;
 
 /// Дней от 1 января 1970 года до 1 января 2001 года, с которого считает Numbers.
@@ -335,15 +335,14 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         return Err(tr!("Sheets of a Numbers file can only be added, renamed, moved or removed in Numbers.").into());
     }
     let before = problems(&file.doc);
-    let mut moved = false;
     for (i, page) in now.sheet.pages().iter().enumerate() {
         for op in page.ops() {
-            moved |= lines(&mut file.doc, &file.tables[i], op)?;
+            // После каждого шага таблицу читаем заново: и места, и формулы уже другие.
+            if lines(&mut file.doc, &file.tables[i], &was.pages()[i], op)? {
+                file = Opened::new(&saved(&file.doc)?)?;
+                was = file.read(&mut Losses::default());
+            }
         }
-    }
-    if moved {
-        file = Opened::new(&saved(&file.doc)?)?;
-        was = file.read(&mut Losses::default());
     }
     // Потом недостающие строки: оформление они берут у таблицы, и дальше сверяемся уже с ним.
     let mut grown = false;
@@ -370,13 +369,32 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 /// Вставляет или удаляет строки и столбцы. За краем таблицы двигать нечего.
-fn lines(doc: &mut Document, t: &TableInfo, op: Op) -> Result<bool, String> {
-    let size = if op.axis == Axis::Rows { t.rows } else { t.columns };
+fn lines(doc: &mut Document, t: &TableInfo, was: &Page, op: Op) -> Result<bool, String> {
+    let rows = op.axis == Axis::Rows;
+    let size = if rows { t.rows } else { t.columns };
     if op.at >= size {
         return Ok(false);
     }
-    let count = if op.insert { op.count } else { op.count.min(size - op.at) };
-    for _ in 0..count {
+    let op = Op { count: if op.insert { op.count } else { op.count.min(size - op.at) }, ..op };
+    let table = t.identifier.get();
+    // Формулы, которым сдвиг меняет ссылки, крейт переписать не умеет. От них остаются значения, а сами
+    // формулы запишет дальше общая сверка.
+    let mut editor = Editor { doc: &mut *doc, table, now: was, was, names: &Names(HashMap::new()) };
+    for p in loose(t, was, op) {
+        editor.unhook(p)?;
+    }
+    // Объединение крейт тоже не двигает, но снять и поставить заново умеет.
+    let moved: Vec<_> = t.merges.iter().filter(|m| if rows { m.row + m.rows > op.at } else { m.column + m.columns > op.at }).collect();
+    for m in &moved {
+        doc.table_mut(t.identifier).and_then(|mut t| t.unmerge((m.row, m.column))).map_err(broken)?;
+    }
+    // Итоги это просто последние строки. Пока сдвиг идёт выше них, их число не меняется.
+    let footers = t.footer_rows as usize;
+    let above = rows && footers > 0 && op.at + if op.insert { 0 } else { op.count } <= size - footers;
+    if above {
+        set_footers(doc, t, 0)?;
+    }
+    for _ in 0..op.count {
         let mut table = doc.table_mut(t.identifier).map_err(broken)?;
         let done = match (op.axis, op.insert) {
             (Axis::Rows, true) => table.insert_row(op.at),
@@ -384,16 +402,45 @@ fn lines(doc: &mut Document, t: &TableInfo, op: Op) -> Result<bool, String> {
             (Axis::Cols, true) => table.insert_column(op.at),
             (Axis::Cols, false) => table.delete_column(op.at),
         };
-        // Крейт отказывается, когда на эти места смотрят формулы, фильтры или объединения.
+        // Крейт отказывается, когда здесь фильтр или на эти места смотрят формулы других таблиц.
         done.map_err(|_| match op.axis {
-            Axis::Rows => tr!("Rows of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.").to_owned(),
-            Axis::Cols => tr!("Columns of this Numbers table can only be inserted or deleted in Numbers: formulas, filters or merged cells depend on them.").to_owned(),
+            Axis::Rows => tr!("These rows can only be inserted or deleted in Numbers: a filter, highlighting or formulas of other tables depend on them.").to_owned(),
+            Axis::Cols => tr!("These columns can only be inserted or deleted in Numbers: a filter, highlighting or formulas of other tables depend on them.").to_owned(),
         })?;
     }
-    if !op.insert {
-        release_styles(doc, t.identifier.get())?;
+    if above {
+        set_footers(doc, t, footers)?;
     }
-    Ok(count > 0)
+    for m in moved {
+        let old = Range::new(Pos::new(m.row, m.column), Pos::new(m.row + m.rows - 1, m.column + m.columns - 1));
+        let area = |r: Range| CellRange { start: CellRef::Index(r.lo.row, r.lo.col), end: CellRef::Index(r.hi.row, r.hi.col) };
+        if let Some(r) = op.range(old, Pos::new(usize::MAX, usize::MAX)).filter(|r| !r.is_single()) {
+            doc.table_mut(t.identifier).and_then(|mut t| t.merge(area(r))).map_err(broken)?;
+        }
+    }
+    if !op.insert {
+        release_styles(doc, table)?;
+    }
+    Ok(op.count > 0)
+}
+
+/// Формулы таблицы, которые после сдвига смотрели бы не туда, и те, что удаляются вместе со строкой.
+fn loose(t: &TableInfo, was: &Page, op: Op) -> Vec<Pos> {
+    let name = was.name.to_lowercase();
+    let most = Pos::new(ROWS - 1, COLS - 1);
+    let stays = |p: Pos| {
+        let Some(to) = op.pos(p) else { return false };
+        let src = was.input(p);
+        // Относительные ссылки едут вместе с ячейкой сами.
+        !src.starts_with('=') || shift(src, to.row as isize - p.row as isize, to.col as isize - p.col as isize) == reline(src, &name, true, op, most)
+    };
+    t.formula_cells().into_iter().map(|(r, c, _)| Pos::new(r, c)).filter(|p| !stays(*p)).collect()
+}
+
+fn set_footers(doc: &mut Document, t: &TableInfo, count: usize) -> Result<(), String> {
+    let mut model = doc.archive(t.model).map_err(broken)?;
+    model.set(11, Pb::Varint(count as u64));
+    doc.set_archive_for(t.model, &model).map_err(broken)
 }
 
 /// Крейт, удаляя строку, забывает отпустить оформление её пустых ячеек, и счёт в списке стилей врёт.

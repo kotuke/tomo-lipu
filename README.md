@@ -96,6 +96,11 @@ A workbook has as many sheets as you need, with tabs below the grid, and formula
 reach across them: `=SUM(Budget!B2:B9)`. Type `=` and click a cell on any sheet to
 put its address in. Rename a sheet, and the formulas follow.
 `⌃Page Up` and `⌃Page Down` move between sheets.
+
+Right-click a cell, a row number or a column letter to add or delete rows and
+columns, or press `⌥` with an arrow to add one on that side. Formulas on every sheet
+follow, and in the file merged cells, charts, conditional formatting and everything
+else Leko doesn't show move along. Select several rows to add as many at once.
 There are 16 functions, from `SUM` and `COUNTIF` to `IF` and `PMT`. Select some
 cells to see their sum, average and count. A sheet holds up to 10,000 rows
 and 26 columns. Leko says so when a file has more.
