@@ -458,6 +458,12 @@ fn source(root: &Node, xml: &str, s: &Shift, e: &mut Splices) {
 
 /// Рисунок или график держится за ячейки своими углами.
 fn anchor(a: &Node, op: Op, e: &mut Splices) {
+    if a.attr("editAs") == Some("absolute") {
+        return;
+    }
+    if matches!(a.name.as_str(), "AlternateContent" | "Choice" | "Fallback") {
+        return a.nodes().for_each(|n| anchor(n, op, e));
+    }
     let key = if op.axis == Axis::Rows { "row" } else { "col" };
     let corner = |name: &str| a.child(name).and_then(|c| c.child(key));
     let place = |n: &Node| n.text().trim().parse::<usize>().ok();

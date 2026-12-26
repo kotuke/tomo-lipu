@@ -145,6 +145,7 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
 pub fn is_same(a: &Book, b: &Book) -> bool {
     let single = !a.whole || !b.whole;
     let loose = a.loose || b.loose;
+    let charted = a.charted;
     let old = a.grade == 0;
     let whole = grown(a, b.sheet.pages(), 0).or_else(|| learned(a, b.sheet.pages()));
     let a = whole.as_ref().unwrap_or(a);
@@ -154,7 +155,7 @@ pub fn is_same(a: &Book, b: &Book) -> bool {
         return from.first().zip(to.first()).is_some_and(|(p, q)| same_page(p, &x, q, &y, loose, old));
     }
     from.len() == to.len()
-        && from.iter().zip(to).all(|(p, q)| p.name == q.name && same_page(p, &x, q, &y, loose, old))
+        && from.iter().zip(to).all(|(p, q)| p.name == q.name && (!charted || drawing::same(p, q)) && same_page(p, &x, q, &y, loose, old))
 }
 
 fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool, old: bool) -> bool {
@@ -580,6 +581,7 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
     for (id, p, v) in counted {
         was.recount(id, p, v);
     }
+    let charted = now.charted;
     let full = learned(now, was.pages());
     let now = full.as_ref().unwrap_or(now);
     let (names, old_names) = (Names::of(&now.sheet), Names::of(&was));
@@ -590,15 +592,18 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
         let same = positions(page, old).into_iter().all(|p| {
             look(page, p) == look(old, p) && values(p) && same_content(&content_of(page, &names, p), &content_of(old, &old_names, p))
         });
-        if same && page.layout == old.layout && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b)) {
-            continue;
+        if !(same && page.layout == old.layout && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b))) {
+            if bytes == original {
+                bytes = claim(bytes)?;
+            }
+            bytes = patch_page(page, old, &names, Opened::new(bytes)?)?;
         }
-        if bytes == original {
-            bytes = claim(bytes)?;
+        // Якоря считаются по уже записанным размерам строк и столбцов.
+        if charted && !drawing::same(page, old) {
+            bytes = drawing::patch(page, old, &now.sheet, &names, Opened::new(bytes)?)?;
         }
-        bytes = patch_page(page, old, &names, Opened::new(bytes)?)?;
     }
-    Ok(bytes)
+    drawing::refresh(bytes, &now.sheet, &was)
 }
 
 /// Показались ли на листе `old` ячейки, которых на листе `now` нет.

@@ -4,6 +4,8 @@
 //! рисует [`view`] и передаёт клавиши в [`key`].
 
 mod calc;
+mod chart_view;
+pub mod charts;
 pub mod commands;
 mod csv;
 mod currency;

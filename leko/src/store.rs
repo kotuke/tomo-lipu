@@ -43,6 +43,9 @@ impl Body for Book {
             let mut page =
                 vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
             page.extend(save_layout(&p.layout).map(|v| ("look", v)));
+            if !p.charts.is_empty() {
+                page.push(("charts", p.charts.iter().map(crate::charts::Chart::save).collect::<Vec<_>>().into()));
+            }
             // Вставленные и удалённые строки, о которых файл ещё не знает.
             if !p.ops().is_empty() {
                 let (now, file) = p.lines();
@@ -53,6 +56,8 @@ impl Body for Book {
         let pages: Vec<Value> = self.sheet.pages().iter().map(page).collect();
         json!({
             "rows": self.rows as i64,
+            "charted": self.charted,
+            "accents": self.accents.map(|n| Value::from(i64::from(n))).to_vec(),
             "grade": i64::from(self.grade),
             "serials": true,
             "currencies": self.currencies,
@@ -96,6 +101,9 @@ impl Body for Book {
             }
             let mut page = Page::new(id, name);
             page.fill(cells);
+            if let Some(v) = v.get("charts") {
+                page.charts = v.as_array()?.iter().map(crate::charts::Chart::load).collect::<Option<_>>()?;
+            }
             for (w, v) in page.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
                 *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
             }
@@ -120,6 +128,12 @@ impl Body for Book {
         let mut book = Self::new(Sheet::from_pages(pages));
         book.whole = v.get("whole").and_then(Value::as_bool).unwrap_or(false);
         book.currencies = currencies;
+        book.charted = v.get("charted").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(v) = v.get("accents") {
+            for (a, c) in book.accents.iter_mut().zip(v.as_array()?) {
+                *a = c.as_u64()?.try_into().ok()?;
+            }
+        }
         book.rows = match v.get("rows") {
             Some(n) => usize::try_from(n.as_i64()?).ok()?,
             None => OLD_ROWS,
@@ -146,7 +160,7 @@ impl Body for Book {
     }
 
     fn is_outdated(&self) -> bool {
-        self.rows < ROWS || self.grade < GRADE || !self.currencies || !self.whole
+        self.rows < ROWS || self.grade < GRADE || !self.charted || !self.currencies || !self.whole
     }
 
     fn preview(&self) -> String {

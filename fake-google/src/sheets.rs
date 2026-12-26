@@ -70,6 +70,7 @@ pub struct Tab {
     pub rows: usize,
     pub cols: usize,
     pub cells: BTreeMap<(usize, usize), Cell>,
+    pub charts: Vec<Value>,
     pub widths: BTreeMap<usize, usize>,
     pub heights: BTreeMap<usize, usize>,
     pub hidden: BTreeSet<usize>,
@@ -87,7 +88,7 @@ pub struct Book {
 impl Tab {
     pub fn new(id: i64, title: &str) -> Self {
         Self {
-            id, title: title.into(), rows: 1000, cols: 26,
+            id, title: title.into(), rows: 1000, cols: 26, charts: Vec::new(),
             cells: BTreeMap::new(), widths: BTreeMap::new(), heights: BTreeMap::new(),
             hidden: BTreeSet::new(), frozen: (0, 0), merges: Vec::new(),
         }
@@ -151,7 +152,7 @@ impl Book {
     }
 
     pub fn outline(&self) -> Value {
-        let sheets: Vec<Value> = self.tabs.iter().map(|t| json!({ "properties": t.head() })).collect();
+        let sheets: Vec<Value> = self.tabs.iter().map(|t| json!({ "properties": t.head(), "charts": t.charts.clone() })).collect();
         json!({ "properties": { "title": self.title.clone() }, "sheets": sheets })
     }
 
@@ -217,6 +218,13 @@ impl Book {
     fn request(&mut self, r: &Value) -> Result<(), Refusal> {
         let [(kind, r)] = r.as_object().unwrap_or_default() else { return bad("one request at a time") };
         match kind.as_str() {
+            "updateEmbeddedObjectPosition" => {
+                let id = int(r, "objectId");
+                let Some(chart) = self.tabs.iter_mut().flat_map(|t| &mut t.charts).find(|c| int(c, "chartId") == id) else { return bad("chartId") };
+                let Some(fields) = chart.as_object_mut() else { return bad("chart") };
+                fields.retain(|(k, _)| k != "position");
+                fields.push(("position".into(), r.get("newPosition").cloned().unwrap_or(Value::Null)));
+            }
             "appendDimension" => {
                 let t = self.tab(r.get("sheetId").unwrap_or(&Value::Null))?;
                 match text(r, "dimension").as_str() {
