@@ -97,7 +97,12 @@ pub trait Shell: Sized + 'static {
 
     /// Стоит ли справа от документа панель приложения.
     fn has_aside(&self) -> bool {
-        false
+        self.aside_width() > 0.0
+    }
+
+    /// Сколько места сейчас занимает правая панель приложения.
+    fn aside_width(&self) -> f32 {
+        0.0
     }
 
     /// Сама панель справа. `trailing` это место, которое в Windows занимают кнопки окна.

@@ -108,6 +108,28 @@ fn is_tight<S: Shell>(s: &S, cx: &Cx<S>) -> bool {
     s.has_aside() && cx.window_size().0 < 1100.0
 }
 
+/// Доступное место между полкой и панелью приложения.
+pub fn editor_width<S: Shell>(s: &S, cx: &Cx<S>) -> f32 {
+    let left = if s.library().sidebar && !is_tight(s, cx) { SIDEBAR } else { 0.0 };
+    cx.window_size().0 - left - s.aside_width()
+}
+
+/// Из ширины редактора вычитаем отступы, кнопки окна и возврат скрытой полки.
+pub fn toolbar_width<S: Shell>(s: &S, cx: &Cx<S>) -> f32 {
+    let (left, right, show) = toolbar_insets(s, cx);
+    editor_width(s, cx) - left - right - if show { 30.0 } else { 0.0 }
+}
+
+fn toolbar_insets<S: Shell>(s: &S, cx: &Cx<S>) -> (f32, f32, bool) {
+    let trailing = cx.chrome_insets().trailing;
+    let tight = is_tight(s, cx);
+    let hidden = !s.library().sidebar;
+    // В macOS слева остаются кнопки окна. В Windows они справа, поверх последней панели.
+    let left = if (hidden || tight) && trailing == 0.0 { 82.0 } else { 12.0 };
+    let right = if s.has_aside() { 12.0 } else { 12.0 + trailing };
+    (left, right, hidden && !tight)
+}
+
 /// Собирает окно: боковая панель слева, `main` справа, поверх меню и вопрос об удалении.
 pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El {
     // Без этого текст, которому не задан цвет, рисуется белым.
@@ -222,24 +244,18 @@ pub fn gap() -> El {
 
 /// Панель инструментов с названием документа. Кнопки приложение добавляет само.
 pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
-    let chrome = cx.chrome_insets();
+    let (left, right, show) = toolbar_insets(s, cx);
     let lib = s.library();
     let mut bar = row()
         .w_full()
         .h(TITLEBAR)
-        .pl(12.0)
-        // В Windows кнопки окна стоят справа, поверх панели.
-        .pr(12.0 + if s.has_aside() { 0.0 } else { chrome.trailing })
+        .pl(left)
+        .pr(right)
         .gap(2.0)
         .items_center()
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], hairline());
-    let tight = is_tight(s, cx);
-    if !lib.sidebar || tight {
-        // В macOS слева остаются кнопки окна, поэтому отступ больше.
-        bar = bar.pl(if chrome.trailing > 0.0 { 12.0 } else { 82.0 });
-    }
-    if !lib.sidebar && !tight {
+    if show {
         bar = bar.child(icon_button(
             S::theme(),
             "show-sidebar",

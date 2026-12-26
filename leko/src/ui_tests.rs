@@ -813,3 +813,22 @@ fn clipboard_skips_hidden_rows_and_keeps_merged_areas() {
     assert_eq!(ui.input("D1"), "");
     assert_eq!(ui.0.state.sight().sheet().layout().merges.len(), 1);
 }
+
+#[test]
+fn cell_toolbar_stays_reachable_in_the_smallest_window() {
+    let mut ui = Ui(crate::window().headless_runtime((760.0, 420.0), Env::default()), AccessibilityLink::new());
+    ui.settle();
+    ui.click("B2");
+    assert!(ui.0.find("menu-fill").is_none());
+    ui.click_key("menu-cells");
+    ui.click_key("menu-fill");
+    ui.click_key("item-Blue");
+    let pos = Pos::parse("B2").unwrap();
+    assert!(ui.0.state.sight().sheet().style(pos).fill.is_some());
+    ui.click_key("menu-cells");
+    ui.click_key("align-left");
+    assert_eq!(ui.0.state.sight().sheet().align(pos), leko::sheet::HAlign::Left);
+    ui.click_key("menu-cells");
+    ui.click_key("item-No Borders");
+    assert!(ui.0.state.sight().menu.is_none());
+}
