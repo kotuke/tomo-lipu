@@ -831,6 +831,10 @@ fn cell_toolbar_stays_reachable_in_the_smallest_window() {
     ui.click_key("menu-cells");
     ui.click_key("item-No Borders");
     assert!(ui.0.state.sight().menu.is_none());
+    ui.click_key("menu-more");
+    ui.click_key("item-Insert Chart");
+    ui.click_key("item-Line chart");
+    assert_eq!(ui.0.state.sight().sheet().charts().len(), 1);
 }
 
 #[test]
@@ -869,11 +873,11 @@ fn insert_drag_resize_delete_and_undo_a_chart() {
     };
     let old = rect(&ui);
     let (x, y) = ui.0.find(key).unwrap();
-    ui.drag((x,y), (x-30.,y+10.));
+    ui.drag((x, y), (x - 30., y + 10.));
     let moved = rect(&ui);
     assert_eq!(moved[0], old[0] - 30.);
-    let (x,y) = ui.0.find("grip-bottom-right").unwrap();
-    ui.drag((x,y), (x-50.,y-20.));
+    let (x, y) = ui.0.find("grip-bottom-right").unwrap();
+    ui.drag((x, y), (x - 50., y - 20.));
     assert_eq!(rect(&ui)[2], old[2] - 50.);
     ui.key(Key::Delete);
     assert!(ui.0.state.library.doc().sheet.charts().is_empty());

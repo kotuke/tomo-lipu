@@ -219,10 +219,10 @@ impl Book {
         let [(kind, r)] = r.as_object().unwrap_or_default() else { return bad("one request at a time") };
         match kind.as_str() {
             "updateEmbeddedObjectPosition" => {
-                let id = int(r,"objectId");
+                let id = int(r, "objectId");
                 let Some(chart) = self.tabs.iter_mut().flat_map(|t| &mut t.charts).find(|c| int(c, "chartId") == id) else { return bad("chartId") };
                 let Some(fields) = chart.as_object_mut() else { return bad("chart") };
-                fields.retain(|(k,_)| k != "position");
+                fields.retain(|(k, _)| k != "position");
                 fields.push(("position".into(), r.get("newPosition").cloned().unwrap_or(Value::Null)));
             }
             "appendDimension" => {

@@ -788,7 +788,7 @@ impl Grid {
         // Прежние версии знали меньше столбцов.
         let mut widths = widths.filter(|w| w.len() <= COLS)?;
         widths.resize(COLS, WIDTH);
-        Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells, look, charts: list(v,"charts").cloned().collect() })
+        Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells, look, charts: list(v, "charts").cloned().collect() })
     }
 
     fn page(&self, id: PageId, name: &str) -> Page {
@@ -1366,6 +1366,14 @@ mod tests {
     }
 
     #[test]
+    fn grids_saved_before_layout_and_charts_still_load() {
+        let old = json!({"rows":1000, "cols":26, "widths":[], "cells":[]});
+        let grid = Grid::load(&old).unwrap();
+        assert!(grid.look.is_none() && grid.charts.is_empty());
+        assert!(grid == Grid::load(&grid.save()).unwrap());
+    }
+
+    #[test]
     fn embedded_charts_read_live_cells_and_move_in_google() {
         let google = fake_google::start(0);
         google.lock(|g| {
@@ -1376,24 +1384,24 @@ mod tests {
             t.charts.push(json!({"chartId":12,"position":pos.clone(),"spec":{"title":"Costs","basicChart":{"chartType":"COLUMN","headerCount":1,"domains":[{"domain":range(0,0)}],"series":[{"series":range(1,0)}]}}}));
             t.charts.push(json!({"chartId":15,"position":pos,"spec":{"pieChart":{"domain":range(0,1),"series":range(1,1)}}}));
         });
-        let mut sync = Sync::open(google.port,"budget");
+        let mut sync = Sync::open(google.port, "budget");
         let sheet = &mut sync.book.sheet;
         let mut charts = sheet.charts().to_vec();
-        assert_eq!(charts.len(),2);
-        sheet.set(p("B2"),"123");
+        assert_eq!(charts.len(), 2);
+        sheet.set(p("B2"), "123");
         for c in &charts {
-            let d = crate::charts::Data::of(c,sheet);
-            assert_eq!(d.plots[0][0].vals.nums[0],Some(123.));
-            assert_eq!(d.plots[0][0].cats.texts[0],"Rent");
+            let d = crate::charts::Data::of(c, sheet);
+            assert_eq!(d.plots[0][0].vals.nums[0], Some(123.));
+            assert_eq!(d.plots[0][0].cats.texts[0], "Rent");
         }
         charts[0].place.from.at = p("G8");
         sheet.set_charts(charts);
-        assert_eq!(sync.push(),2);
-        let other = Sync::open(google.port,"budget");
-        assert_eq!(other.book.sheet.charts()[0].place.from.at,p("G8"));
+        assert_eq!(sync.push(), 2);
+        let other = Sync::open(google.port, "budget");
+        assert_eq!(other.book.sheet.charts()[0].place.from.at, p("G8"));
         assert!(sync.book.sheet.undo());
         sync.round();
-        assert_eq!(Sync::open(google.port,"budget").book.sheet.charts()[0].place.from.at,p("D1"));
+        assert_eq!(Sync::open(google.port, "budget").book.sheet.charts()[0].place.from.at, p("D1"));
     }
 
     #[test]

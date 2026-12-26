@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use shelf::ooxml::{Splices, append, parse, retag};
 
 use super::*;
-use crate::charts::spec::{ACCENTS, plain};
+use crate::charts::spec::ACCENTS;
 use crate::charts::{Cells as Grid, Chart, Corner, Extent, Place, Stick, id_of, portable};
 
 /// Единиц DrawingML в точке экрана.
@@ -36,16 +36,20 @@ impl Sizes {
         let format = sheet.child("sheetFormatPr");
         let usual = |name: &str| format.and_then(|f| f.attr_as::<f32>(name)).filter(|v| *v > 0.0);
         let hidden = |n: &Node, v: f32| if is_on(n, "hidden") { 0.0 } else { v };
-        let mut out = Self { width: usual("defaultColWidth").map_or(64.0, |w| w * DIGIT), height: usual("defaultRowHeight").unwrap_or(15.0) * 4.0 / 3.0, ..Self::default() };
+        let mut out = Self {
+            width: usual("defaultColWidth").map_or(64.0, |w| w * DIGIT),
+            height: usual("defaultRowHeight").unwrap_or(15.0) * 4.0 / 3.0,
+            ..Self::default()
+        };
         for c in sheet.child("cols").iter().flat_map(|c| c.all("col")) {
             if let (Some(min), Some(max)) = (c.attr_as::<usize>("min"), c.attr_as::<usize>("max")) {
                 let w = c.attr_as::<f32>("width").map_or(out.width, |w| w * DIGIT);
                 out.cols.push((min.max(1) - 1, max.max(1) - 1, hidden(c, w)));
             }
         }
-        let mut row = 0;
+        let mut row: usize = 0;
         for r in sheet.child("sheetData").iter().flat_map(|d| d.all("row")) {
-            row = r.attr_as::<usize>("r").unwrap_or(row + 1);
+            row = r.attr_as::<usize>("r").unwrap_or_else(|| row.saturating_add(1));
             let h = hidden(r, r.attr_as::<f32>("ht").map_or(out.height, |h| h * 4.0 / 3.0));
             if h != out.height {
                 out.rows.insert(row.saturating_sub(1), h);
@@ -76,7 +80,11 @@ fn emu(n: Option<&Node>) -> f32 {
 
 fn corner(n: &Node, sizes: &Sizes, page: &Page) -> Option<Corner> {
     let place = |name: &str| n.child(name)?.text().trim().parse::<usize>().ok();
-    let raw = Corner { at: Pos::new(place("row")?, place("col")?), dx: emu(n.child("colOff")).max(0.0), dy: emu(n.child("rowOff")).max(0.0) };
+    let at = Pos::new(place("row")?, place("col")?);
+    if at.row >= 1_048_576 || at.col >= 16_384 {
+        return None;
+    }
+    let raw = Corner { at, dx: emu(n.child("colOff")).max(0.0), dy: emu(n.child("rowOff")).max(0.0) };
     let [dx, dy] = sizes.slide(raw, page, false);
     Some(Corner { dx, dy, ..raw })
 }
@@ -122,7 +130,9 @@ fn frames<'a>(n: &'a Node, share: Option<[f32; 4]>, out: &mut Vec<Frame<'a>>, ot
                 let about = c.find(&["nvGraphicFramePr", "cNvPr"]);
                 let text = |key: &str| about.and_then(|a| a.attr(key)).unwrap_or_default();
                 match rel {
-                    Some(rel) => out.push(Frame { rel, name: text("name"), about: text("descr"), share: share.and_then(|s| inner(c.child("xfrm")?, s)) }),
+                    Some(rel) => {
+                        out.push(Frame { rel, name: text("name"), about: text("descr"), share: share.and_then(|s| inner(c.child("xfrm")?, s)) })
+                    }
                     None => *other += 1,
                 }
             }
@@ -167,13 +177,14 @@ pub fn accents(theme: &[u32]) -> [u32; 6] {
 /// Диаграммы листа. `sheet` это разобранный лист, `page` уже знает ширину столбцов.
 pub fn read(pkg: &mut Package, path: &str, sheet: &Node, page: &Page, theme: &[u32], lost: &mut Losses) -> Result<Vec<Chart>, String> {
     let rels = pkg.rels(path)?;
-    let Some(drawing) = rels.iter().find(|r| r.kind == "drawing" && !r.external) else { return Ok(Vec::new()) };
+    let id = sheet.child("drawing").and_then(|n| n.attr("id"));
+    let Some(drawing) = rels.iter().find(|r| r.kind == "drawing" && !r.external && id.is_none_or(|id| r.id == id)) else { return Ok(Vec::new()) };
     let Some(root) = pkg.part(&drawing.target)? else { return Ok(Vec::new()) };
     let parts = pkg.rels(&drawing.target)?;
     let sizes = Sizes::of(sheet);
     let mut out: Vec<Chart> = Vec::new();
     let mut other = 0;
-    for anchor in plain(&root).filter(|n| n.name.ends_with("Anchor")) {
+    for (top, anchor) in anchors(&root) {
         let mut found = Vec::new();
         frames(anchor, None, &mut found, &mut other);
         let Some(place) = place(anchor, &sizes, page) else {
@@ -206,7 +217,7 @@ pub fn read(pkg: &mut Package, path: &str, sheet: &Node, page: &Page, theme: &[u
                     other.fixed = true;
                 }
             }
-            chart.fixed = grouped || twin > 0 || !matches!(rel.kind.as_str(), "chart" | "chartEx");
+            chart.fixed = grouped || twin > 0 || rel.kind != "chart" || top.name == "AlternateContent" || !rel.target.starts_with("xl/charts/");
             out.push(chart);
         }
     }
@@ -224,7 +235,9 @@ pub fn same(a: &Page, b: &Page) -> bool {
 
 /// Якоря рисунка вместе с тем, что занимает место в файле: якорь бывает завёрнут в `AlternateContent`.
 fn anchors(root: &Node) -> Vec<(&Node, &Node)> {
-    root.nodes().flat_map(|top| if top.name.ends_with("Anchor") { vec![(top, top)] } else { plain_in(top).into_iter().map(|a| (top, a)).collect() }).collect()
+    root.nodes()
+        .flat_map(|top| if top.name.ends_with("Anchor") { vec![(top, top)] } else { plain_in(top).into_iter().map(|a| (top, a)).collect() })
+        .collect()
 }
 
 fn plain_in(top: &Node) -> Vec<&Node> {
@@ -290,7 +303,9 @@ fn anchor_xml(c: &Chart, rel: &str, id: usize, sizes: &Sizes, page: &Page) -> St
     let units = |v: f32| (f64::from(v) * f64::from(EMU)).round() as i64;
     let size = |[w, h]: [f32; 2]| format!(r#"<xdr:ext cx="{}" cy="{}"/>"#, units(w), units(h));
     let (tag, attr, place) = match (c.place.stick, c.place.extent) {
-        (Stick::Free, Extent::Size(s)) => ("absoluteAnchor", "", format!(r#"<xdr:pos x="{}" y="{}"/>{}"#, units(c.place.from.dx), units(c.place.from.dy), size(s))),
+        (Stick::Free, Extent::Size(s)) => {
+            ("absoluteAnchor", "", format!(r#"<xdr:pos x="{}" y="{}"/>{}"#, units(c.place.from.dx), units(c.place.from.dy), size(s)))
+        }
         (_, Extent::Size(s)) => ("oneCellAnchor", "", corner("from", c.place.from) + &size(s)),
         (stick, Extent::To(to)) => {
             let attr = match stick {
@@ -308,7 +323,17 @@ fn anchor_xml(c: &Chart, rel: &str, id: usize, sizes: &Sizes, page: &Page) -> St
             r#"<xdr:{0} xmlns:xdr="{1}" xmlns:a="{2}"{3}>{4}<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{5}" name="{6}"{7}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>"#,
             r#"<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{8}"><c:chart xmlns:c="{8}" xmlns:r="{9}" r:id="{10}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:{0}>"#
         ),
-        tag, DRAW, MAIN, attr, place, id, esc(&name), about, CHART, RELS, rel
+        tag,
+        DRAW,
+        MAIN,
+        attr,
+        place,
+        id,
+        esc(&name),
+        about,
+        CHART,
+        RELS,
+        rel
     )
 }
 
@@ -333,7 +358,7 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
     let sheet = parse(&sheet_xml)?;
     if let Some(p) = sheet.child("sheetProtection")
         && is_on(p, "sheet")
-        && is_on(p, "objects")
+        && p.attr("objects").is_none_or(|_| is_on(p, "objects"))
     {
         return Err(tr!("The sheet is protected from changes in Excel.").into());
     }
@@ -345,8 +370,14 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
     let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
     let blank = format!(r#"{head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#);
 
-    let drawing = file.pkg.rels(&at.path)?.into_iter().find(|r| r.kind == "drawing" && !r.external);
-    let paths = file.pkg.paths();
+    let mut drawings = file.pkg.rels(&at.path)?.into_iter().filter(|r| r.kind == "drawing" && !r.external);
+    let drawing = drawings.next();
+    // Нельзя выбрать чужой рисунок, если связи расходятся с разметкой листа.
+    let id = sheet.child("drawing").and_then(|n| n.attr("id"));
+    if drawings.next().is_some() || id != drawing.as_ref().map(|r| r.id.as_str()) {
+        return Err(unknown());
+    }
+    let paths: BTreeSet<_> = file.pkg.paths().into_iter().collect();
     let path = match &drawing {
         Some(d) => d.target.clone(),
         None => (1..).map(|n| format!("{DRAWING}{n}.xml")).find(|p| !paths.contains(p)).ok_or_else(unknown)?,
@@ -360,7 +391,8 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
         append(&xml, &root, &format!(r#"<Relationship Id="{id}" Type="{RELS}/drawing" Target="/{path}"/>"#), &mut e);
         changes.insert(own, Some(e.apply(&xml)?));
         /// Что в листе стоит после рисунка: порядок Excel проверяет.
-        const AFTER: [&str; 11] = ["legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst", "AlternateContent", "smartTags"];
+        const AFTER: [&str; 9] =
+            ["legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
         if !sheet_xml[sheet.range.clone()].starts_with("<worksheet") {
             return Err(unknown());
         }
@@ -391,20 +423,25 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
         parts.iter().find(|r| r.id == rel).map(|r| (r.id.clone(), r.target.clone()))
     };
     let mut gone: Vec<String> = Vec::new();
+    let mut detached = BTreeSet::new();
+    let all = anchors(&root);
     for old in &was.charts {
         let new = now.charts.iter().find(|c| c.key == old.key);
         if new.is_some_and(|c| c.fixed || old.fixed || c.place.is_near(&old.place)) {
             continue;
         }
-        let all = anchors(&root);
-        if old.fixed { return Err(unknown()); }
+        if old.fixed {
+            return Err(unknown());
+        }
         let found = all.iter().filter_map(|(top, a)| Some((*top, *a, key(a)?))).find(|(_, _, (_, t))| *t == old.key);
-        let (top, anchor, (id, target)) = found.ok_or_else(|| tr!("This chart is part of a group, which can only be changed in Excel.").to_owned())?;
+        let (top, anchor, (id, target)) =
+            found.ok_or_else(|| tr!("This chart is part of a group, which can only be changed in Excel.").to_owned())?;
         match new {
             Some(c) => move_anchor(anchor, &xml, c.place, &sizes, now, &mut e)?,
             None => {
                 e.replace(top.range.clone(), "");
                 rels_root.all("Relationship").filter(|n| n.attr("Id") == Some(&id)).for_each(|n| rels.replace(n.range.clone(), ""));
+                detached.insert(id);
                 gone.push(target);
             }
         }
@@ -418,11 +455,17 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
             }
             let own = file.pkg.rels(owner)?.into_iter().filter(|r| !r.external);
             // Сам рисунок на удалённое больше не ссылается.
-            used.extend(own.map(|r| r.target).filter(|t| *owner != path || !gone.contains(t)));
+            used.extend(own.filter(|r| *owner != path || !detached.contains(&r.id)).map(|r| r.target));
         }
         let mut drop = gone.clone();
         for g in gone.iter().filter(|g| !used.contains(*g)) {
-            drop.extend(file.pkg.rels(g)?.into_iter().filter(|r| !r.external && matches!(r.kind.as_str(), "chartStyle" | "chartColorStyle") && r.target.starts_with("xl/charts/")).map(|r| r.target));
+            drop.extend(
+                file.pkg
+                    .rels(g)?
+                    .into_iter()
+                    .filter(|r| !r.external && matches!(r.kind.as_str(), "chartStyle" | "chartColorStyle") && r.target.starts_with("xl/charts/"))
+                    .map(|r| r.target),
+            );
         }
         for p in drop.into_iter().filter(|p| !used.contains(p)).collect::<BTreeSet<_>>() {
             let part = format!("/{p}");
@@ -438,7 +481,7 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
     let mut fresh = Vec::new();
     for c in now.charts.iter().filter(|c| !was.charts.iter().any(|o| o.key == c.key)) {
         let part = path_of(&c.key);
-        // Диаграммы Google и Numbers в файл Excel не попадают, а описание нового вида мы не храним.
+        // Не трогаем части, занятые диаграммами скрытых листов или другими объектами.
         if c.xml().is_empty() || id_of(part).is_none() || file.pkg.has(part) || changes.contains_key(part) {
             return Err(unknown());
         }
@@ -468,6 +511,32 @@ pub fn patch(now: &Page, was: &Page, book: &Sheet, names: &Names, mut file: Open
     file.pkg.rebuild(changes)
 }
 
+/// Данные могут находиться на другом листе. Обновляем кеши одним проходом после всех правок,
+/// даже если ни одна из диаграмм не сдвинулась.
+pub fn refresh(bytes: Vec<u8>, now: &Sheet, was: &Sheet) -> Result<Vec<u8>, String> {
+    let paths: BTreeSet<_> = was
+        .pages()
+        .iter()
+        .flat_map(|p| &p.charts)
+        .filter(|c| c.key.starts_with("xl/charts/") && !c.xml().is_empty() && c.spec().other.is_none())
+        .map(|c| c.key.as_str())
+        .collect();
+    if paths.is_empty() {
+        return Ok(bytes);
+    }
+    let mut file = Package::open(bytes.clone())?;
+    let mut changes = BTreeMap::new();
+    for path in paths {
+        let Some(xml) = file.text(path)? else { continue };
+        let updated = crate::charts::refreshed(&xml, now, was)?;
+        if updated != xml {
+            parse(&updated)?;
+            changes.insert(path.to_owned(), Some(updated));
+        }
+    }
+    if changes.is_empty() { Ok(bytes) } else { file.rebuild(changes) }
+}
+
 fn free_id(rels: &Node) -> String {
     let taken = |id: &str| rels.all("Relationship").any(|n| n.attr("Id") == Some(id));
     (1..).map(|n| format!("rId{n}")).find(|id| !taken(id)).unwrap_or_default()
@@ -488,7 +557,12 @@ pub type Made = (String, &'static str, String);
 
 /// Рисунок листа номер `n` со всеми диаграммами. Номера частей продолжают `next`.
 pub fn write(page: &Page, n: usize, book: &Sheet, names: &Names, next: &mut u32) -> Result<Vec<Made>, String> {
-    let sizes = Sizes { width: 64.0, height: 20.0, rows: page.layout.heights.iter().map(|(r,h)| (*r,*h)).collect(), cols: page.widths.iter().enumerate().map(|(i, w)| (i, i, *w)).collect(), ..Sizes::default() };
+    let sizes = Sizes {
+        width: 64.0,
+        height: 20.0,
+        rows: page.layout.heights.iter().map(|(r, h)| (*r, *h)).collect(),
+        cols: page.widths.iter().enumerate().map(|(i, w)| (i, i, *w)).collect(),
+    };
     let link = |list: &str| format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{list}</Relationships>"#);
     let (mut anchors, mut rels, mut out) = (String::new(), String::new(), Vec::new());
     for (i, c) in page.charts.iter().filter(|c| !c.xml().is_empty()).enumerate() {
@@ -502,7 +576,11 @@ pub fn write(page: &Page, n: usize, book: &Sheet, names: &Names, next: &mut u32)
     if !out.is_empty() {
         let path = format!("{DRAWING}{n}.xml");
         out.push((rels_of(&path), REL_TYPE, link(&rels)));
-        out.push((rels_of(&format!("xl/worksheets/sheet{n}.xml")), REL_TYPE, link(&format!(r#"<Relationship Id="rId1" Type="{RELS}/drawing" Target="/{path}"/>"#))));
+        out.push((
+            rels_of(&format!("xl/worksheets/sheet{n}.xml")),
+            REL_TYPE,
+            link(&format!(r#"<Relationship Id="rId1" Type="{RELS}/drawing" Target="/{path}"/>"#)),
+        ));
         out.push((path, drawing_kind(), format!(r#"<xdr:wsDr xmlns:xdr="{DRAW}" xmlns:a="{MAIN}">{anchors}</xdr:wsDr>"#)));
     }
     Ok(out)

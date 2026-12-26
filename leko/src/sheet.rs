@@ -865,7 +865,8 @@ impl Sheet {
     /// забываются: отмена вернула бы устаревшее.
     pub fn adopt_charts(&mut self, at: usize, charts: Vec<Chart>) {
         if self.pages[at].charts != charts {
-            self.forget(|s| !s.pages.is_empty() || !s.charts.is_empty());
+            let id = self.pages[at].id;
+            self.forget(|s| s.charts.contains_key(&id) || s.pages.iter().any(|p| p.id == id));
             self.pages[at].charts = charts;
             self.revision += 1;
         }

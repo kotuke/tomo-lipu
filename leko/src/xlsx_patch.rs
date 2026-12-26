@@ -592,18 +592,18 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
         let same = positions(page, old).into_iter().all(|p| {
             look(page, p) == look(old, p) && values(p) && same_content(&content_of(page, &names, p), &content_of(old, &old_names, p))
         });
+        if !(same && page.layout == old.layout && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b))) {
+            if bytes == original {
+                bytes = claim(bytes)?;
+            }
+            bytes = patch_page(page, old, &names, Opened::new(bytes)?)?;
+        }
+        // Якоря считаются по уже записанным размерам строк и столбцов.
         if charted && !drawing::same(page, old) {
             bytes = drawing::patch(page, old, &now.sheet, &names, Opened::new(bytes)?)?;
         }
-        if same && page.layout == old.layout && page.widths.iter().zip(&old.widths).all(|(a, b)| still(a, b)) {
-            continue;
-        }
-        if bytes == original {
-            bytes = claim(bytes)?;
-        }
-        bytes = patch_page(page, old, &names, Opened::new(bytes)?)?;
     }
-    Ok(bytes)
+    drawing::refresh(bytes, &now.sheet, &was)
 }
 
 /// Показались ли на листе `old` ячейки, которых на листе `now` нет.

@@ -16,13 +16,11 @@ use shelf::ooxml::{Node, Splices, esc, parse, retag};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, Value, sheet_prefix, sheet_ref};
+use crate::layout::{Geo, ROW};
 use crate::lines::{Axis as Lay, Op};
 use crate::sheet::{Page, Sheet, WIDTH};
-use crate::layout::{Geo, ROW};
 use spec::{ACCENTS, Axis, Caption, Datum, Kind, Legend, Plot, Scale, Series, Side, Source, Spec, Words};
 
-/// Дней между нулём Excel и 1970 годом, от которого даты считает приложение.
-const EPOCH: f64 = 25_569.0;
 /// Меньше этого диаграмму не ухватить мышью.
 pub const LEAST: [f32; 2] = [60.0, 40.0];
 /// Новая диаграмма, как в Excel: 5 на 3 дюйма.
@@ -72,9 +70,13 @@ pub struct Cells<'a>(&'a Page, Option<&'a Geo>);
 
 impl<'a> Cells<'a> {
     /// В файле высоты строк известны без раскладки окна и переноса текста.
-    pub fn page(page: &'a Page) -> Self { Self(page, None) }
+    pub fn page(page: &'a Page) -> Self {
+        Self(page, None)
+    }
 
-    pub fn screen(page: &'a Page, geo: &'a Geo) -> Self { Self(page, Some(geo)) }
+    pub fn screen(page: &'a Page, geo: &'a Geo) -> Self {
+        Self(page, Some(geo))
+    }
 
     pub(crate) fn size(self, p: Pos) -> [f32; 2] {
         let width = self.0.widths.get(p.col).copied().unwrap_or(WIDTH);
@@ -88,34 +90,57 @@ impl<'a> Cells<'a> {
     }
 
     fn height(self, row: usize) -> f32 {
-        if let Some(g) = self.1 && row < ROWS { return g.row_h(row); }
+        if let Some(g) = self.1
+            && row < ROWS
+        {
+            return g.row_h(row);
+        }
         if self.0.layout.hidden.contains(&row) { 0. } else { self.0.layout.heights.get(&row).copied().unwrap_or(ROW) }
     }
 
     fn y(self, row: usize) -> f32 {
-        if let Some(g) = self.1 { return g.row_y(row.min(ROWS)) + row.saturating_sub(ROWS) as f32 * ROW; }
+        if let Some(g) = self.1 {
+            return g.row_y(row.min(ROWS)) + row.saturating_sub(ROWS) as f32 * ROW;
+        }
         let l = &self.0.layout;
-        let extra: f32 = l.heights.range(..row).filter(|(i,_)| !l.hidden.contains(i)).map(|(_,h)| h - ROW).sum();
+        let extra: f32 = l.heights.range(..row).filter(|(i, _)| !l.hidden.contains(i)).map(|(_, h)| h - ROW).sum();
         (row - l.hidden.range(..row).count()) as f32 * ROW + extra
     }
 
     fn corner(self, x: f32, y: f32) -> Corner {
-        let col = if x >= self.x(COLS) { COLS + ((x - self.x(COLS)) / WIDTH) as usize }
-            else if let Some(g) = self.1 { g.col_at(x) }
-            else {
-                let mut right = 0.;
-                self.0.widths.iter().position(|w| {right += w; x < right}).unwrap_or(COLS)
-            }.min(EXCEL.col);
-        let row = if y >= self.y(ROWS) { ROWS + ((y - self.y(ROWS)) / ROW) as usize }
-            else if let Some(g) = self.1 { g.row_at(y) }
-            else {
-                let (mut lo, mut hi) = (0, ROWS);
-                while hi - lo > 1 {
-                    let mid = (hi + lo) / 2;
-                    if self.y(mid) <= y {lo = mid;} else {hi = mid;}
+        let col = if x >= self.x(COLS) {
+            COLS.saturating_add(((x - self.x(COLS)) / WIDTH) as usize)
+        } else if let Some(g) = self.1 {
+            g.col_at(x)
+        } else {
+            let mut right = 0.;
+            self.0
+                .widths
+                .iter()
+                .position(|w| {
+                    right += w;
+                    x < right
+                })
+                .unwrap_or(COLS)
+        }
+        .min(EXCEL.col);
+        let row = if y >= self.y(ROWS) {
+            ROWS.saturating_add(((y - self.y(ROWS)) / ROW) as usize)
+        } else if let Some(g) = self.1 {
+            g.row_at(y)
+        } else {
+            let (mut lo, mut hi) = (0, ROWS);
+            while hi - lo > 1 {
+                let mid = (hi + lo) / 2;
+                if self.y(mid) <= y {
+                    lo = mid;
+                } else {
+                    hi = mid;
                 }
-                lo
-            }.min(EXCEL.row);
+            }
+            lo
+        }
+        .min(EXCEL.row);
         Corner { at: Pos::new(row, col), dx: (x - self.x(col)).max(0.0).round(), dy: (y - self.y(row)).max(0.0).round() }
     }
 
@@ -283,19 +308,6 @@ impl What {
             Self::Pie => "Pie chart",
             Self::Doughnut => "Doughnut chart",
             Self::Scatter => "Scatter chart",
-        }
-    }
-
-    /// Имя для команды помощника.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Column => "column",
-            Self::Bar => "bar",
-            Self::Line => "line",
-            Self::Area => "area",
-            Self::Pie => "pie",
-            Self::Doughnut => "doughnut",
-            Self::Scatter => "scatter",
         }
     }
 }
@@ -514,8 +526,6 @@ pub enum Look {
 impl Look {
     pub fn show(&self, v: f64) -> String {
         match self {
-            Self::Cell(Format::Date) => format::number(v - EPOCH, Format::Date),
-            // У целых сумм копейки на оси лишние, а у дробных остаются.
             Self::Cell(f) => format::number(v, *f),
             Self::Code(c) => code::show(c, v),
         }
@@ -523,7 +533,7 @@ impl Look {
 
     pub fn dated(&self) -> bool {
         match self {
-            Self::Cell(f) => *f == Format::Date,
+            Self::Cell(f) => f.has_date(),
             Self::Code(c) => code::dated(c),
         }
     }
@@ -611,7 +621,7 @@ impl Reader<'_> {
                 }
                 let look = page.style(p).format;
                 let n = match page.value(p) {
-                    Value::Num(n) => Some(if look == Format::Date { n + EPOCH } else { n }),
+                    Value::Num(n) => Some(n),
                     Value::Empty => None,
                     _ => {
                         out.numeric = false;
@@ -654,11 +664,15 @@ impl Reader<'_> {
     fn read(&mut self, s: &Source, words: bool) -> Rc<Read> {
         let Some(f) = &s.f else { return Rc::new(Self::cached(s)) };
         let key = (f.clone(), words, s.code.clone());
-        if let Some(r) = self.seen.0.get(&key) { return r.clone(); }
+        if let Some(r) = self.seen.0.get(&key) {
+            return r.clone();
+        }
         // Кеш файла индивидуален: у двух внешних ссылок с одинаковым текстом бывают разные точки.
         let Some(live) = self.live(s, words) else { return Rc::new(Self::cached(s)) };
         let read = Rc::new(live);
-        if self.seen.0.len() >= 256 { self.seen.0.clear(); }
+        if self.seen.0.len() >= 256 {
+            self.seen.0.clear();
+        }
         self.seen.0.insert(key, read.clone());
         read
     }
@@ -676,7 +690,7 @@ impl Reader<'_> {
 impl Data {
     /// Читает данные диаграммы из книги, а чего в ней нет, берёт из файла.
     pub fn of(chart: &Chart, sheet: &Sheet) -> Self {
-        Self::shared(chart,sheet,&mut Reads::default())
+        Self::shared(chart, sheet, &mut Reads::default())
     }
 
     pub(crate) fn shared(chart: &Chart, sheet: &Sheet, seen: &mut Reads) -> Self {
@@ -709,31 +723,6 @@ impl Data {
         let axes = spec.axes.iter().map(|a| a.title.as_ref().and_then(|t| r.words(t))).collect();
         Self { title, plots, axes }
     }
-}
-
-/// Убирает из XML кеш ссылок, которые читаются из книги: он повторяет ячейки и только занимает место.
-/// `known` решает, есть ли такая ссылка здесь.
-pub fn lean(xml: &str, known: &dyn Fn(&str) -> bool, replace: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
-    fn walk(n: &Node, known: &dyn Fn(&str) -> bool, replace: &dyn Fn(&str) -> Option<String>, e: &mut Splices) {
-        if n.name.ends_with("Ref")
-            && let Some(f) = n.child("f")
-        {
-            let old = f.text();
-            let new = replace(&old);
-            if let Some(new) = &new {
-                e.replace(f.inner.clone(), esc(new));
-            }
-            if known(new.as_deref().unwrap_or(&old)) {
-                let caches = n.nodes().filter(|c| c.name.ends_with("Cache"));
-                caches.flat_map(|c| c.nodes()).filter(|c| matches!(c.name.as_str(), "pt" | "lvl" | "ptCount")).for_each(|c| e.replace(c.range.clone(), ""));
-            }
-            return;
-        }
-        n.nodes().for_each(|c| walk(c, known, replace, e));
-    }
-    let mut e = Splices::default();
-    walk(&parse(xml)?, known, replace, &mut e);
-    e.apply(xml)
 }
 
 /// Готовит XML к жизни без своей книги: цвета темы становятся обычными, связи с другими частями уходят.
@@ -798,7 +787,7 @@ pub fn from_range(page: &Page, r: Range, what: What) -> Option<Spec> {
     let rows: Vec<usize> = (r.lo.row..=r.hi.row).filter(|i| (r.lo.col..=r.hi.col).any(|c| full(Pos::new(*i, c)))).collect();
     let cols: Vec<usize> = (r.lo.col..=r.hi.col).filter(|i| (r.lo.row..=r.hi.row).any(|c| full(Pos::new(c, *i)))).collect();
     let r = Range::new(Pos::new(*rows.first()?, *cols.first()?), Pos::new(*rows.last()?, *cols.last()?));
-    let num = |p: Pos| matches!(page.value(p), Value::Num(_)) && page.style(p).format != Format::Date;
+    let num = |p: Pos| matches!(page.value(p), Value::Num(_)) && !page.style(p).format.has_date();
     let (height, width) = (r.hi.row - r.lo.row + 1, r.hi.col - r.lo.col + 1);
     // Шапка это строка без чисел над числами. У таблицы по годам она из чисел, но угол над подписями пуст.
     let corner = !full(r.lo) && height > 1 && width > 1;
@@ -814,10 +803,18 @@ pub fn from_range(page: &Page, r: Range, what: What) -> Option<Spec> {
     let line = |i: usize| {
         let (vals, name, cats) = if tall {
             let c = body.lo.col + i;
-            (Range::new(Pos::new(top, c), Pos::new(r.hi.row, c)), head.then(|| Pos::new(r.lo.row, c)), labels.then(|| Range::new(Pos::new(top, r.lo.col), Pos::new(r.hi.row, r.lo.col))))
+            (
+                Range::new(Pos::new(top, c), Pos::new(r.hi.row, c)),
+                head.then(|| Pos::new(r.lo.row, c)),
+                labels.then(|| Range::new(Pos::new(top, r.lo.col), Pos::new(r.hi.row, r.lo.col))),
+            )
         } else {
             let row = body.lo.row + i;
-            (Range::new(Pos::new(row, left), Pos::new(row, r.hi.col)), labels.then(|| Pos::new(row, r.lo.col)), head.then(|| Range::new(Pos::new(r.lo.row, left), Pos::new(r.lo.row, r.hi.col))))
+            (
+                Range::new(Pos::new(row, left), Pos::new(row, r.hi.col)),
+                labels.then(|| Pos::new(row, r.lo.col)),
+                head.then(|| Range::new(Pos::new(r.lo.row, left), Pos::new(r.lo.row, r.hi.col))),
+            )
         };
         vals.cells().any(num).then(|| Series {
             idx: i,
@@ -838,14 +835,17 @@ pub fn from_range(page: &Page, r: Range, what: What) -> Option<Spec> {
     series.iter_mut().enumerate().for_each(|(i, s)| s.idx = i);
     let single = series.len() == 1;
     let title = series.first().filter(|s| single && !s.name.is_empty()).map(|s| Caption { words: Words::Cell(s.name.clone()), color: None });
-    let mut plot = Plot { series, ..Plot::new(match what {
-        What::Column | What::Bar => Kind::Bar,
-        What::Line => Kind::Line,
-        What::Area => Kind::Area,
-        What::Pie => Kind::Pie,
-        What::Doughnut => Kind::Doughnut,
-        What::Scatter => Kind::Scatter,
-    }) };
+    let mut plot = Plot {
+        series,
+        ..Plot::new(match what {
+            What::Column | What::Bar => Kind::Bar,
+            What::Line => Kind::Line,
+            What::Area => Kind::Area,
+            What::Pie => Kind::Pie,
+            What::Doughnut => Kind::Doughnut,
+            What::Scatter => Kind::Scatter,
+        })
+    };
     if plot.series.is_empty() {
         return None;
     }
@@ -863,7 +863,12 @@ pub fn from_range(page: &Page, r: Range, what: What) -> Option<Spec> {
         let cat = if scatter { Scale::Value } else { Scale::Category };
         // Полосы Excel кладёт снизу вверх, а таблицу читают сверху вниз.
         axes.push(Axis { reversed: plot.flat, ..Axis::new(1, cat, first, 2) });
-        axes.push(Axis { grid: true, on_ticks: what == What::Area, crosses: if plot.flat { spec::Cross::Max } else { spec::Cross::Auto }, ..Axis::new(2, Scale::Value, second, 1) });
+        axes.push(Axis {
+            grid: true,
+            on_ticks: what == What::Area,
+            crosses: if plot.flat { spec::Cross::Max } else { spec::Cross::Auto },
+            ..Axis::new(2, Scale::Value, second, 1)
+        });
     }
     let legend = (round || !single).then(|| Legend { side: if round { Side::Right } else { Side::Bottom }, hidden: Vec::new() });
     Some(Spec { title, plots: vec![plot], axes, legend, ..Spec::default() })
@@ -876,7 +881,16 @@ mod tests;
 /// Обновляет кеш для программ, которые не пересчитывают диаграммы сами. У непонятных ссылок
 /// оставляем исходные точки и формулу: в имени может быть адрес внешней книги.
 pub(crate) fn filled(xml: &str, sheet: &Sheet, rename: &dyn Fn(&str) -> String) -> Result<String, String> {
-    use std::fmt::Write as _;
+    caches(xml, sheet, Some(rename), None)
+}
+
+/// Для правки исходного файла читаем ссылки из него самого. У прежней книги уже сдвинуты
+/// ячейки, поэтому после вставки или удаления нужно сверять точки даже при тех же значениях.
+pub(crate) fn refreshed(xml: &str, sheet: &Sheet, was: &Sheet) -> Result<String, String> {
+    caches(xml, sheet, None, Some(was))
+}
+
+fn caches(xml: &str, sheet: &Sheet, rename: Option<&dyn Fn(&str) -> String>, was: Option<&Sheet>) -> Result<String, String> {
     let reader = Reader { sheet, seen: &mut Reads::default() };
     let mut e = Splices::default();
     let root = parse(xml)?;
@@ -890,28 +904,67 @@ pub(crate) fn filled(xml: &str, sheet: &Sheet, rename: &dyn Fn(&str) -> String) 
         };
         let Some(f) = n.child("f") else { continue };
         let numeric = kind == "numCache";
-        let Some(data) = reader.live(&Source::of(f.text()), !numeric) else { continue };
-        e.replace(f.inner.clone(), esc(&rename(&f.text())));
+        let source = Source::of(f.text());
+        let Some(data) = reader.live(&source, !numeric) else { continue };
+        if let Some(was) = was {
+            let moved = areas(&f.text()).is_some_and(|parts| parts.iter().any(|(name, _)| reader.page(name).is_some_and(|p| !p.ops().is_empty())));
+            let old = Reader { sheet: was, seen: &mut Reads::default() };
+            if !moved && old.live(&source, !numeric).is_some_and(|prev| if numeric { prev.nums == data.nums } else { prev.texts == data.texts }) {
+                continue;
+            }
+        }
+        if let Some(rename) = rename {
+            e.replace(f.inner.clone(), esc(&rename(&f.text())));
+        }
         let head = &xml[n.range.start + 1..n.inner.start];
         let prefix = head.split(&n.name).next().unwrap_or_default();
-        let mut cache = format!("<{prefix}{kind}>");
-        if numeric && let Some(code) = n.find(&[kind, "formatCode"]) {
-            cache += &xml[code.range.clone()];
+        let value = |i: usize| {
+            if numeric { data.nums[i].map(|v| v.to_string()) } else { Some(esc(&data.texts[i])) }
+        };
+        let count = data.nums.len();
+        let points = |range: std::ops::Range<usize>| {
+            range.filter_map(|i| Some(format!(r#"<{prefix}pt idx="{i}"><{prefix}v>{}</{prefix}v></{prefix}pt>"#, value(i)?))).collect::<String>()
+        };
+        let size = format!(r#"<{prefix}ptCount val="{count}"/>"#);
+        let Some(cache) = n.child(kind) else {
+            e.insert(f.range.end, format!("<{prefix}{kind}>{size}{}</{prefix}{kind}>", points(0..count)));
+            continue;
+        };
+        if cache.inner.start == cache.range.end {
+            shelf::ooxml::append(xml, cache, &(size + &points(0..count)), &mut e);
+            continue;
         }
-        let _ = write!(cache, r#"<{prefix}ptCount val="{}"/>"#, data.nums.len());
-        for (i, num) in data.nums.iter().enumerate() {
-            let text = if numeric {
-                let Some(num) = num else { continue };
-                num.to_string()
-            } else {
-                esc(&data.texts[i])
+        // Оставляем на месте formatCode, расширения и оформление отдельных точек.
+        let end = cache.child("extLst").map_or(cache.inner.end, |n| n.range.start);
+        if let Some(pt) = cache.child("ptCount") {
+            if pt.attr_as::<usize>("val") != Some(count) {
+                let tag = pt.range.start..pt.inner.start;
+                e.replace(tag.clone(), retag(&xml[tag], &[("val", Some(&count.to_string()))]));
+            }
+        } else {
+            e.insert(cache.child("pt").map_or(end, |p| p.range.start), size);
+        }
+        // Встречаются кеши с пропусками и точки не по порядку. Индекс, а не позиция
+        // в XML, определяет, к какой ячейке относится точка.
+        let mut seen = vec![false; count];
+        for pt in cache.all("pt") {
+            let Some(i) = pt.attr_as::<usize>("idx") else { continue };
+            let Some(text) = (i < count).then(|| value(i)).flatten() else {
+                e.replace(pt.range.clone(), "");
+                continue;
             };
-            let _ = write!(cache, r#"<{prefix}pt idx="{i}"><{prefix}v>{text}</{prefix}v></{prefix}pt>"#);
+            seen[i] = true;
+            let tag = format!("<{prefix}v>{text}</{prefix}v>");
+            match pt.child("v") {
+                None => shelf::ooxml::append(xml, pt, &tag, &mut e),
+                Some(v) if v.inner.start == v.range.end => e.replace(v.range.clone(), tag),
+                Some(v) if xml[v.inner.clone()] != text => e.replace(v.inner.clone(), text),
+                _ => {}
+            }
         }
-        let _ = write!(cache, "</{prefix}{kind}>");
-        match n.child(kind) {
-            Some(old) => e.replace(old.range.clone(), cache),
-            None => e.insert(f.range.end, cache),
+        let more: String = (0..count).filter(|i| !seen[*i]).map(|i| points(i..i + 1)).collect();
+        if !more.is_empty() {
+            e.insert(end, more);
         }
     }
     e.apply(xml)

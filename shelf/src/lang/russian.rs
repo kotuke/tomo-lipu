@@ -401,7 +401,6 @@ pub static WORDS: &[(&str, &str)] = &[
     ("The Numbers file can’t be read: {}", "Не удалось прочитать файл Numbers: {}"),
     ("The file isn’t a Numbers spreadsheet.", "Это не таблица Numbers."),
     ("There are no tables to open in this file.", "В этом файле нет ни одной таблицы."),
-    ("chart isn’t shown here.", "Здесь не видны диаграммы"),
     (
         "Sheets of a Numbers file can only be added, renamed, moved or removed in Numbers.",
         "Добавлять, переименовывать, переставлять и удалять листы файла Numbers можно только в самом Numbers.",
@@ -677,7 +676,6 @@ pub static WORDS: &[(&str, &str)] = &[
     ("The file isn’t readable text.", "Это не текстовый файл."),
     ("The file isn’t Unicode, so its text was read as {}. Check that it looks right.", "Файл не в Unicode, текст прочитан как {}. Проверьте, всё ли правильно."),
     ("Only columns A–ZZ and the first 10,000 rows are shown. The rest stays in Google.", "Показаны столбцы A–ZZ и первые 10 000 строк. Остальное остаётся в Google."),
-    ("Charts aren’t shown here. They stay in Google.", "Диаграммы здесь не показаны. Они остаются в Google."),
     ("This cell belongs to a pivot table.", "Эта ячейка входит в сводную таблицу."),
     ("Headers and totals of an Excel table can only be changed in Excel.", "Заголовки и итоги таблицы Excel можно менять только в Excel."),
     ("This cell belongs to an array formula, which can only be changed in Excel.", "Эта ячейка входит в формулу массива, её можно менять только в Excel."),

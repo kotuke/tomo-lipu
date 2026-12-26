@@ -130,6 +130,18 @@ rows. The file stores hidden rows, not a live rule. **Show All Rows** also revea
 hidden before filtering. Copy and the selection totals skip hidden rows; `SUM` still
 counts them.
 
+Select a range and choose **Insert Chart** (under **More** in a narrow window).
+Column, bar, line, area, pie, doughnut and scatter charts use the first row or
+column for labels. Hover over a point to see its value. Drag a chart to move it,
+drag a corner to resize it, or press Delete to remove it. Undo works for all three.
+
+Embedded Excel charts follow edits to their source cells, even on another sheet.
+Leko also reads stacked charts, bubble and radar charts and combinations with two
+axes. If a reference can't be read, Leko uses the values saved in the chart.
+Unsupported kinds keep their place as labeled frames. Grouped charts are read-only.
+Google Sheets supports viewing and moving embedded basic and pie charts, and
+Numbers charts are shown read-only, alongside their source table when known.
+
 Right-click a cell, a row number or a column letter to add or delete rows and
 columns, or press `⌥` with an arrow to add one on that side. Formulas on every sheet
 follow. Merged cells, charts and conditional formatting in the file move along.

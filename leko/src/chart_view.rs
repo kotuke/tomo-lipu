@@ -11,7 +11,7 @@ use shelf::{Notice, tr};
 
 use crate::charts::scene::{self, Lean, Scene, Tip};
 use crate::charts::spec::{Paint, Spec};
-use crate::charts::{Cells, Chart, Data, Reads, LEAST, Place, USUAL, What, from_range, key_of};
+use crate::charts::{Cells, Chart, Data, LEAST, Place, Reads, USUAL, What, from_range, key_of};
 use crate::sheet::PageId;
 use crate::state::{Desk, GRID, GUTTER, HEADER, Host, ROW, Sight};
 use crate::view::accent;
@@ -64,7 +64,9 @@ impl Graphs {
             Some(r) if r.from == from => r.data.clone(),
             _ => {
                 let mut sources = self.sources.borrow_mut();
-                if sources.0 != from { *sources = (from, Reads::default()); }
+                if sources.0 != from {
+                    *sources = (from, Reads::default());
+                }
                 let new = Data::shared(c, s.sheet(), &mut sources.1);
                 // Правка в стороне от диаграммы её данных не меняет, и рисунок годится прежний.
                 old.filter(|r| *r.data == new).map_or_else(|| Rc::new(new), |r| r.data.clone())
@@ -120,7 +122,9 @@ impl Desk<'_> {
 
     pub fn drop_chart(&mut self) {
         let Some(key) = self.graphs.picked.take() else { return };
-        if self.sheet().charts().iter().any(|c| c.key == key && (c.fixed || key.starts_with("google:"))) { return; }
+        if self.sheet().charts().iter().any(|c| c.key == key && (c.fixed || key.starts_with("google:"))) {
+            return;
+        }
         self.graphs.leave();
         let left: Vec<Chart> = self.sheet().charts().iter().filter(|c| c.key != key).cloned().collect();
         self.sheet_mut().set_charts(left);
@@ -229,7 +233,9 @@ impl Desk<'_> {
         let Some(xml) = from_range(page, self.sheet().used(self.selection()), what).and_then(|s| s.xml()) else { return false };
         let key = key_of(self.sheet().chart_id());
         let accents = self.book.accents;
-        let Ok(mut chart) = Chart::new(key.clone(), xml, accents, Place::new(self.room(), Cells::screen(page, &self.sight().geo()))) else { return false };
+        let Ok(mut chart) = Chart::new(key.clone(), xml, accents, Place::new(self.room(), Cells::screen(page, &self.sight().geo()))) else {
+            return false;
+        };
         chart.name = tr!("Chart {}", page.charts.len() + 1);
         let charts: Vec<Chart> = page.charts.iter().cloned().chain([chart]).collect();
         self.sheet_mut().set_charts(charts);
@@ -259,7 +265,9 @@ pub fn insert<H: Host>(s: &mut H, what: What, tx: &mut Tx) {
 /// Меню правой кнопки.
 fn chart_menu<H: Host>(s: &mut H, key: &str, at: PointerPress, tx: &mut Tx) {
     s.desk().pick(key, tx);
-    if s.sight().sheet().charts().iter().any(|c| c.key == key && (c.fixed || key.starts_with("google:"))) { return; }
+    if s.sight().sheet().charts().iter().any(|c| c.key == key && (c.fixed || key.starts_with("google:"))) {
+        return;
+    }
     let menu = PopupMenu::new().item(PopupItem::new("remove", tr!("Delete Chart")));
     tx.popup_menu(menu, at, |s: &mut H, picked, _| {
         if picked.is_some() {
@@ -271,7 +279,9 @@ fn chart_menu<H: Host>(s: &mut H, key: &str, at: PointerPress, tx: &mut Tx) {
 /// Слой над ячейками. Дальние диаграммы не строятся.
 pub fn layer<H: Host>(s: Sight) -> Vec<El> {
     let page = &s.sheet().pages()[s.sheet().here()];
-    if page.charts.is_empty() { return Vec::new(); }
+    if page.charts.is_empty() {
+        return Vec::new();
+    }
     let geo = s.geo();
     let area = s.graphs.area.unwrap_or([0.0, 0.0, 2600.0, 1800.0]);
     let mut out = Vec::new();
@@ -330,8 +340,10 @@ fn chart<H: Host>(s: Sight, c: &Chart, [x, y, w, h]: [f32; 4], picked: bool) -> 
     let mut inside = el().absolute(-1.0, -1.0).size(w, h).clip_rounded(6.0).a11y_hidden();
     let empty = scene.marks.is_empty() && scene.slices.is_empty();
     if spec.other.is_some() || empty {
-        let note = if spec.other.is_some() { tr!("This kind of chart can’t be shown here yet. The file still has it.") } else { tr!("No data to show") };
-        let line = |t: String, size: f32, weight: f32, color: Color| text(t).font(font(size, weight)).color(color).align(Align::Center).wrap().w_full();
+        let note =
+            if spec.other.is_some() { tr!("This kind of chart can’t be shown here yet. The file still has it.") } else { tr!("No data to show") };
+        let line =
+            |t: String, size: f32, weight: f32, color: Color| text(t).font(font(size, weight)).color(color).align(Align::Center).wrap().w_full();
         let name = if spec.other.is_some() { Some(line(kind.to_owned(), 13.0, 600.0, ink())) } else { None };
         let head = data.title.clone().filter(|_| spec.other.is_some()).map(|t| line(t, 13.0, 600.0, ink()));
         inside = inside.child(col().size(w, h).px(18.0).gap(4.0).center().children(head.or(name)).child(line(note.to_owned(), 12.0, 400.0, muted())));
@@ -385,7 +397,9 @@ fn words(l: &scene::Label) -> El {
 
 /// Подсказка: подпись точки, ряд и значение.
 fn bubble(tip: &Tip, w: f32, h: f32) -> El {
-    let wide = scene::width(&tip.title, 11.0, 400.0).max(scene::width(&tip.name, 12.0, 400.0) + scene::width(&tip.value, 12.0, 600.0) + 24.0).min(320.0) + 22.0;
+    let wide =
+        scene::width(&tip.title, 11.0, 400.0).max(scene::width(&tip.name, 12.0, 400.0) + scene::width(&tip.value, 12.0, 600.0) + 24.0).min(320.0)
+            + 22.0;
     let high = if tip.title.is_empty() { 30.0 } else { 46.0 };
     let [x, y] = tip.at;
     let left = (x - wide / 2.0).clamp(4.0_f32.min(w - wide - 4.0), (w - wide - 4.0).max(4.0));

@@ -2,7 +2,7 @@
 
 use shelf::lang::is_russian;
 
-use crate::format::{self, Format, civil_from_days};
+use crate::format::{self, Format, civil};
 
 const MONTHS_RU: [&str; 12] = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 const FULL: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -64,7 +64,9 @@ fn sections(code: &str) -> Vec<Section> {
                 let mut run = String::from(c);
                 // Буквы собираем по одной и той же, а цифры со своими точками и запятыми вместе.
                 if c.is_ascii_alphabetic() {
-                    while let Some(n) = chars.next_if(|n| n.eq_ignore_ascii_case(&c) || "gG".contains(c) && n.is_ascii_alphabetic() || "aA".contains(c) && "mMpP/".contains(*n)) {
+                    while let Some(n) = chars.next_if(|n| {
+                        n.eq_ignore_ascii_case(&c) || "gG".contains(c) && n.is_ascii_alphabetic() || "aA".contains(c) && "mMpP/".contains(*n)
+                    }) {
                         run.push(n);
                     }
                     if "eE".contains(c) {
@@ -181,7 +183,13 @@ pub fn show(code: &str, v: f64) -> String {
                     Some(e) => {
                         let power = if n == 0.0 { 0 } else { n.log10().floor() as i32 };
                         out += &digits(n / 10_f64.powi(power), whole.max(1), least, most, false);
-                        let sign = if power < 0 { "-" } else if e.contains('+') { "+" } else { "" };
+                        let sign = if power < 0 {
+                            "-"
+                        } else if e.contains('+') {
+                            "+"
+                        } else {
+                            ""
+                        };
                         let wide = e.matches('0').count();
                         out += &format!("E{sign}{:0wide$}", power.abs());
                     }
@@ -201,7 +209,7 @@ fn date(pieces: &[Piece], v: f64) -> String {
     let ru = is_russian();
     let total = (v * 86_400.0).round();
     let (day, secs) = ((total / 86_400.0).floor(), total.rem_euclid(86_400.0) as u64);
-    let (y, m, d) = civil_from_days(day as i64 - if day < 61.0 { 25_568 } else { 25_569 });
+    let Some((y, m, d)) = civil(day) else { return format::number(v, Format::General) };
     let week = (day as i64 - 2).rem_euclid(7) as usize;
     let month = (m - 1).clamp(0, 11) as usize;
     let half = pieces.iter().any(|p| matches!(p, Piece::Sign(s) if s.starts_with(['a', 'A'])));

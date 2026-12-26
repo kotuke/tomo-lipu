@@ -400,7 +400,13 @@ pub fn hsl(rgb: u32) -> [f32; 3] {
         return [0.0, 0.0, l];
     }
     let s = d / (1.0 - (2.0 * l - 1.0).abs());
-    let h = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    let h = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
     [h / 6.0, s, l]
 }
 
@@ -428,9 +434,8 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 
 /// Цвет темы по имени. Порядок цветов как в книге: светлый и тёмный переставлены парами.
 pub fn theme_color(name: &str, theme: &[u32]) -> Option<u32> {
-    const OFFICE: [u32; 12] = [
-        0xFFFFFF, 0x000000, 0xE7E6E6, 0x44546A, ACCENTS[0], ACCENTS[1], ACCENTS[2], ACCENTS[3], ACCENTS[4], ACCENTS[5], 0x0563C1, 0x954F72,
-    ];
+    const OFFICE: [u32; 12] =
+        [0xFFFFFF, 0x000000, 0xE7E6E6, 0x44546A, ACCENTS[0], ACCENTS[1], ACCENTS[2], ACCENTS[3], ACCENTS[4], ACCENTS[5], 0x0563C1, 0x954F72];
     let i = match name {
         "bg1" | "lt1" => 0,
         "tx1" | "dk1" => 1,
@@ -521,14 +526,16 @@ fn look(n: &Node, theme: &[u32]) -> Look {
 
 /// Весь текст надписи: абзацы с новой строки, куски абзаца подряд.
 fn rich(n: &Node) -> String {
-    let line = |p: &Node| p.nodes().filter(|r| matches!(r.name.as_str(), "r" | "fld")).filter_map(|r| r.child("t")).map(Node::text).collect::<String>();
+    let line =
+        |p: &Node| p.nodes().filter(|r| matches!(r.name.as_str(), "r" | "fld")).filter_map(|r| r.child("t")).map(Node::text).collect::<String>();
     n.all("p").map(line).collect::<Vec<_>>().join("\n").trim().to_owned()
 }
 
 /// Цвет текста, если он задан.
 fn ink(n: &Node, theme: &[u32]) -> Option<u32> {
     fn find(n: &Node) -> Option<&Node> {
-        n.nodes().find_map(|c| if matches!(c.name.as_str(), "defRPr" | "rPr") && c.child("solidFill").is_some() { c.child("solidFill") } else { find(c) })
+        n.nodes()
+            .find_map(|c| if matches!(c.name.as_str(), "defRPr" | "rPr") && c.child("solidFill").is_some() { c.child("solidFill") } else { find(c) })
     }
     color(find(n)?, theme).map(|(c, _)| c)
 }
@@ -541,7 +548,7 @@ fn points(cache: &Node, text: bool) -> Vec<Option<Datum>> {
         if out.len() <= i {
             out.resize(i + 1, None);
         }
-        out[i] = if text { Some(Datum::Text(v)) } else { v.trim().parse().ok().map(Datum::Num) };
+        out[i] = if text { Some(Datum::Text(v)) } else { v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(Datum::Num) };
     }
     if !out.is_empty() && out.len() < count {
         out.resize(count, None);
@@ -645,11 +652,15 @@ fn trend(n: &Node, theme: &[u32]) -> Option<(Trend, Look)> {
 
 fn series(n: &Node, at: usize, theme: &[u32]) -> Series {
     let point = |p: &Node| {
-        let look = PointLook { look: look(p, theme), marker: p.child("marker").map(|m| marker(m, theme)), burst: num(p, "explosion").unwrap_or(0.0) as f32 / 100.0 };
+        let look = PointLook {
+            look: look(p, theme),
+            marker: p.child("marker").map(|m| marker(m, theme)),
+            burst: num(p, "explosion").unwrap_or(0.0) as f32 / 100.0,
+        };
         Some((num(p, "idx")? as usize, look))
     };
     Series {
-        idx: num(n, "idx").map_or(at, |i| i as usize),
+        idx: num(n, "idx").map_or(at, |i| i as u32 as usize),
         name: source(n.child("tx")),
         cats: source(n.child("cat").or(n.child("xVal"))),
         vals: source(n.child("val").or(n.child("yVal"))),
@@ -866,7 +877,11 @@ impl Source {
         let kind = if text { "str" } else { "num" };
         let inside = match &self.f {
             Some(f) => {
-                let cache = if self.cache.is_empty() { String::new() } else { format!("<c:{kind}Cache>{}</c:{kind}Cache>", cached(&self.cache, self.code.as_deref())) };
+                let cache = if self.cache.is_empty() {
+                    String::new()
+                } else {
+                    format!("<c:{kind}Cache>{}</c:{kind}Cache>", cached(&self.cache, self.code.as_deref()))
+                };
                 format!("<c:{kind}Ref><c:f>{}</c:f>{cache}</c:{kind}Ref>", esc(f))
             }
             None if tag == "tx" => match self.cache.first() {
@@ -895,7 +910,9 @@ fn look_xml(l: &Look) -> String {
     let fill = |p: Paint| match p {
         Paint::Auto => String::new(),
         Paint::None => "<a:noFill/>".into(),
-        Paint::Solid(c, a) if a < 1.0 => format!(r#"<a:solidFill><a:srgbClr val="{c:06X}"><a:alpha val="{}"/></a:srgbClr></a:solidFill>"#, (a * 100_000.0) as u32),
+        Paint::Solid(c, a) if a < 1.0 => {
+            format!(r#"<a:solidFill><a:srgbClr val="{c:06X}"><a:alpha val="{}"/></a:srgbClr></a:solidFill>"#, (a * 100_000.0) as u32)
+        }
         Paint::Solid(c, _) => format!(r#"<a:solidFill><a:srgbClr val="{c:06X}"/></a:solidFill>"#),
     };
     if *l == Look::default() {
@@ -1024,7 +1041,8 @@ impl Spec {
             }
             axes += &a.title.as_ref().map_or(String::new(), title_xml);
             let _ = write!(axes, r#"<c:numFmt formatCode="{}" sourceLinked="{}"/>"#, esc(a.code.as_deref().unwrap_or("General")), u8::from(a.linked));
-            let _ = write!(axes, r#"<c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/><c:crossAx val="{}"/>"#, a.cross);
+            let _ =
+                write!(axes, r#"<c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="low"/><c:crossAx val="{}"/>"#, a.cross);
             axes += if a.crosses == Cross::Max { r#"<c:crosses val="max"/>"# } else { r#"<c:crosses val="autoZero"/>"# };
             if a.scale == Scale::Value {
                 axes += if a.on_ticks { r#"<c:crossBetween val="midCat"/>"# } else { r#"<c:crossBetween val="between"/>"# };
@@ -1033,7 +1051,10 @@ impl Spec {
             }
             let _ = write!(axes, "</c:{name}>");
         }
-        let legend = self.legend.as_ref().map_or(String::new(), |l| format!(r#"<c:legend><c:legendPos val="{}"/><c:overlay val="0"/></c:legend>"#, side(l.side)));
+        let legend = self
+            .legend
+            .as_ref()
+            .map_or(String::new(), |l| format!(r#"<c:legend><c:legendPos val="{}"/><c:overlay val="0"/></c:legend>"#, side(l.side)));
         let title = self.title.as_ref().map_or(String::new(), title_xml);
         Some(format!(
             concat!(

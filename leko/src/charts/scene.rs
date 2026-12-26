@@ -1,7 +1,6 @@
 //! Раскладка диаграммы: из описания, данных и размера получаются фигуры и надписи.
 //!
-//! Деления осей считаются так же, как в Excel, поэтому столбцы здесь той же высоты, что и там. Длинные
-//! ряды прореживаются до ширины графика: лишние точки не видны, а рисовать их дорого.
+//! Длинные ряды прореживаются до ширины графика: лишние точки не видны, а рисовать их дорого.
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -11,7 +10,7 @@ use shelf::ui::font;
 
 use super::spec::{self, Axis, Blanks, Cross, Kind, Labels, Marker, Paint, Plot, Scale, Series, Shown, Side, Sign, Spec, Stack, Ticks, Trend};
 use super::{Data, Line, Look, Read, code};
-use crate::format::{Format, civil_from_days, days_from_civil};
+use crate::format::{Format, serial_of};
 
 const INK: u32 = 0x1D1D1F;
 const MUTED: u32 = 0x6E6E73;
@@ -159,7 +158,7 @@ impl Painter<'_> {
         match own.filter(|f| *f != Paint::Auto).unwrap_or(s.look.fill) {
             Paint::Solid(c, a) => Some((c, a)),
             Paint::None => None,
-            Paint::Auto if self.varies(p) => Some((self.auto(point, points), 1.0)),
+            Paint::Auto if point != usize::MAX && self.varies(p) => Some((self.auto(point, points), 1.0)),
             Paint::Auto => Some((self.auto(s.idx, self.count), 1.0)),
         }
     }
@@ -211,7 +210,16 @@ struct Values {
 fn round_step(rough: f64) -> f64 {
     let power = 10_f64.powf(rough.log10().floor());
     let m = rough / power;
-    power * if m <= 1.0 + 1e-9 { 1.0 } else if m <= 2.0 + 1e-9 { 2.0 } else if m <= 5.0 + 1e-9 { 5.0 } else { 10.0 }
+    power
+        * if m <= 1.0 + 1e-9 {
+            1.0
+        } else if m <= 2.0 + 1e-9 {
+            2.0
+        } else if m <= 5.0 + 1e-9 {
+            5.0
+        } else {
+            10.0
+        }
 }
 
 impl Values {
@@ -248,6 +256,9 @@ impl Values {
         }
         if axis.max.is_none() && !percent {
             max = (max / step - 1e-9).ceil() * step;
+        }
+        if !min.is_finite() || !max.is_finite() || !step.is_finite() || max <= min || step <= 0.0 {
+            return base;
         }
         Self { min, max, step, ..base }
     }
@@ -366,8 +377,7 @@ impl Slots {
     }
 
     fn dated(axis: &Axis, cats: &Read, n: usize, between: bool, look: &Look) -> Self {
-        const EPOCH: f64 = 25_569.0;
-        let civil = |v: f64| civil_from_days((v - EPOCH).floor() as i64);
+        let civil = |v: f64| crate::format::civil(v).unwrap_or((1900, 1, 1));
         let mut sorted: Vec<f64> = cats.nums.iter().flatten().copied().collect();
         sorted.sort_by(f64::total_cmp);
         sorted.dedup();
@@ -390,13 +400,13 @@ impl Slots {
         let serial = |u: f64| {
             let u = u as i64;
             let days = if gap >= 365.0 {
-                days_from_civil(u, 1, 1)
+                serial_of(u, 1, 1)
             } else if gap >= 28.0 {
-                days_from_civil((u - 1).div_euclid(12), (u - 1).rem_euclid(12) + 1, 1)
+                serial_of((u - 1).div_euclid(12), (u - 1).rem_euclid(12) + 1, 1)
             } else {
                 return u as f64;
             };
-            days as f64 + EPOCH
+            days as f64
         };
         let count = last - first + 1.0;
         let step = (count / 400.0).ceil().max(1.0) as usize;
@@ -473,7 +483,7 @@ fn heap(p: &Plot, lines: &[Line], blanks: Blanks) -> Heap {
         v => v,
     };
     if p.stack == Stack::None {
-        let spans = lines.iter().map(|l| (0..n).map(|i| value(l,i).map(|v| (0.0,v))).collect()).collect();
+        let spans = lines.iter().map(|l| (0..n).map(|i| value(l, i).map(|v| (0.0, v))).collect()).collect();
         return Heap { spans };
     }
     let mut spans: Vec<Vec<Option<(f64, f64)>>> = vec![Vec::with_capacity(n); lines.len()];
@@ -542,7 +552,8 @@ fn dashes(points: &[[f32; 2]], on: f32, off: f32) -> Vec<Vec<[f32; 2]>> {
 /// Линия тренда: значения в заданных местах.
 fn trended(kind: Trend, points: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
     if let Trend::Average(n) = kind {
-        return Some(points.windows(n).map(|w| (w[n - 1].0, w.iter().map(|p| p.1).sum::<f64>() / n as f64)).collect()).filter(|v: &Vec<_>| !v.is_empty());
+        return Some(points.windows(n).map(|w| (w[n - 1].0, w.iter().map(|p| p.1).sum::<f64>() / n as f64)).collect())
+            .filter(|v: &Vec<_>| !v.is_empty());
     }
     let (lx, ly) = (matches!(kind, Trend::Log | Trend::Power), matches!(kind, Trend::Exp | Trend::Power));
     let fits = |p: &&(f64, f64)| (!lx || p.0 > 0.0) && (!ly || p.1 > 0.0);
@@ -614,7 +625,15 @@ pub fn build(spec: &Spec, data: &Data, accents: &[u32; 6], w: f32, h: f32) -> Sc
         let small = h < 170.0;
         let (size, line) = if small { (12.0, 16.0) } else { (14.0, 19.0) };
         let lines: f32 = t.lines().map(|l| (width(l, size, 600.0) / area[2]).ceil().max(1.0)).sum::<f32>().min(if small { 1.0 } else { 2.0 });
-        s.labels.push(Label { text: t.clone(), rect: [area[0], area[1] - 2.0, area[2], line * lines], size, weight: 600.0, color: Color::srgb(color), lean: Lean::Center, turn: 0.0 });
+        s.labels.push(Label {
+            text: t.clone(),
+            rect: [area[0], area[1] - 2.0, area[2], line * lines],
+            size,
+            weight: 600.0,
+            color: Color::srgb(color),
+            lean: Lean::Center,
+            turn: 0.0,
+        });
         let used = line * lines + 6.0;
         area = [area[0], area[1] + used, area[2], (area[3] - used).max(10.0)];
     }
@@ -639,7 +658,10 @@ fn legend(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: &mut
         if let Some((ser, l)) = first.filter(|_| painter.varies(p)) {
             let n = l.vals.nums.len().max(l.cats.texts.len());
             let name = |i: usize| l.cats.texts.get(i).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| (i + 1).to_string());
-            all.extend((0..n.min(200)).map(|i| (i, Entry { name: name(i).replace('\n', " "), color: painter.main(p, ser, i, n), sign: Sign::Square, line: false })));
+            all.extend(
+                (0..n.min(200))
+                    .map(|i| (i, Entry { name: name(i).replace('\n', " "), color: painter.main(p, ser, i, n), sign: Sign::Square, line: false })),
+            );
         } else {
             let base = all.len();
             let entry = |(i, (ser, l)): (usize, (&Series, &Line))| {
@@ -741,7 +763,11 @@ fn sign(p: &Plot, s: &Series, i: usize) -> Sign {
 
 fn token(s: &mut Scene, sign: Sign, [x, y]: [f32; 2], size: f32, c: Color, rim: Option<Color>) {
     let r = size / 2.0;
-    let poly = |points: Vec<[f32; 2]>| move |s: Shape| if let Some(rim) = rim { s.fill(points.clone(), c).stroke_with(points, true, 1.0, LineCap::Round, rim) } else { s.fill(points, c) };
+    let poly = |points: Vec<[f32; 2]>| {
+        move |s: Shape| {
+            if let Some(rim) = rim { s.fill(points.clone(), c).stroke_with(points, true, 1.0, LineCap::Round, rim) } else { s.fill(points, c) }
+        }
+    };
     let cross = |lines: Vec<[[f32; 2]; 2]>| move |s: Shape| lines.into_iter().fold(s, |s, [a, b]| s.segment(a, b, 1.5, LineCap::Round, c));
     match sign {
         Sign::None => {}
@@ -802,7 +828,14 @@ fn cartesian(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [
     let mut ready: Vec<Ready> = Vec::new();
     // Оси подписей у пар общие: места считаются по самому длинному ряду.
     let points = |p: &Plot| matches!(p.kind, Kind::Scatter | Kind::Bubble);
-    let n = pairs.iter().flat_map(|x| &x.plots).filter(|(_, p)| !points(p)).flat_map(|(i, _)| &data.plots[*i]).map(|l| l.vals.nums.len().max(l.cats.texts.len())).max().unwrap_or(0);
+    let n = pairs
+        .iter()
+        .flat_map(|x| &x.plots)
+        .filter(|(_, p)| !points(p))
+        .flat_map(|(i, _)| &data.plots[*i])
+        .map(|l| l.vals.nums.len().max(l.cats.texts.len()))
+        .max()
+        .unwrap_or(0);
     let bars = pairs.iter().flat_map(|x| &x.plots).any(|(_, p)| matches!(p.kind, Kind::Bar | Kind::Stock));
     for pair in &pairs {
         let heaps: Vec<Heap> = pair.plots.iter().map(|(i, p)| heap(p, &data.plots[*i], spec.blanks)).collect();
@@ -822,7 +855,8 @@ fn cartesian(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [
         });
         let across = scatter.then(|| {
             let lines = || pair.plots.iter().flat_map(|(i, _)| &data.plots[*i]);
-            let (mut lo, mut hi) = span(lines().flat_map(|l| (0..l.vals.nums.len()).filter(|i| l.vals.nums[*i].is_some()).filter_map(|i| abscissa(l, i))));
+            let (mut lo, mut hi) =
+                span(lines().flat_map(|l| (0..l.vals.nums.len()).filter(|i| l.vals.nums[*i].is_some()).filter_map(|i| abscissa(l, i))));
             if pair.plots.iter().any(|(_, p)| p.kind == Kind::Bubble) {
                 // Пузырям у края нужно место.
                 let room = (hi - lo) * 0.12;
@@ -841,8 +875,20 @@ fn cartesian(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [
     let mut edges: Vec<(Side, Side)> = Vec::new();
     for (i, r) in ready.iter().enumerate() {
         let at_end = |own: &Axis, other: &Axis| (own.crosses == Cross::Max) ^ other.reversed ^ (own.ticks == Ticks::High);
-        let mut val = if at_end(&r.pair.val, &r.pair.cat) { if flat { Side::Top } else { Side::Right } } else if flat { Side::Bottom } else { Side::Left };
-        let mut cat = if at_end(&r.pair.cat, &r.pair.val) && r.pair.cat.ticks != Ticks::Low { if flat { Side::Right } else { Side::Top } } else if flat { Side::Left } else { Side::Bottom };
+        let mut val = if at_end(&r.pair.val, &r.pair.cat) {
+            if flat { Side::Top } else { Side::Right }
+        } else if flat {
+            Side::Bottom
+        } else {
+            Side::Left
+        };
+        let mut cat = if at_end(&r.pair.cat, &r.pair.val) && r.pair.cat.ticks != Ticks::Low {
+            if flat { Side::Right } else { Side::Top }
+        } else if flat {
+            Side::Left
+        } else {
+            Side::Bottom
+        };
         if i > 0 {
             // Вторая ось стоит напротив первой.
             let other = |s: Side| match s {
@@ -964,7 +1010,8 @@ fn cartesian(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [
         Kind::Bubble => 2,
         _ => 3,
     };
-    let mut order: Vec<(u8, usize, usize)> = ready.iter().enumerate().flat_map(|(i, r)| r.pair.plots.iter().enumerate().map(move |(k, (_, p))| (rank(p.kind), i, k))).collect();
+    let mut order: Vec<(u8, usize, usize)> =
+        ready.iter().enumerate().flat_map(|(i, r)| r.pair.plots.iter().enumerate().map(move |(k, (_, p))| (rank(p.kind), i, k))).collect();
     order.sort();
     for (_, i, k) in &order {
         let r = &ready[*i];
@@ -1117,10 +1164,18 @@ fn slot_labels(s: &mut Scene, r: &Ready, slots: &Slots, tilt: &Tilt, field: &Fie
         for (place, t) in slots.ticks.iter().step_by(every.div_ceil(slots.stride).max(1)) {
             let at = field.point(slots.along(*place), 0.0)[1];
             let room = if side == Side::Right { 200.0 } else { x - 6.0 - PAD / 2.0 };
-            let need = if width(&t.replace('\n', " "), SMALL, 400.0) > room { (band / TEXT).floor().clamp(1.0, 3.0) } else { t.lines().count().clamp(1, 3) as f32 };
+            let need = if width(&t.replace('\n', " "), SMALL, 400.0) > room {
+                (band / TEXT).floor().clamp(1.0, 3.0)
+            } else {
+                t.lines().count().clamp(1, 3) as f32
+            };
             let need = need.min((band / TEXT).floor().max(1.0));
             let text = if need < 2.0 { t.replace('\n', " ") } else { t.clone() };
-            let rect = if side == Side::Right { [x + w + 6.0, at - TEXT * need / 2.0, room, TEXT * need] } else { [x - 6.0 - room, at - TEXT * need / 2.0, room, TEXT * need] };
+            let rect = if side == Side::Right {
+                [x + w + 6.0, at - TEXT * need / 2.0, room, TEXT * need]
+            } else {
+                [x - 6.0 - room, at - TEXT * need / 2.0, room, TEXT * need]
+            };
             s.put(text, rect, if side == Side::Right { Lean::Start } else { Lean::End }, muted);
         }
         return;
@@ -1141,7 +1196,12 @@ fn slot_labels(s: &mut Scene, r: &Ready, slots: &Slots, tilt: &Tilt, field: &Fie
                 let wide = own.min(room.max(20.0));
                 // Крайняя подпись не вылезает за рамку.
                 let left = (at - wide / 2.0).clamp(2.0, (x + w + PAD - wide).max(2.0));
-                s.put(t.clone(), [left, top(t.lines().count().min(2) as f32), wide, TEXT * t.lines().count().clamp(1, 2) as f32], Lean::Center, muted);
+                s.put(
+                    t.clone(),
+                    [left, top(t.lines().count().min(2) as f32), wide, TEXT * t.lines().count().clamp(1, 2) as f32],
+                    Lean::Center,
+                    muted,
+                );
             }
         }
         Tilt::Slant(length) => {
@@ -1232,7 +1292,8 @@ impl Drawing<'_> {
                 let fill = self.painter.fill(self.p, ser, i, n);
                 if let Some(c) = fill {
                     // Свободный конец чуть скруглён, у уложенных друг на друга углы прямые.
-                    let last = self.p.stack == Stack::None || self.heap.spans[k + 1..].iter().all(|s| s[i].is_none_or(|(x, y)| (y - x).abs() < 1e-12 || (y < x) != (b < a)));
+                    let last = self.p.stack == Stack::None
+                        || self.heap.spans[k + 1..].iter().all(|s| s[i].is_none_or(|(x, y)| (y - x).abs() < 1e-12 || (y < x) != (b < a)));
                     let round = if last { (r[2].min(r[3]) / 4.0).min(3.0) } else { 0.0 };
                     let up = (b >= a) != self.values.reversed;
                     let radii = match (self.field.flat, up) {
@@ -1243,14 +1304,22 @@ impl Drawing<'_> {
                     };
                     scene.draw(|s| s.rounded_rect_corners(r, radii, paint(c)));
                 }
-                if let Paint::Solid(c, a) = ser.points.get(&i).map_or(ser.look.line, |p| if p.look.line == Paint::Auto { ser.look.line } else { p.look.line }) {
+                if let Paint::Solid(c, a) =
+                    ser.points.get(&i).map_or(ser.look.line, |p| if p.look.line == Paint::Auto { ser.look.line } else { p.look.line })
+                {
                     let [x, y, w, h] = r;
                     let width = ser.look.width.unwrap_or(1.0).min(3.0);
-                    scene.draw(|s| s.stroke_with(vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]], true, width, LineCap::Butt, Color::srgb(c).alpha(a)));
+                    scene.draw(|s| {
+                        s.stroke_with(vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]], true, width, LineCap::Butt, Color::srgb(c).alpha(a))
+                    });
                 }
                 let mut hit = r;
                 // Нулевой столбик тоже можно найти.
-                if self.field.flat { hit[2] = hit[2].max(3.0) } else { hit[3] = hit[3].max(3.0) }
+                if self.field.flat {
+                    hit[2] = hit[2].max(3.0)
+                } else {
+                    hit[3] = hit[3].max(3.0)
+                }
                 scene.marks.push(self.mark(hit, false, k, i));
                 if self.labels(k).is_some() {
                     tags.push((k, i, r, b >= a, fill.map_or(0xFFFFFF, |c| c.0)));
@@ -1278,7 +1347,9 @@ impl Drawing<'_> {
             self.tag(scene, k, i, spot, total);
         }
         for (k, ser) in self.p.series.iter().enumerate() {
-            if self.p.series[k].trends.is_empty() { continue; }
+            if self.p.series[k].trends.is_empty() {
+                continue;
+            }
             let points: Vec<(f64, f64)> = self.lines[k].vals.nums.iter().enumerate().filter_map(|(i, v)| Some((i as f64 + 1.0, (*v)?))).collect();
             self.trends(scene, ser, &points, &|x| slots.along(x - 1.0));
         }
@@ -1388,7 +1459,9 @@ impl Drawing<'_> {
         }
         for (k, runs) in all.iter().enumerate() {
             self.signs(scene, k, runs, true);
-            if self.p.series[k].trends.is_empty() { continue; }
+            if self.p.series[k].trends.is_empty() {
+                continue;
+            }
             let points: Vec<(f64, f64)> = self.lines[k].vals.nums.iter().enumerate().filter_map(|(i, v)| Some((i as f64 + 1.0, (*v)?))).collect();
             self.trends(scene, &self.p.series[k], &points, &|x| slots.along(x - 1.0));
         }
@@ -1598,7 +1671,9 @@ fn round(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [f32;
     let mut margin = [4.0_f32; 2];
     for k in all.iter().copied().filter(|k| outside(*k)) {
         let l = &data.plots[at][k];
-        let wide = (0..l.vals.nums.len()).filter_map(|i| tag_text(tags(k)?, l, i, Some(share(k, i)))).map(|t| t.lines().map(|l| width(l, SMALL, 400.0)).fold(0.0, f32::max));
+        let wide = (0..l.vals.nums.len())
+            .filter_map(|i| tag_text(tags(k)?, l, i, Some(share(k, i))))
+            .map(|t| t.lines().map(|l| width(l, SMALL, 400.0)).fold(0.0, f32::max));
         margin = [wide.fold(0.0, f32::max).min(area[2] * 0.25) + 8.0, TEXT + 4.0];
     }
     let burst = p.series.iter().flat_map(|s| s.points.values().map(|p| p.burst).chain([s.burst])).fold(0.0, f32::max).min(1.0);
@@ -1629,7 +1704,11 @@ fn round(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [f32;
                 (0..=steps).map(|i| a + (b - a) * i as f32 / steps as f32).map(|t| [c[0] + r * t.cos(), c[1] + r * t.sin()]).collect::<Vec<_>>()
             };
             let mut outline = arc(outer, from, to);
-            if inner > 0.0 { outline.extend(arc(inner, to, from)) } else { outline.push(c) }
+            if inner > 0.0 {
+                outline.extend(arc(inner, to, from))
+            } else {
+                outline.push(c)
+            }
             let fill = painter.fill(p, ser, i, n);
             if let Some(f) = fill {
                 s.draw(|s| s.fill(outline.clone(), paint(f)));
@@ -1689,7 +1768,8 @@ fn web(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [f32; 4
     let axis = spec.axes.iter().find(|a| a.scale == Scale::Value).unwrap_or(&blank);
     let (lo, hi) = span(lines().flat_map(|l| l.vals.nums.iter().flatten().copied()));
     let look = axis_look(axis, lines().find_map(|l| l.vals.look.as_ref()), false);
-    let names: Vec<String> = lines().map(|l| &l.cats.texts).find(|t| !t.is_empty()).cloned().unwrap_or_else(|| (1..=n).map(|i| i.to_string()).collect());
+    let names: Vec<String> =
+        lines().map(|l| &l.cats.texts).find(|t| !t.is_empty()).cloned().unwrap_or_else(|| (1..=n).map(|i| i.to_string()).collect());
     let wide = names.iter().take(60).map(|t| width(t.lines().next().unwrap_or_default(), SMALL, 400.0)).fold(0.0, f32::max).min(area[2] * 0.24);
     let radius = (area[2] / 2.0 - wide - 8.0).min(area[3] / 2.0 - TEXT - 5.0).max(8.0);
     let center = [area[0] + area[2] / 2.0, area[1] + area[3] / 2.0];
@@ -1707,7 +1787,8 @@ fn web(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [f32; 4
     (0..n).for_each(|i| s.line(center, point(i, 1.0), 1.0, grid));
     for (at, p) in radars() {
         for (k, (ser, l)) in p.series.iter().zip(&data.plots[at]).enumerate() {
-            let points: Vec<(usize, [f32; 2])> = (0..n).filter_map(|i| Some((i, point(i, values.at(l.vals.nums.get(i).copied().flatten()?).max(0.0))))).collect();
+            let points: Vec<(usize, [f32; 2])> =
+                (0..n).filter_map(|i| Some((i, point(i, values.at(l.vals.nums.get(i).copied().flatten()?).max(0.0))))).collect();
             let outline: Vec<[f32; 2]> = points.iter().map(|p| p.1).collect();
             if outline.len() < 2 {
                 continue;
@@ -1731,7 +1812,13 @@ fn web(s: &mut Scene, spec: &Spec, data: &Data, painter: &Painter, area: [f32; 4
         let [x, y] = point(i, 1.0);
         let text = t.replace('\n', " ");
         let w = wide + 4.0;
-        let (x, lean) = if a.cos().abs() < 0.05 { (x - w, Lean::Center) } else if a.cos() > 0.0 { (x + 5.0, Lean::Start) } else { (x - 5.0 - w, Lean::End) };
+        let (x, lean) = if a.cos().abs() < 0.05 {
+            (x - w, Lean::Center)
+        } else if a.cos() > 0.0 {
+            (x + 5.0, Lean::Start)
+        } else {
+            (x - 5.0 - w, Lean::End)
+        };
         let w = if lean == Lean::Center { w * 2.0 } else { w };
         s.put(text, [x, y - TEXT / 2.0 + a.sin() * (TEXT / 2.0 + 2.0), w, TEXT], lean, ink);
     }
@@ -1787,7 +1874,8 @@ pub fn tip(spec: &Spec, data: &Data, accents: &[u32; 6], mark: Mark) -> Option<T
             value += &format!(" ({})", code::show("0.0%", v.abs() / total));
         }
     }
-    let title = if points { String::new() } else { l.cats.texts.get(mark.point).cloned().unwrap_or_else(|| (mark.point + 1).to_string()).replace('\n', " ") };
+    let title =
+        if points { String::new() } else { l.cats.texts.get(mark.point).cloned().unwrap_or_else(|| (mark.point + 1).to_string()).replace('\n', " ") };
     let color = Color::srgb(painter.main(p, ser, mark.point, n));
     Some(Tip { at: [mark.rect[0] + mark.rect[2] / 2.0, mark.rect[1]], title, name: l.name.clone(), value, color, mark })
 }
