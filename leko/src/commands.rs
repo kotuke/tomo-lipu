@@ -100,8 +100,7 @@ fn range(s: &str) -> Result<Range, String> {
         return Some(Range::new(a, b)).filter(|r| r.hi.col < COLS).ok_or_else(bad);
     }
     let col = |s: &str| {
-        let c = s.bytes().next().filter(|c| s.len() == 1 && c.is_ascii_alphabetic())?;
-        Some(usize::from(c.to_ascii_uppercase() - b'A')).filter(|c| *c < COLS)
+        crate::formula::col_index(s)
     };
     if !s.contains(':') {
         return Err(bad());
@@ -442,7 +441,7 @@ mod tests {
         let answer = ask(&mut b, "remove", json!({ "place": "B:B", "sheet": "Sheet1" })).unwrap();
         assert_eq!(answer.get("used").unwrap(), &json!("A1:A3"));
         assert_eq!(shown(&b, "A1"), "#REF!");
-        for bad in ["B2:C3", "A:Z", "5"] {
+        for bad in ["B2:C3", "A:ZZ", "5"] {
             assert!(ask(&mut b, "insert", json!({ "place": bad })).is_err(), "{bad}");
         }
     }
@@ -483,11 +482,11 @@ mod tests {
         let mut b = budget();
         let was = version(&b);
         for (name, args, want) in [
-            ("write", json!({ "at": "Z1", "rows": [["a", "b"]] }), "does not fit"),
+            ("write", json!({ "at": "ZZ1", "rows": [["a", "b"]] }), "does not fit"),
             ("write", json!({ "at": "A0", "rows": [["a"]] }), "one cell"),
             ("write", json!({ "at": "A1", "rows": [] }), "from 1 to"),
             ("write", json!({ "at": "A1", "rows": ["a"] }), "array of rows"),
-            ("clear", json!({ "range": "B" }), "not a range"),
+            ("clear", json!({ "range": "ABC" }), "not a range"),
             ("clear", json!({ "range": "A1:A99999" }), "not a range"),
             ("format", json!({ "range": "A1", "number": "roman" }), "no number format"),
             ("format", json!({ "range": "A1", "color": "red" }), "#rrggbb"),

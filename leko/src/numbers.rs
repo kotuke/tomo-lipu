@@ -344,6 +344,8 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
             }
         }
     }
+    let full = super::patch::learned(now, was.pages());
+    let now = full.as_ref().unwrap_or(now);
     // Потом недостающие строки: оформление они берут у таблицы, и дальше сверяемся уже с ним.
     let mut grown = false;
     for (i, page) in now.sheet.pages().iter().enumerate() {

@@ -681,7 +681,7 @@ impl Sheet {
         if count == 0 || last.max(at) + count > axis.count() {
             return Err(match axis {
                 Axis::Rows => tr!("There is no room: a sheet holds {} rows.", ROWS),
-                Axis::Cols => tr!("There is no room: a sheet holds {} columns, from A to Z.", COLS),
+                Axis::Cols => tr!("There is no room: a sheet holds {} columns, from A to ZZ.", COLS),
             });
         }
         let source: Vec<(Pos, Style)> =
@@ -806,7 +806,8 @@ impl Sheet {
     }
 
     pub fn clear(&mut self, r: Range) {
-        let filled: Vec<_> = r.cells().filter(|p| !self.input(*p).is_empty()).collect();
+        let inside = self.page().cells.range(r.lo..=r.hi).filter(|(p, c)| r.contains(**p) && !c.input.is_empty());
+        let filled: Vec<_> = inside.map(|(p, _)| *p).collect();
         if !filled.is_empty() {
             self.set_many(filled.into_iter().map(|p| (p, String::new())));
         }
@@ -905,7 +906,10 @@ impl Sheet {
     /// Выделение целых столбцов не должно заводить по тысяче пустых ячеек на столбец: оформляем
     /// до последней заполненной строки, но не меньше одной.
     pub fn used(&self, r: Range) -> Range {
-        if r.hi.row - r.lo.row + 1 < ROWS && r.hi.col - r.lo.col + 1 < COLS {
+        /// Больше ячеек за раз человек не оформляет: это почти целый лист.
+        const MANY: usize = 100_000;
+        let (rows, cols) = (r.hi.row - r.lo.row + 1, r.hi.col - r.lo.col + 1);
+        if rows < ROWS && cols < COLS && rows * cols <= MANY {
             return r;
         }
         let last = self.last_used();
@@ -1505,9 +1509,9 @@ mod tests {
         while s.redo() {}
         assert_eq!(all(&s), after);
         // Лист не резиновый: заполненное за край не выталкиваем.
-        s.set(at("Z1"), "край");
+        s.set(at("ZZ1"), "край");
         assert!(s.insert(Axis::Cols, 3, 1, None).is_err());
-        s.set(at("Z1"), "");
+        s.set(at("ZZ1"), "");
         s.insert(Axis::Cols, 3, 1, None).unwrap();
         assert!(s.insert(Axis::Rows, 0, ROWS, None).is_err());
     }

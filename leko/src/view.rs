@@ -192,6 +192,11 @@ fn grid<H: Host>(h: &H) -> El {
         .h_full()
         .scroll_xy()
         .on_scroll_offset(move |p| scroll.set(p))
+        .on_scroll_offset_state(|s: &mut H, p, tx| {
+            if !s.desk().look(p) {
+                tx.live_only();
+            }
+        })
         .child(col().w(width).child(header::<H>(s, width)).child(row().w(width).child(numbers).child(rows)));
     el().w_full().grow(1.0).min_h(0.0).child(view).children(stats(s))
 }
@@ -209,7 +214,8 @@ fn header<H: Host>(s: Sight, width: f32) -> El {
         .fill(head())
         .border_sides([0.0, 1.0, 1.0, 0.0], hairline());
     let mut line = row().key("header").sticky_top(0.0).w(width).h(HEADER).fill(head()).child(corner);
-    for c in 0..COLS {
+    line = line.child(el().w(s.book.col_x(s.window.start)));
+    for c in s.window.clone() {
         let on = (sel.lo.col..=sel.hi.col).contains(&c);
         let grip = el()
             .key("grip")
@@ -229,7 +235,7 @@ fn header<H: Host>(s: Sight, width: f32) -> El {
                     s.desk().aim(Pos::new(0, c), Pos::new(ROWS - 1, c), tx);
                     cells_menu(s, at, tx);
                 })
-                .child(header_text(col_name(c).to_string(), on))
+                .child(header_text(col_name(c), on))
                 .child(el().pin(None, Some(4.0), Some(0.0), Some(4.0)).w(1.0).fill(hairline()))
                 .child(grip),
         );
@@ -262,7 +268,8 @@ fn grid_row<H: Host>(s: &H, r: usize) -> El {
     // Маркер и редактор выходят за край строки, поэтому она рисуется поверх следующей.
     let above = r == sel.hi.row || s.editing.is_some_and(|e| e.pos.row == r);
     let mut line = row().w_full().h(ROW).paint_order(i16::from(above));
-    for c in 0..COLS {
+    line = line.child(el().w(s.book.col_x(s.window.start)));
+    for c in s.window.clone() {
         line = line.child(cell(s, &places, Pos::new(r, c), sel));
     }
     if on {

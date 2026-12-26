@@ -10,7 +10,10 @@ const MAX_DEPTH: usize = 64;
 pub const ROWS: usize = 10_000;
 /// Сколько строк было на листе до версии 0.1.6. В сохранённых тогда документах высоты нет.
 pub const OLD_ROWS: usize = 1000;
-pub const COLS: usize = 26;
+/// От A до ZZ. В Excel столбцов больше, но настоящие таблицы сюда помещаются.
+pub const COLS: usize = 702;
+/// Сколько столбцов знали версии до 0.1.21.
+pub const OLD_COLS: usize = 26;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Pos {
@@ -26,14 +29,13 @@ impl Pos {
     /// Разбирает адрес вида `B12` или `$B$12`.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.strip_prefix('$').unwrap_or(s);
-        let letter = s.chars().next().filter(char::is_ascii_alphabetic)?;
-        let rest = &s[1..];
+        let (letters, rest) = s.split_at(s.bytes().take_while(u8::is_ascii_alphabetic).count());
         let rest = rest.strip_prefix('$').unwrap_or(rest);
         if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let row: usize = rest.parse().ok()?;
-        let col = usize::from(letter.to_ascii_uppercase() as u8 - b'A');
+        let col = col_index(letters)?;
         (1..=ROWS).contains(&row).then(|| Self::new(row - 1, col))
     }
 }
@@ -44,9 +46,20 @@ impl fmt::Display for Pos {
     }
 }
 
-pub fn col_name(col: usize) -> char {
-    char::from(b'A' + col as u8)
+pub fn col_name(col: usize) -> String {
+    let letter = |n: usize| char::from(b'A' + n as u8);
+    if col < 26 { letter(col).to_string() } else { [letter(col / 26 - 1), letter(col % 26)].iter().collect() }
 }
+
+/// Номер столбца по буквам. `None`, если такого на листе нет.
+pub fn col_index(s: &str) -> Option<usize> {
+    if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(s.bytes().fold(0, |n, b| n * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1) - 1)
+}
+
+const _: () = assert!(COLS == 26 + 26 * 26, "имя столбца не длиннее двух букв");
 
 /// Прямоугольник ячеек, обе границы включительно.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,10 +776,7 @@ pub fn shift(src: &str, rows: isize, cols: isize) -> String {
 
 /// Заменяет столбцы целиком (`B:B`), которых разбор не знает, диапазоном во всю высоту листа.
 pub fn whole_columns(src: &str) -> String {
-    let column = |w: &str| {
-        let w = w.strip_prefix('$').unwrap_or(w);
-        w.len() == 1 && w.as_bytes()[0].is_ascii_alphabetic()
-    };
+    let column = |w: &str| col_index(w.strip_prefix('$').unwrap_or(w)).is_some();
     map_words(src, |before, word, tail| {
         if !column(word) {
             return None;

@@ -251,7 +251,7 @@ fn notes(sheet: &Json) -> Vec<String> {
     let (_, rows, cols) = size_of(sheet);
     let mut out = Vec::new();
     if rows > ROWS || cols > COLS {
-        out.push(tr!("Only columns A–Z and the first 10,000 rows are shown. The rest stays in Google.").into());
+        out.push(tr!("Only columns A–ZZ and the first 10,000 rows are shown. The rest stays in Google.").into());
     }
     if list(sheet, "charts").next().is_some() {
         out.push(tr!("Charts aren’t shown here. They stay in Google.").into());
@@ -491,7 +491,8 @@ impl Grid {
                 json!([p.to_string(), entry, save_style(c.style), value(&c.value), c.text.clone()])
             })
             .collect();
-        let widths: Vec<Json> = self.widths.iter().map(|w| i64::from(*w).into()).collect();
+        let last = self.widths.iter().rposition(|w| *w != WIDTH).map_or(0, |i| i + 1);
+        let widths: Vec<Json> = self.widths[..last].iter().map(|w| i64::from(*w).into()).collect();
         json!({ "rows": self.rows as i64, "cols": self.cols as i64, "widths": widths, "cells": cells })
     }
 
@@ -529,7 +530,9 @@ impl Grid {
             cells.insert(p, known);
         }
         let widths: Option<Vec<u32>> = v.get("widths")?.as_array()?.iter().map(|w| Some(w.as_f64()? as u32)).collect();
-        let widths = widths.filter(|w| w.len() == COLS)?;
+        // Прежние версии знали меньше столбцов.
+        let mut widths = widths.filter(|w| w.len() <= COLS)?;
+        widths.resize(COLS, WIDTH);
         Some(Self { rows: number(v, &["rows"]), cols: number(v, &["cols"]), widths, cells })
     }
 

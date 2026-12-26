@@ -11,9 +11,10 @@ use super::*;
 
 #[path = "xlsx_lines.rs"]
 mod lines;
-use crate::formula::taller;
+use crate::formula::{OLD_COLS, taller};
 use crate::lines::{Axis, Op};
 use crate::sheet::Entry;
+use crate::state::GRADE;
 
 fn unknown() -> String {
     tr!("This file is built in a way that can’t be changed safely.").to_owned()
@@ -55,7 +56,7 @@ pub(super) fn positions(a: &Page, b: &Page) -> BTreeSet<Pos> {
     a.cells().chain(b.cells()).map(|(p, ..)| p).collect()
 }
 
-/// Лист прежней версии вместе с тем в файле, чего та не видела: строками ниже её листа и знаками
+/// Лист прежней версии вместе с тем в файле, чего та не видела: ячейками за краем её листа и знаками
 /// валют. Без них правка выглядела бы как их удаление. Формулу с другого листа та версия тоже не знала
 /// и держала вместо неё число. `None`, если версия видела всё.
 fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
@@ -65,10 +66,11 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
     let now = book.sheet.pages().first()?;
     let file = all.get(at)?;
     let mut cells: BTreeMap<Pos, (String, Style)> = BTreeMap::new();
-    for (p, input, style) in file.cells().filter(|(p, ..)| p.row >= book.rows) {
+    let known = if book.grade == 0 { OLD_COLS } else { COLS };
+    for (p, input, style) in file.cells().filter(|(p, ..)| p.row >= book.rows || p.col >= known) {
         cells.insert(p, (input.to_owned(), style));
     }
-    for (p, input, mut style) in now.cells() {
+    for (p, input, mut style) in now.cells().filter(|(p, ..)| p.col < known) {
         let theirs = file.style(p).format;
         if !book.currencies && style.format == Format::Number && matches!(theirs, Format::Currency(_)) {
             style.format = theirs;
@@ -81,28 +83,58 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
     }
     let mut page = Page::new(file.id, file.name.clone());
     page.fill(cells.into_iter().map(|(p, (input, style))| (p, input, style)));
-    page.widths = now.widths;
+    page.widths = file.widths;
+    page.widths[..known].copy_from_slice(&now.widths[..known]);
     let mut pages = all.to_vec();
     pages[at] = page;
     Some(Book::new(Sheet::from_pages(pages)))
+}
+
+/// Книга прежнего чтения вместе с тем, чего оно в файле `was` не видело: с дальними столбцами и с
+/// формулами, вместо которых в ней стоят значения. `None`, если чтение то же.
+pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
+    if !now.whole || now.grade >= GRADE {
+        return None;
+    }
+    let mut pages = now.sheet.pages().to_vec();
+    for page in &mut pages {
+        let Some(file) = was.iter().find(|p| p.id == page.id) else { continue };
+        // Удаление столбцов подвинуло неизвестное ближе.
+        let gone: usize = page.ops().iter().filter(|op| op.axis == Axis::Cols && !op.insert).map(|op| op.count).sum();
+        let known = if now.grade == 0 { OLD_COLS.saturating_sub(gone) } else { COLS };
+        let theirs = file.cells().filter(|(p, input, _)| {
+            let far = p.col >= known && page.input(*p).is_empty();
+            let swapped = input.starts_with('=') && !page.input(*p).starts_with('=') && near(&page.value(*p), &file.value(*p));
+            far || swapped
+        });
+        let theirs: Vec<_> = theirs.map(|(p, input, style)| (p, input.to_owned(), if p.col < known { page.style(p) } else { style })).collect();
+        page.fill(theirs);
+        for i in known..COLS {
+            page.widths[i] = file.widths[i];
+        }
+    }
+    let mut sheet = Sheet::from_pages(pages);
+    sheet.open(now.sheet.here());
+    Some(Book { currencies: now.currencies, rows: now.rows, ..Book::new(sheet) })
 }
 
 /// Совпадает ли то, что попадает в файл.
 pub fn is_same(a: &Book, b: &Book) -> bool {
     let single = !a.whole || !b.whole;
     let loose = a.loose || b.loose;
-    let whole = grown(a, b.sheet.pages(), 0);
+    let old = a.grade < GRADE;
+    let whole = grown(a, b.sheet.pages(), 0).or_else(|| learned(a, b.sheet.pages()));
     let a = whole.as_ref().unwrap_or(a);
     let (x, y) = (Names::of(&a.sheet), Names::of(&b.sheet));
     let (from, to) = (a.sheet.pages(), b.sheet.pages());
     if single {
-        return from.first().zip(to.first()).is_some_and(|(p, q)| same_page(p, &x, q, &y, loose));
+        return from.first().zip(to.first()).is_some_and(|(p, q)| same_page(p, &x, q, &y, loose, old));
     }
     from.len() == to.len()
-        && from.iter().zip(to).all(|(p, q)| p.name == q.name && same_page(p, &x, q, &y, loose))
+        && from.iter().zip(to).all(|(p, q)| p.name == q.name && same_page(p, &x, q, &y, loose, old))
 }
 
-fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool) -> bool {
+fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool, old: bool) -> bool {
     positions(a, b).into_iter().all(|p| {
         let (x, y) = (content_of(a, x, p), content_of(b, y, p));
         // Формулу, которую Leko считает иначе, чтение заменяет её значением.
@@ -111,7 +143,9 @@ fn same_page(a: &Page, x: &Names, b: &Page, y: &Names, loose: bool) -> bool {
             let (l, r) = (look(a, p), look(b, p));
             l == r || loose && !matches!(a.value(p), Value::Num(_)) && Style { format: r.format, ..l } == r
         };
-        same_look() && (same_content(&x, &y) || swapped && near(&a.value(p), &b.value(p)))
+        // Прежняя версия могла держать вместо формулы число, которое правка рядом уже изменила.
+        let stale = old && matches!((&x, &y), (Entry::Const(_), Entry::Formula(_)));
+        same_look() && (same_content(&x, &y) || stale || swapped && near(&a.value(p), &b.value(p)))
     })
 }
 
@@ -440,7 +474,7 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
         if let Some(op) = ops.iter().find(|op| !op.insert && revealed(page, old, **op)) {
             return Err(match op.axis {
                 Axis::Rows => tr!("There is data below row {}, which isn’t shown here. Delete the rows in Excel.", ROWS),
-                Axis::Cols => tr!("There is data beyond column Z, which isn’t shown here. Delete the columns in Excel.").into(),
+                Axis::Cols => tr!("There is data beyond column ZZ, which isn’t shown here. Delete the columns in Excel.").into(),
             });
         }
         let ours = |c: (PageId, Pos, Value)| if c.0 == page.id { Some((c.0, ops.iter().try_fold(c.1, |p, op| op.pos(p))?, c.2)) } else { Some(c) };
@@ -449,6 +483,8 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
     for (id, p, v) in counted {
         was.recount(id, p, v);
     }
+    let full = learned(now, was.pages());
+    let now = full.as_ref().unwrap_or(now);
     let (names, old_names) = (Names::of(&now.sheet), Names::of(&was));
     for page in now.sheet.pages() {
         let old = was.pages().iter().find(|p| p.id == page.id).ok_or_else(unknown)?;
