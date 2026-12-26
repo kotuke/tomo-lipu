@@ -16,7 +16,7 @@ fn sample() -> Book {
 fn make(b: &Book, what: What) -> Chart {
     let p = &b.sheet.pages()[0];
     let spec = from_range(p, Range::new(Pos::default(), Pos::new(2, 1)), what).unwrap();
-    Chart::new(key_of(b.sheet.chart_id()), spec.xml().unwrap(), ACCENTS, Place::new([40., 115., 410., 210.], Cells(p))).unwrap()
+    Chart::new(key_of(b.sheet.chart_id()), spec.xml().unwrap(), ACCENTS, Place::new([40., 115., 410., 210.], Cells::page(p))).unwrap()
 }
 
 fn open(bytes: &[u8]) -> Book {
@@ -60,7 +60,7 @@ fn patch_anchors_and_delete_without_replacing_parts() {
     let inserted = xlsx::patch(&b, bytes, "").unwrap();
     assert!(b.is_same(&open(&inserted)));
     for c in &mut cs {
-        c.place = c.place.at([166., 36., 321., 147.], Cells(&b.sheet.pages()[0]));
+        c.place = c.place.at([166., 36., 321., 147.], Cells::page(&b.sheet.pages()[0]));
     }
     b.sheet.set_charts(cs);
     let moved = xlsx::patch(&b, inserted.clone(), "").unwrap();
@@ -114,7 +114,7 @@ fn real_charts() {
         for p in b.sheet.pages() {
             for c in &p.charts {
                 let data = Data::of(c, &b.sheet);
-                let [_, _, w, h] = c.place.rect(Cells(p));
+                let [_, _, w, h] = c.place.rect(Cells::page(p));
                 let s = scene::build(c.spec(), &data, &c.accents, w,h);
                 eprintln!("{name}: {} {:?} {}", c.kind(),data.title,s.marks.len()+s.slices.len());
                 if matches!(name, "demo" | "open") { assert!(!s.marks.is_empty() || !s.slices.is_empty()); }

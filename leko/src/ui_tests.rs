@@ -865,7 +865,7 @@ fn insert_drag_resize_delete_and_undo_a_chart() {
     let key = "chart-xl/charts/chart1.xml";
     let rect = |ui: &Ui| {
         let page = &ui.0.state.library.doc().sheet.pages()[0];
-        page.charts[0].place.rect(leko::charts::Cells(page))
+        page.charts[0].place.rect(leko::charts::Cells::page(page))
     };
     let old = rect(&ui);
     let (x, y) = ui.0.find(key).unwrap();

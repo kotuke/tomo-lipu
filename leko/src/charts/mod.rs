@@ -18,7 +18,7 @@ use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, Value, sheet_prefix, sheet_ref};
 use crate::lines::{Axis as Lay, Op};
 use crate::sheet::{Page, Sheet, WIDTH};
-use crate::state::ROW;
+use crate::layout::{Geo, ROW};
 use spec::{ACCENTS, Axis, Caption, Datum, Kind, Legend, Plot, Scale, Series, Side, Source, Spec, Words};
 
 /// Дней между нулём Excel и 1970 годом, от которого даты считает приложение.
@@ -68,42 +68,59 @@ pub struct Place {
 
 /// Границы столбцов и строк листа. За последним столбцом сетка мысленно продолжается.
 #[derive(Clone, Copy)]
-pub struct Cells<'a>(pub &'a Page);
+pub struct Cells<'a>(&'a Page, Option<&'a Geo>);
 
-impl Cells<'_> {
-    pub(crate) fn size(self, p: Pos) -> [f32; 2] { [self.width(p.col), self.height(p.row)] }
+impl<'a> Cells<'a> {
+    /// В файле высоты строк известны без раскладки окна и переноса текста.
+    pub fn page(page: &'a Page) -> Self { Self(page, None) }
 
-    fn width(self, col: usize) -> f32 {
-        self.0.widths.get(col).copied().unwrap_or(WIDTH)
+    pub fn screen(page: &'a Page, geo: &'a Geo) -> Self { Self(page, Some(geo)) }
+
+    pub(crate) fn size(self, p: Pos) -> [f32; 2] {
+        let width = self.0.widths.get(p.col).copied().unwrap_or(WIDTH);
+        let height = self.0.layout.heights.get(&p.row).copied().unwrap_or(ROW);
+        [width, height]
     }
 
     fn x(self, col: usize) -> f32 {
-        let own: f32 = self.0.widths.iter().take(col).sum();
+        let own = self.1.map_or_else(|| self.0.widths.iter().take(col).sum(), |g| g.col_x(col.min(COLS)));
         own + col.saturating_sub(COLS) as f32 * WIDTH
     }
 
-    fn height(self, _row: usize) -> f32 {
-        ROW
+    fn height(self, row: usize) -> f32 {
+        if let Some(g) = self.1 && row < ROWS { return g.row_h(row); }
+        if self.0.layout.hidden.contains(&row) { 0. } else { self.0.layout.heights.get(&row).copied().unwrap_or(ROW) }
     }
 
     fn y(self, row: usize) -> f32 {
-        row as f32 * ROW
+        if let Some(g) = self.1 { return g.row_y(row.min(ROWS)) + row.saturating_sub(ROWS) as f32 * ROW; }
+        let l = &self.0.layout;
+        let extra: f32 = l.heights.range(..row).filter(|(i,_)| !l.hidden.contains(i)).map(|(_,h)| h - ROW).sum();
+        (row - l.hidden.range(..row).count()) as f32 * ROW + extra
     }
 
     fn corner(self, x: f32, y: f32) -> Corner {
-        let (mut col, mut left) = (0, 0.0);
-        while col < EXCEL.col && left + self.width(col) <= x {
-            left += self.width(col);
-            col += 1;
-        }
-        let (mut row, mut top) = ((y / ROW).max(0.0) as usize, 0.0);
-        row = row.min(EXCEL.row);
-        top += self.y(row);
-        Corner { at: Pos::new(row, col), dx: (x - left).max(0.0).round(), dy: (y - top).max(0.0).round() }
+        let col = if x >= self.x(COLS) { COLS + ((x - self.x(COLS)) / WIDTH) as usize }
+            else if let Some(g) = self.1 { g.col_at(x) }
+            else {
+                let mut right = 0.;
+                self.0.widths.iter().position(|w| {right += w; x < right}).unwrap_or(COLS)
+            }.min(EXCEL.col);
+        let row = if y >= self.y(ROWS) { ROWS + ((y - self.y(ROWS)) / ROW) as usize }
+            else if let Some(g) = self.1 { g.row_at(y) }
+            else {
+                let (mut lo, mut hi) = (0, ROWS);
+                while hi - lo > 1 {
+                    let mid = (hi + lo) / 2;
+                    if self.y(mid) <= y {lo = mid;} else {hi = mid;}
+                }
+                lo
+            }.min(EXCEL.row);
+        Corner { at: Pos::new(row, col), dx: (x - self.x(col)).max(0.0).round(), dy: (y - self.y(row)).max(0.0).round() }
     }
 
     fn point(self, c: Corner) -> [f32; 2] {
-        [self.x(c.at.col) + c.dx.min(self.width(c.at.col)), self.y(c.at.row) + c.dy.min(self.height(c.at.row))]
+        [self.x(c.at.col) + c.dx.min(self.size(c.at)[0]), self.y(c.at.row) + c.dy.min(self.height(c.at.row))]
     }
 }
 

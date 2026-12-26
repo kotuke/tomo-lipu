@@ -61,7 +61,7 @@ impl Sizes {
 
     /// Отступ с экрана в файл (`true`) или обратно. У скрытых ячеек размера нет, и отступ остаётся как есть.
     fn slide(&self, c: Corner, page: &Page, out: bool) -> [f32; 2] {
-        let (file, screen) = (self.cell(c.at), Grid(page).size(c.at));
+        let (file, screen) = (self.cell(c.at), Grid::page(page).size(c.at));
         let one = |v: f32, file: f32, screen: f32| {
             let (from, to) = if out { (screen, file) } else { (file, screen) };
             if file <= 0.5 { v.min(screen) } else { (v / from).clamp(0.0, 1.0) * to }
@@ -188,8 +188,8 @@ pub fn read(pkg: &mut Package, path: &str, sheet: &Node, page: &Page, theme: &[u
             };
             let here = match f.share {
                 Some([x, y, w, h]) if grouped => {
-                    let [left, top, wide, high] = place.rect(Grid(page));
-                    Place { stick: place.stick, ..Place::new([left + x * wide, top + y * high, w * wide, h * high], Grid(page)) }
+                    let [left, top, wide, high] = place.rect(Grid::page(page));
+                    Place { stick: place.stick, ..Place::new([left + x * wide, top + y * high, w * wide, h * high], Grid::page(page)) }
                 }
                 _ => place,
             };
@@ -488,7 +488,7 @@ pub type Made = (String, &'static str, String);
 
 /// Рисунок листа номер `n` со всеми диаграммами. Номера частей продолжают `next`.
 pub fn write(page: &Page, n: usize, book: &Sheet, names: &Names, next: &mut u32) -> Result<Vec<Made>, String> {
-    let sizes = Sizes { width: 64.0, height: 20.0, cols: page.widths.iter().enumerate().map(|(i, w)| (i, i, *w)).collect(), ..Sizes::default() };
+    let sizes = Sizes { width: 64.0, height: 20.0, rows: page.layout.heights.iter().map(|(r,h)| (*r,*h)).collect(), cols: page.widths.iter().enumerate().map(|(i, w)| (i, i, *w)).collect(), ..Sizes::default() };
     let link = |list: &str| format!(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{list}</Relationships>"#);
     let (mut anchors, mut rels, mut out) = (String::new(), String::new(), Vec::new());
     for (i, c) in page.charts.iter().filter(|c| !c.xml().is_empty()).enumerate() {

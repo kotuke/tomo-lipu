@@ -89,7 +89,7 @@ struct Angle(bool, bool);
 impl Desk<'_> {
     fn rect_of(&self, key: &str) -> Option<[f32; 4]> {
         let page = &self.sheet().pages()[self.sheet().here()];
-        Some(page.charts.iter().find(|c| c.key == key)?.place.rect(Cells(page)))
+        Some(page.charts.iter().find(|c| c.key == key)?.place.rect(Cells::screen(page, &self.sight().geo())))
     }
 
     /// Прокрутили или изменили размер окна. `true`, если пора рисовать другие диаграммы.
@@ -138,7 +138,7 @@ impl Desk<'_> {
         let page = &self.sheet().pages()[self.sheet().here()];
         let mut charts = page.charts.clone();
         if let Some(c) = charts.iter_mut().find(|c| c.key == key && !c.fixed) {
-            c.place = c.place.at(rect, Cells(page));
+            c.place = c.place.at(rect, Cells::screen(page, &self.sight().geo()));
         }
         self.sheet_mut().set_charts(charts);
     }
@@ -206,12 +206,13 @@ impl Desk<'_> {
         let (vw, vh) = (if vw > 0.0 { vw - GUTTER } else { 900.0 }, if vh > 0.0 { vh - HEADER } else { 600.0 });
         let sel = self.sheet().used(self.selection());
         let [w, h] = [USUAL[0].min(vw - 40.0).max(LEAST[0]), USUAL[1].min(vh - 40.0).max(LEAST[1])];
-        let (left, right) = (self.book.col_x(sel.lo.col), self.book.col_x(sel.hi.col) + self.book.widths()[sel.hi.col]);
-        let (top, bottom) = (sel.lo.row as f32 * ROW, (sel.hi.row + 1) as f32 * ROW);
+        let geo = self.sight().geo();
+        let (left, right) = (geo.col_x(sel.lo.col), geo.col_x(sel.hi.col + 1));
+        let (top, bottom) = (geo.row_y(sel.lo.row), geo.row_y(sel.hi.row + 1));
         let seen = |x: f32, y: f32| x >= ox && y >= oy && x + w <= ox + vw && y + h <= oy + vh;
         let mut at = [(right + 24.0, top.max(oy + 12.0)), (left, bottom + ROW)].into_iter().find(|(x, y)| seen(*x, *y));
         let page = &self.sheet().pages()[self.sheet().here()];
-        let taken: Vec<[f32; 4]> = page.charts.iter().map(|c| c.place.rect(Cells(page))).collect();
+        let taken: Vec<[f32; 4]> = page.charts.iter().map(|c| c.place.rect(Cells::screen(page, &geo))).collect();
         let (mut x, mut y) = *at.get_or_insert((ox + (vw - w) / 2.0, oy + (vh - h) / 2.0));
         // Вторая диаграмма не должна встать ровно на первую.
         while taken.iter().any(|t| (t[0] - x).abs() < 8.0 && (t[1] - y).abs() < 8.0) {
@@ -228,7 +229,7 @@ impl Desk<'_> {
         let Some(xml) = from_range(page, self.sheet().used(self.selection()), what).and_then(|s| s.xml()) else { return false };
         let key = key_of(self.sheet().chart_id());
         let accents = self.book.accents;
-        let Ok(mut chart) = Chart::new(key.clone(), xml, accents, Place::new(self.room(), Cells(page))) else { return false };
+        let Ok(mut chart) = Chart::new(key.clone(), xml, accents, Place::new(self.room(), Cells::screen(page, &self.sight().geo()))) else { return false };
         chart.name = tr!("Chart {}", page.charts.len() + 1);
         let charts: Vec<Chart> = page.charts.iter().cloned().chain([chart]).collect();
         self.sheet_mut().set_charts(charts);
@@ -270,11 +271,13 @@ fn chart_menu<H: Host>(s: &mut H, key: &str, at: PointerPress, tx: &mut Tx) {
 /// Слой над ячейками. Дальние диаграммы не строятся.
 pub fn layer<H: Host>(s: Sight) -> Vec<El> {
     let page = &s.sheet().pages()[s.sheet().here()];
+    if page.charts.is_empty() { return Vec::new(); }
+    let geo = s.geo();
     let area = s.graphs.area.unwrap_or([0.0, 0.0, 2600.0, 1800.0]);
     let mut out = Vec::new();
     for c in &page.charts {
         let picked = s.graphs.picked.as_deref() == Some(c.key.as_str());
-        let rect = s.graphs.held.filter(|_| picked).unwrap_or_else(|| c.place.rect(Cells(page)));
+        let rect = s.graphs.held.filter(|_| picked).unwrap_or_else(|| c.place.rect(Cells::screen(page, &geo)));
         let [x, y, w, h] = rect;
         if picked || x < area[2] && y < area[3] && x + w > area[0] && y + h > area[1] {
             out.push(chart::<H>(s, c, rect, picked));
