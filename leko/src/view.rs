@@ -3,10 +3,11 @@
 use shelf::ui::{self, GRAPHITE, dropdown, font, gap, hairline, ink, muted, red, swatch_button, tone, white};
 use shelf::{Notice, commands, icons as ic, tr};
 use rune::tok::TextStyle;
-use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cursor, Cx, El, Icon, Key, KeyEvent, PointerEvent, PointerPress, PopupItem, PopupMenu, Tx, col, el, row, text, text_input};
 
 use crate::format::{self, Format};
 use crate::formula::{COLS, Pos, ROWS, Range, col_name};
+use crate::lines::Axis;
 use crate::sheet::HAlign;
 use crate::state::*;
 
@@ -96,6 +97,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
         }))
         .child(gap())
         .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
+        .child(icon_button("menu-lines", "Rows and Columns", &ic::TABLE_PLUS, false, |s: &mut H, _| s.desk().menu = Some(Menu::Lines)))
         .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
         .children(corner)
 }
@@ -162,6 +164,11 @@ fn grid<H: Host>(s: Sight) -> El {
         .sticky_left(0.0)
         .w(GUTTER)
         .fill(head())
+        .on_secondary_press_local(|s: &mut H, e, tx| {
+            let row = row_at(e);
+            s.desk().aim(Pos::new(row, 0), Pos::new(row, COLS - 1), tx);
+            cells_menu(s, e.window(), tx);
+        })
         .growth(rune::GrowthSpec::default())
         .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), row_number::<H>);
     let rows = col()
@@ -170,6 +177,11 @@ fn grid<H: Host>(s: Sight) -> El {
         .preserve_focus_on_press(points(s.editor))
         .w(width - GUTTER)
         .on_drag(|s: &mut H, d, tx| s.desk().drag_cells(d, tx))
+        .on_secondary_press_local(|s: &mut H, e, tx| {
+            let p = Pos::new(row_at(e), s.sight().book.col_at(e.x));
+            s.desk().aim(p, p, tx);
+            cells_menu(s, e.window(), tx);
+        })
         .growth(rune::GrowthSpec::default())
         .virtual_rows(ROWS, ROW, |_: &H, i| i.to_string().into(), grid_row::<H>);
     let scroll = s.scroll.clone();
@@ -181,6 +193,10 @@ fn grid<H: Host>(s: Sight) -> El {
         .on_scroll_offset(move |p| scroll.set(p))
         .child(col().w(width).child(header::<H>(s, width)).child(row().w(width).child(numbers).child(rows)));
     el().w_full().grow(1.0).min_h(0.0).child(view).children(stats(s))
+}
+
+fn row_at(e: PointerEvent) -> usize {
+    ((e.y / ROW).max(0.0) as usize).min(ROWS - 1)
 }
 
 fn header<H: Host>(s: Sight, width: f32) -> El {
@@ -208,6 +224,10 @@ fn header<H: Host>(s: Sight, width: f32) -> El {
                 .fill(if on { head_on() } else { head() })
                 .border_sides([0.0, 0.0, 1.0, 0.0], hairline())
                 .on_drag(move |s: &mut H, d, tx| s.desk().drag_cols(c, d, tx))
+                .on_secondary_press(move |s: &mut H, at, tx| {
+                    s.desk().aim(Pos::new(0, c), Pos::new(ROWS - 1, c), tx);
+                    cells_menu(s, at, tx);
+                })
                 .child(header_text(col_name(c).to_string(), on))
                 .child(el().pin(None, Some(4.0), Some(0.0), Some(4.0)).w(1.0).fill(hairline()))
                 .child(grip),
@@ -453,6 +473,70 @@ fn page_menu<H: Host>(s: &mut H, at: usize, place: PointerPress, tx: &mut Tx) {
     });
 }
 
+// --- Строки и столбцы ------------------------------------------------------------------------------
+
+/// Пункт меню: ключ, название, сочетание клавиш и само действие.
+type Line<H> = (&'static str, String, &'static str, Action<H>);
+
+/// Что можно сделать со строками и столбцами выделения. `None` между группами.
+fn line_items<H: Host>(s: Sight) -> Vec<Option<Line<H>>> {
+    let name = |n: usize, one: &str, many: String| if n == 1 { one.to_owned() } else { many };
+    let (rows, cols) = (s.selection().picked(Axis::Rows), s.selection().picked(Axis::Cols));
+    let mut out: Vec<Option<Line<H>>> = Vec::new();
+    if let Some(n) = rows {
+        out.push(Some(("above", name(n, tr!("Add Row Above"), tr!("Add {} Rows Above", n)), "alt+up", |s, tx| add_lines(s, Axis::Rows, false, tx))));
+        out.push(Some(("below", name(n, tr!("Add Row Below"), tr!("Add {} Rows Below", n)), "alt+down", |s, tx| add_lines(s, Axis::Rows, true, tx))));
+    }
+    if let Some(n) = cols {
+        out.push(Some(("before", name(n, tr!("Add Column Before"), tr!("Add {} Columns Before", n)), "alt+left", |s, tx| add_lines(s, Axis::Cols, false, tx))));
+        out.push(Some(("after", name(n, tr!("Add Column After"), tr!("Add {} Columns After", n)), "alt+right", |s, tx| add_lines(s, Axis::Cols, true, tx))));
+    }
+    out.push(None);
+    // Сочетание удаляет только то, что выделено целиком, см. `Desk::key`.
+    let minus = if rows.is_none() || cols.is_none() { "mod+minus" } else { "" };
+    if let Some(n) = rows {
+        out.push(Some(("drop-rows", name(n, tr!("Delete Row"), tr!("Delete {} Rows", n)), minus, |s, tx| s.desk().drop_lines(Axis::Rows, tx))));
+    }
+    if let Some(n) = cols {
+        out.push(Some(("drop-columns", name(n, tr!("Delete Column"), tr!("Delete {} Columns", n)), minus, |s, tx| s.desk().drop_lines(Axis::Cols, tx))));
+    }
+    out
+}
+
+/// Меню правой кнопки на ячейках, номерах строк и буквах столбцов.
+fn cells_menu<H: Host>(s: &mut H, at: PointerPress, tx: &mut Tx) {
+    let mut menu = PopupMenu::new()
+        .item(PopupItem::new("cut", tr!("Cut")))
+        .item(PopupItem::new("copy", tr!("Copy")))
+        .item(PopupItem::new("paste", tr!("Paste")))
+        .separator();
+    for item in line_items::<H>(s.sight()) {
+        menu = match item {
+            Some((id, name, keys, _)) => {
+                let item = PopupItem::new(id, name);
+                menu.item(match keys.parse() {
+                    Ok(keys) => item.key_equivalent(keys),
+                    Err(_) => item,
+                })
+            }
+            None => menu.separator(),
+        };
+    }
+    let menu = menu.separator().item(PopupItem::new("clear", tr!("Clear Contents")));
+    tx.popup_menu(menu, at, |s: &mut H, picked, tx| match picked {
+        Some("cut") => s.desk().cut(tx),
+        Some("copy") => s.desk().copy(tx),
+        Some("paste") => paste(s, tx),
+        Some("clear") => s.desk().clear(),
+        Some(id) => {
+            if let Some((_, _, _, f)) = line_items::<H>(s.sight()).into_iter().flatten().find(|i| i.0 == id) {
+                f(s, tx);
+            }
+        }
+        None => {}
+    });
+}
+
 // --- Меню -----------------------------------------------------------------------------------------
 
 fn menu<H: Host>(s: &H) -> Option<El> {
@@ -493,6 +577,15 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                 }));
             }
             "menu-fill"
+        }
+        Menu::Lines => {
+            for item in line_items::<H>(sight) {
+                list = list.child(match item {
+                    Some((_, name, _, f)) => menu_item(&name, false, None, f),
+                    None => ui::menu_line(),
+                });
+            }
+            "menu-lines"
         }
         Menu::More => {
             let items: [(&str, Action<H>); 5] = [

@@ -245,7 +245,8 @@ impl Shift<'_> {
             // Сосед отдаёт свою ширину и тем, кто встал рядом с его отрезком.
             let ours = self.op.insert && (min..=max).contains(&like);
             let (a, b) = if ours { (a.min(new.start), b.max(new.end - 1)) } else { (a, b) };
-            out += &retag(&xml[c.range.clone()], &[("min", Some(&(a + 1).to_string())), ("max", Some(&(b + 1).to_string()))]);
+            out += &retag(&xml[c.range.start..c.inner.start], &[("min", Some(&(a + 1).to_string())), ("max", Some(&(b + 1).to_string()))]);
+            out += &xml[c.inner.start..c.range.end];
         }
         if out.is_empty() {
             e.replace(cols.range.clone(), "");
@@ -406,7 +407,8 @@ fn one(file: &mut Opened, now: &Page, was: &Page, op: Op) -> Result<Changes, Str
         }
     }
     for path in own("vmlDrawing") {
-        let xml = file.pkg.text(&path)?.ok_or_else(unknown)?;
+        // Старые программы пишут сюда перенос строки незакрытым, и Excel такое читает.
+        let xml = file.pkg.text(&path)?.ok_or_else(unknown)?.replace("<br>", "<br/>");
         let mut e = Splices::default();
         parse(&xml)?.nodes().filter(|n| n.name == "shape").for_each(|s| balloon(s, op, &mut e));
         if !e.is_empty() {

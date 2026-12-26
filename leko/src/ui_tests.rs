@@ -561,3 +561,61 @@ fn sheets_switch_and_formulas_point_across_them() {
     assert_eq!(names(&ui), ["Sheet1", "Sheet2"]);
     assert_eq!(ui.0.state.library.doc().sheet.here(), 1, "отмена показывает лист, где что-то изменилось");
 }
+
+/// Строки и столбцы: меню, клавиши, выделение, копия, снятая до вставки, и отмена.
+#[test]
+fn rows_and_columns_are_added_where_they_are_needed() {
+    let mut ui = Ui::new();
+    ui.0.update(shelf::Shell::new_doc);
+    ui.settle();
+    ui.click("A1");
+    ui.paste("Rent\t10\nFood\t20\nTotal\t=SUM(B1:B2)");
+    ui.click("B3");
+    ui.cmd('c');
+    let menu = |ui: &mut Ui, (x, y): (f32, f32), pick: &str| {
+        ui.0.pointer_move(x, y);
+        ui.0.secondary_down(x, y);
+        ui.frame();
+        ui.0.secondary_up(x, y);
+        ui.settle();
+        assert!(ui.0.popup_menu().unwrap().find(pick).is_some(), "{pick}");
+        ui.0.resolve_popup(Some(pick)).unwrap();
+        ui.settle();
+    };
+    let at = ui.at("A2");
+    menu(&mut ui, at, "above");
+    assert_eq!((ui.selection().as_str(), ui.input("A3"), ui.input("B4")), ("A2", "Food".into(), "=SUM(B1:B3)".into()));
+    ui.type_text("Gas");
+    ui.key(Key::Tab);
+    ui.type_text("5");
+    ui.key(Key::Enter);
+    assert_eq!(ui.shown("B4"), "35");
+    // Копию сняли до вставки, а её формула уже знает новые места.
+    ui.click("C4");
+    ui.paste("30");
+    assert_eq!(ui.input("C4"), "=SUM(C1:C3)");
+    ui.cmd('z');
+    // Номер строки выделяет её всю, и пунктов про столбцы в меню нет.
+    let number = (SIDEBAR + 10.0, ui.at("A2").1);
+    menu(&mut ui, number, "drop-rows");
+    assert_eq!((ui.input("A2"), ui.input("B3")), ("Food".into(), "=SUM(B1:B2)".into()));
+    ui.cmd('z');
+    assert_eq!(ui.input("A2"), "Gas");
+    // ⌥ со стрелкой добавляет столько строк, сколько выделено.
+    let (from, to) = (ui.at("A1"), ui.at("A2"));
+    ui.drag(from, to);
+    let alt = Mods { alt: true, ..Mods::default() };
+    ui.key_mods(Key::Down, alt);
+    ui.settle();
+    assert_eq!((ui.selection().as_str(), ui.input("A5"), ui.input("B6")), ("A3:A4", "Food".into(), "=SUM(B1:B5)".into()));
+    ui.click_key("menu-lines");
+    ui.click_key("item-Add Column Before");
+    ui.settle();
+    assert_eq!((ui.input("B5"), ui.input("C6")), ("Food".into(), "=SUM(C1:C5)".into()));
+    // Заполненное до края не выталкиваем, а говорим.
+    ui.0.update(|s: &mut App, _| s.desk().sheet_mut().set(Pos::new(0, 25), "x"));
+    ui.click_key("menu-lines");
+    ui.click_key("item-Add Column Before");
+    ui.settle();
+    assert!(ui.0.state.library.notice.take().unwrap().lines[0].contains("26"));
+}

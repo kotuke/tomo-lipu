@@ -104,8 +104,8 @@ impl Body for Book {
     }
 
     fn shape(&self) -> Option<Value> {
-        let page = |p: &Page| Some((p.id.to_string(), p.lines().0.iter().map(Lines::save).collect::<Vec<_>>().into())).filter(|_| !p.ops().is_empty());
-        let all: Vec<(String, Value)> = self.sheet.pages().iter().filter_map(page).collect();
+        let page = |p: &Page| (p.id.to_string(), p.lines().0.iter().map(Lines::save).collect::<Vec<_>>().into());
+        let all: Vec<(String, Value)> = self.sheet.pages().iter().filter(|p| !p.ops().is_empty()).map(page).collect();
         (!all.is_empty()).then(|| Value::Object(all.into_iter().collect()))
     }
 

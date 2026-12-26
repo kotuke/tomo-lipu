@@ -417,6 +417,12 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
     };
     // Потом строки и столбцы: дальше ячейки сверяются уже по новым местам.
     let mut was = was;
+    // Посчитанное в файле осталось прежним, хотя формулы уже смотрят на другие строки.
+    let mut counted: Vec<(PageId, Pos, Value)> = Vec::new();
+    if now.sheet.pages().iter().any(|p| known.contains(&p.id) && !p.ops().is_empty()) {
+        let all = |p: &Page| p.cells().filter(|c| c.1.starts_with('=')).map(|(at, _, _)| (p.id, at, p.value(at))).collect::<Vec<_>>();
+        counted = was.pages().iter().flat_map(all).collect();
+    }
     for page in now.sheet.pages() {
         let ops = page.ops();
         let old = was.pages().iter().find(|p| p.id == page.id).ok_or_else(unknown)?;
@@ -437,6 +443,11 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
                 Axis::Cols => tr!("There is data beyond column Z, which isn’t shown here. Delete the columns in Excel.").into(),
             });
         }
+        let ours = |c: (PageId, Pos, Value)| if c.0 == page.id { Some((c.0, ops.iter().try_fold(c.1, |p, op| op.pos(p))?, c.2)) } else { Some(c) };
+        counted = counted.into_iter().filter_map(ours).collect();
+    }
+    for (id, p, v) in counted {
+        was.recount(id, p, v);
     }
     let (names, old_names) = (Names::of(&now.sheet), Names::of(&was));
     for page in now.sheet.pages() {

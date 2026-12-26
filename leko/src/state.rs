@@ -7,13 +7,15 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
-use shelf::Shell;
+use shelf::{Notice, Shell, tr};
 use shelf::commands::{self, Lit};
 
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
+use crate::lines::{Axis, Lines, Op, reline};
 use crate::sheet::{HAlign, PageId, Sheet, Style};
 
 pub const GUTTER: f32 = 44.0;
@@ -39,6 +41,8 @@ pub struct Book {
     pub currencies: bool,
     /// Книгу только что прочитали из файла, где числовой формат бывает лишь у чисел. Нужно для сверки.
     pub loose: bool,
+    /// Своя у каждой прочитанной книги: по ней видно, что под редактором уже другая.
+    pub mark: u64,
     /// Что изменил помощник.
     pub lit: Lit<(PageId, Pos)>,
 }
@@ -51,7 +55,9 @@ impl Default for Book {
 
 impl Book {
     pub fn new(sheet: Sheet) -> Self {
-        Self { sheet, whole: true, rows: ROWS, currencies: true, loose: false, lit: Lit::default() }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mark = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self { mark, sheet, whole: true, rows: ROWS, currencies: true, loose: false, lit: Lit::default() }
     }
 
     /// Ширина столбцов открытого листа.
@@ -68,7 +74,7 @@ impl Book {
         self.widths()[..col].iter().sum()
     }
 
-    fn col_at(&self, x: f32) -> usize {
+    pub fn col_at(&self, x: f32) -> usize {
         let mut right = 0.0;
         self.widths()
             .iter()
@@ -101,6 +107,7 @@ pub enum Menu {
     Format,
     Color,
     Fill,
+    Lines,
     More,
 }
 
@@ -113,6 +120,39 @@ struct Copied {
     cut: bool,
     /// Имя листа, с которого скопировали.
     page: (PageId, String),
+    /// Строки и столбцы в тот момент: после вставки новых формулы копии сдвигаются вслед за листом.
+    shape: Shape,
+}
+
+/// Какими были строки и столбцы на листах книги.
+#[derive(Clone, Default)]
+struct Shape {
+    book: u64,
+    pages: Vec<(PageId, [Lines; 2])>,
+}
+
+impl Shape {
+    fn of(book: &Book) -> Self {
+        Self { book: book.mark, pages: book.sheet.pages().iter().map(|p| (p.id, p.lines().0.clone())).collect() }
+    }
+
+    /// Что с тех пор вставили и удалили. У другой книги сравнивать нечего.
+    fn ops(&self, book: &Book) -> Vec<(PageId, String, Op)> {
+        let mut out = Vec::new();
+        for p in book.sheet.pages().iter().filter(|_| self.book == book.mark) {
+            let Some((_, [rows, cols])) = self.pages.iter().find(|(id, _)| *id == p.id) else { continue };
+            let [now_rows, now_cols] = p.lines().0;
+            let ops = rows.ops(now_rows, Axis::Rows).into_iter().chain(cols.ops(now_cols, Axis::Cols));
+            out.extend(ops.map(|op| (p.id, p.name.to_lowercase(), op)));
+        }
+        out
+    }
+}
+
+/// Новое место ячейки. Удалённую заменяет та, что встала на её место.
+fn follow(op: Op, p: Pos) -> Pos {
+    let p = op.pos(p).unwrap_or_else(|| op.axis.with(p, op.at));
+    Pos::new(p.row.min(ROWS - 1), p.col.min(COLS - 1))
 }
 
 /// Где стоит курсор и что сейчас правят. Сама таблица лежит у окна.
@@ -136,6 +176,8 @@ pub struct Editor {
     shown: PageId,
     /// Где остановились на других листах.
     spots: HashMap<PageId, Spot>,
+    /// Строки и столбцы, по которым расставлены выделение и правка.
+    shape: Shape,
     /// Ссылка, которую только что вписали мышью.
     pub pointed: Option<Pointed>,
     /// Лист, который сейчас переименовывают, и поле с именем.
@@ -240,10 +282,33 @@ pub fn key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if ev.key == Key::Command('v') {
-        tx.read_clipboard(|s: &mut H, c, tx| s.desk().paste(c.text(), tx));
+        paste(s, tx);
+        return true;
+    }
+    // Как в Numbers: ⌥ со стрелкой добавляет строку или столбец с этой стороны.
+    let side = match ev.key {
+        Key::Up => Some((Axis::Rows, false)),
+        Key::Down => Some((Axis::Rows, true)),
+        Key::Left => Some((Axis::Cols, false)),
+        Key::Right => Some((Axis::Cols, true)),
+        _ => None,
+    };
+    if let Some((axis, after)) = side.filter(|_| ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.shift) {
+        add_lines(s, axis, after, tx);
         return true;
     }
     s.desk().key(ev, tx)
+}
+
+pub fn paste<H: Host>(_: &mut H, tx: &mut Tx) {
+    tx.read_clipboard(|s: &mut H, c, tx| s.desk().paste(c.text(), tx));
+}
+
+/// Добавляет строки или столбцы. Если места нет, об этом говорит окошко.
+pub fn add_lines<H: Host>(s: &mut H, axis: Axis, after: bool, tx: &mut Tx) {
+    if let Err(why) = s.desk().add_lines(axis, after, tx) {
+        s.library_mut().notice = Some(Notice { title: tr!("Can’t add rows or columns").into(), lines: vec![why] });
+    }
 }
 
 impl Desk<'_> {
@@ -259,6 +324,7 @@ impl Desk<'_> {
     pub fn sync_field(&mut self) {
         if self.shown == 0 {
             self.shown = self.sheet().here_id();
+            self.editor.shape = Shape::of(self.book);
         }
         let text = format::shown(self.sheet().input(self.anchor));
         self.field.replace_text(text);
@@ -274,6 +340,11 @@ impl Desk<'_> {
 
     /// Прокручивает сетку ровно настолько, чтобы ячейка вышла из-под закреплённых заголовков.
     fn reveal(&self, p: Pos, tx: &mut Tx) {
+        self.reveal_along(Axis::Rows, p, tx);
+        self.reveal_along(Axis::Cols, p, tx);
+    }
+
+    fn reveal_along(&self, axis: Axis, p: Pos, tx: &mut Tx) {
         let ScrollPos { offset: [ox, oy], viewport: [vw, vh], .. } = self.scroll.get();
         if vw <= 0.0 || vh <= 0.0 {
             return;
@@ -288,11 +359,9 @@ impl Desk<'_> {
             }
         };
         let doc = &*self.book;
-        if let Some(x) = shift(doc.col_x(p.col), doc.widths()[p.col], ox, vw - GUTTER) {
-            tx.scroll_to_x(GRID, x);
-        }
-        if let Some(y) = shift(p.row as f32 * ROW, ROW, oy, vh - HEADER) {
-            tx.scroll_to_y(GRID, y);
+        match axis {
+            Axis::Cols => shift(doc.col_x(p.col), doc.widths()[p.col], ox, vw - GUTTER).map_or((), |x| tx.scroll_to_x(GRID, x)),
+            Axis::Rows => shift(p.row as f32 * ROW, ROW, oy, vh - HEADER).map_or((), |y| tx.scroll_to_y(GRID, y)),
         }
     }
 
@@ -320,6 +389,7 @@ impl Desk<'_> {
     pub fn enter(&mut self, tx: &mut Tx) {
         self.spots.clear();
         self.naming = None;
+        self.editor.shape = Shape::of(self.book);
         self.arrive(tx);
     }
 
@@ -415,7 +485,77 @@ impl Desk<'_> {
             self.shown = self.sheet().here_id();
             (self.anchor, self.head, self.editing) = (Pos::default(), Pos::default(), None);
         }
+        self.resettle();
         if self.editing.is_none() {
+            self.sync_field();
+        }
+    }
+
+    // --- Строки и столбцы -------------------------------------------------------------------------
+
+    /// Строки сдвинулись: выделение и начатая правка идут за своими ячейками.
+    fn resettle(&mut self) {
+        let ops = self.shape.ops(self.book);
+        self.editor.shape = Shape::of(self.book);
+        let e = &mut *self.editor;
+        for (page, _, op) in ops {
+            if page == e.shown {
+                (e.anchor, e.head) = (follow(op, e.anchor), follow(op, e.head));
+            }
+            if let Some(s) = e.spots.get_mut(&page) {
+                (s.anchor, s.head) = (follow(op, s.anchor), follow(op, s.head));
+            }
+            if let Some(ed) = e.editing.as_mut().filter(|ed| ed.page == page) {
+                match op.pos(ed.pos) {
+                    Some(p) => ed.pos = p,
+                    None => e.editing = None,
+                }
+            }
+            (e.pointed, e.filling) = (None, None);
+        }
+    }
+
+    /// Вставляет перед выделением или после него столько же строк или столбцов и выделяет новые.
+    pub fn add_lines(&mut self, axis: Axis, after: bool, tx: &mut Tx) -> Result<(), String> {
+        self.commit(tx);
+        self.menu = None;
+        let Some(count) = self.selection().picked(axis) else { return Ok(()) };
+        let r = self.selection();
+        let at = if after { axis.of(r.hi) + 1 } else { axis.of(r.lo) };
+        self.sheet_mut().insert(axis, at, count, Some(Sheet::like(at)))?;
+        self.resettle();
+        self.stand(axis, axis.with(r.lo, at), axis.with(r.hi, at + count - 1), tx);
+        Ok(())
+    }
+
+    /// Удаляет выделенные строки или столбцы. Выделение остаётся на том же месте.
+    pub fn drop_lines(&mut self, axis: Axis, tx: &mut Tx) {
+        self.commit(tx);
+        self.menu = None;
+        let Some(count) = self.selection().picked(axis) else { return };
+        let (anchor, head) = (self.anchor, self.head);
+        let at = axis.of(self.selection().lo);
+        self.sheet_mut().delete(axis, at, count);
+        self.resettle();
+        self.stand(axis, anchor, head, tx);
+    }
+
+    /// Выделяет строки и прокручивает к ним, а поперёк сетка остаётся на месте: у строки, выделенной
+    /// целиком, край далеко справа.
+    fn stand(&mut self, axis: Axis, anchor: Pos, head: Pos, tx: &mut Tx) {
+        (self.anchor, self.head) = (anchor, head);
+        self.sync_field();
+        self.reveal_along(axis, head, tx);
+    }
+
+    /// Правая кнопка: щелчок мимо выделения сначала переносит его.
+    pub fn aim(&mut self, lo: Pos, hi: Pos, tx: &mut Tx) {
+        let r = self.selection();
+        if r.contains(lo) && r.contains(hi) {
+            self.commit(tx);
+        } else {
+            self.commit(tx);
+            (self.anchor, self.head) = (lo, hi);
             self.sync_field();
         }
     }
@@ -570,13 +710,10 @@ impl Desk<'_> {
             Key::Command('z') if shift => return self.travel(Sheet::redo, tx),
             Key::Command('z') => return self.travel(Sheet::undo, tx),
             Key::Command('c') => self.copy(tx),
-            Key::Command('x') => {
-                self.copy(tx);
-                if let Some(c) = &mut self.copied {
-                    c.cut = true;
-                }
-                self.clear();
-            }
+            Key::Command('x') => self.cut(tx),
+            // Удаляются только выделенные целиком: за одной ячейкой строку никто удалять не собирался.
+            Key::Command('-') if self.selection().picked(Axis::Cols).is_none() => self.drop_lines(Axis::Rows, tx),
+            Key::Command('-') if self.selection().picked(Axis::Rows).is_none() => self.drop_lines(Axis::Cols, tx),
             Key::Command('a') => {
                 self.anchor = Pos::default();
                 self.head = Pos::new(ROWS - 1, COLS - 1);
@@ -723,6 +860,7 @@ impl Desk<'_> {
         self.remember();
         let was = self.sheet().here_id();
         f(self.sheet_mut());
+        self.resettle();
         // Отмена открывает тот лист, где что-то изменилось.
         if self.sheet().here_id() == was { self.sync_field() } else { self.arrive(tx) }
         true
@@ -817,7 +955,15 @@ impl Desk<'_> {
 
     // --- Буфер обмена -------------------------------------------------------------------------
 
-    fn copy(&mut self, tx: &mut Tx) {
+    pub fn cut(&mut self, tx: &mut Tx) {
+        self.copy(tx);
+        if let Some(c) = &mut self.copied {
+            c.cut = true;
+        }
+        self.clear();
+    }
+
+    pub fn copy(&mut self, tx: &mut Tx) {
         let r = self.sheet().used(self.selection());
         let rows = |f: &dyn Fn(Pos) -> String| {
             (r.lo.row..=r.hi.row)
@@ -839,7 +985,7 @@ impl Desk<'_> {
             .collect();
         let page = &self.sheet().pages()[self.sheet().here()];
         let page = (page.id, page.name.clone());
-        self.copied = Some(Copied { from: r, text: text.clone(), cells, cut: false, page });
+        self.copied = Some(Copied { from: r, text: text.clone(), cells, cut: false, page, shape: Shape::of(self.book) });
         tx.copy(text);
     }
 
@@ -848,14 +994,19 @@ impl Desk<'_> {
         let inside = |p: &Pos| p.row < ROWS && p.col < COLS;
         // Если в буфере всё ещё наша копия, вставляем формулы и оформление, а не показанный текст.
         let own = self.copied.as_ref().filter(|c| c.text == text);
+        let ops = own.map(|c| c.shape.ops(self.book)).unwrap_or_default();
         let cells: Vec<(Pos, String, Option<Style>)> = if let Some(Copied { from, cells, cut, page, .. }) = own {
             let moved = *cut && page.0 != self.sheet().here_id();
-            let (dr, dc) = (
-                o.row as isize - from.lo.row as isize,
-                o.col as isize - from.lo.col as isize,
-            );
+            let from = ops.iter().filter(|(id, _, _)| *id == page.0).fold(from.lo, |p, (_, _, op)| follow(*op, p));
+            let (dr, dc) = (o.row as isize - from.row as isize, o.col as isize - from.col as isize);
+            let most = Pos::new(ROWS - 1, COLS - 1);
             grid(o, cells.iter().map(|r| r.iter().cloned()))
-                .map(|(p, (input, style))| {
+                .map(|(p, (mut input, style))| {
+                    for (id, name, op) in &ops {
+                        if input.starts_with('=') {
+                            input = reline(&input, name, *id == page.0, *op, most);
+                        }
+                    }
                     let input = match input.starts_with('=') {
                         true if moved => crate::formula::qualify(&input, &page.1),
                         true if !cut => crate::formula::shift(&input, dr, dc),

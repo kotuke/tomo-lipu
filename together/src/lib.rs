@@ -131,6 +131,14 @@ impl Body for Any {
         }
     }
 
+    fn shape(&self) -> Option<Value> {
+        each!(self, b => b.shape())
+    }
+
+    fn synced(&mut self, shape: &Value) {
+        each!(self, b => b.synced(shape));
+    }
+
     fn is_outdated(&self) -> bool {
         each!(self, b => b.is_outdated())
     }

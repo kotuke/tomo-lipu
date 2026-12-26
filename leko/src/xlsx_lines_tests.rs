@@ -200,7 +200,8 @@ fn real_workbooks_take_new_rows() {
         if plain.is_err() {
             continue;
         }
-        let mut steps: Vec<(&str, Box<dyn Fn(&mut Sheet) -> bool>)> = Vec::new();
+        type Step = Box<dyn Fn(&mut Sheet) -> bool>;
+        let mut steps: Vec<(&str, Step)> = Vec::new();
         let middle = last.row / 2;
         steps.push(("строка", Box::new(move |s| s.insert(Axis::Rows, middle, 2, middle.checked_sub(1)).is_ok())));
         steps.push(("столбец", Box::new(move |s| s.insert(Axis::Cols, 1, 1, Some(0)).is_ok())));
@@ -235,4 +236,42 @@ fn real_workbooks_take_new_rows() {
         }
     }
     println!("верно {good}, разошлось {bad}");
+}
+
+/// Сверяет `$OFFICE/out` с тем, что после своего пересчёта записал LibreOffice в `$OFFICE/lo`.
+#[test]
+#[ignore = "нужны файлы из других программ"]
+fn libreoffice_agrees() {
+    let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
+    let (mut cells, mut wrong, mut files) = (0, 0, 0);
+    for e in std::fs::read_dir(dir.join("lo")).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(mut theirs) = read(std::fs::read(&path).unwrap()) else { continue };
+        let ours = read(std::fs::read(dir.join("out").join(&name)).unwrap()).unwrap().remove(0).body.sheet;
+        let theirs = theirs.remove(0).body.sheet;
+        files += 1;
+        let mut shown = 0;
+        for (a, b) in ours.pages().iter().zip(theirs.pages()) {
+            for (p, input, _) in a.cells().filter(|c| c.1.starts_with('=')) {
+                cells += 1;
+                if !near(&a.value(p), &b.value(p)) && a.display(p) != b.display(p) {
+                    wrong += 1;
+                    shown += 1;
+                    if shown < 4 {
+                        println!("{name}: {} {p} {input}: {:?} | {:?} {:?}", a.name, a.display(p), b.input(p), b.display(p));
+                    }
+                }
+            }
+        }
+    }
+    println!("файлов {files}, формул {cells}, иначе {wrong}");
+}
+
+/// Программы, которые сами не считают, показывают записанное в файле: после удаления это новые суммы.
+#[test]
+fn sums_in_the_file_are_counted_again() {
+    let out = edit(&rich(), |s| s.delete(Axis::Rows, 2, 1)).unwrap();
+    assert!(one(&out).contains("<f>SUM(A2:A3)</f><v>40</v>"), "{}", one(&out));
+    assert!(part(&out, "xl/worksheets/sheet2.xml").contains("<f>SUM(One!A2:A3)</f><v>40</v>"));
 }

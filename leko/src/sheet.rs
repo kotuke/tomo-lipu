@@ -669,6 +669,12 @@ impl Sheet {
 
     // --- Строки и столбцы -----------------------------------------------------------------------
 
+    /// У кого новые строки перед местом `at` берут оформление. Обычно это строка выше, но под шапкой
+    /// нужна первая строка с данными.
+    pub fn like(at: usize) -> usize {
+        if at > 1 { at - 1 } else { at }
+    }
+
     /// Вставляет `count` строк или столбцов перед местом `at`. Оформление они берут у соседа `like`.
     pub fn insert(&mut self, axis: Axis, at: usize, count: usize, like: Option<usize>) -> Result<(), String> {
         let last = self.page().cells.iter().filter(|(_, c)| !c.input.is_empty()).map(|(p, _)| axis.of(*p) + 1).max().unwrap_or(0);
@@ -742,6 +748,13 @@ impl Sheet {
             self.reline_others(at, &name, *op);
         }
         self.recalc_all();
+    }
+
+    /// Формула в файле посчитана иначе, чем здесь.
+    pub fn recount(&mut self, id: PageId, p: Pos, v: Value) {
+        if let Some(at) = self.place_of(id).filter(|at| self.pages[*at].values.contains_key(&p)) {
+            self.pages[at].values.insert(p, v);
+        }
     }
 
     /// Файл теперь такой же: номера его строк и столбцов известны.

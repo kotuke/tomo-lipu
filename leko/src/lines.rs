@@ -28,6 +28,13 @@ impl Axis {
     }
 }
 
+impl Range {
+    /// Сколько здесь строк или столбцов. `None`, если выделены все: столбец целиком это не строки.
+    pub fn picked(self, axis: Axis) -> Option<usize> {
+        Some(axis.of(self.hi) - axis.of(self.lo) + 1).filter(|n| *n < axis.count())
+    }
+}
+
 /// Вставка или удаление `count` строк или столбцов, начиная с места `at`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Op {
