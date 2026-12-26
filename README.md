@@ -36,8 +36,9 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 
 Leko reads and edits Numbers files by itself, Apple's app isn't needed. Every table
 becomes a sheet. Some things can only be changed in Numbers: formulas that use other
-tables or whole columns, the list of sheets, and the size of tables with totals,
-filters or categories. Leko says so instead of saving a damaged file.
+tables or whole columns, the list of sheets, and the rows and columns of tables with
+filters, conditional highlighting or categories, or of tables that formulas elsewhere
+use. Leko says so instead of saving a damaged file.
 
 Files from Word and Excel 97–2003, RTF and OpenDocument open without any other
 program. Edits stay in the copy on your Mac, the original file doesn't change, and
