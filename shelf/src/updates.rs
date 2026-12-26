@@ -94,7 +94,7 @@ pub(crate) enum State {
     Latest,
     Loading(Version),
     /// Лежит рядом, проверено и ждёт перезапуска.
-    Ready(Version, PathBuf),
+    Ready(Version, PathBuf, Option<(u64, Vec<u8>)>),
     /// Уже на месте старого.
     Installed,
     /// Собрано на этом компьютере, а не выпущено: такую копию сеть не заменяет.
@@ -168,7 +168,7 @@ impl Updates {
 
     pub(crate) fn ready(&self) -> Option<Version> {
         match self.state {
-            State::Ready(v, _) => Some(v),
+            State::Ready(v, ..) => Some(v),
             _ => None,
         }
     }
@@ -258,11 +258,11 @@ impl Updates {
     }
 
     fn install(&mut self) {
-        let (State::Ready(version, new), Some(s)) = (&self.state, &self.source) else { return };
+        let (State::Ready(version, new, proof), Some(s)) = (&self.state, &self.source) else { return };
         let done = if cfg!(windows) {
             // Записи может и не быть: тогда о неудаче скажет только прежний номер версии.
             let _ = fs::write(self.folder.join(TRIED_FILE), version.to_string());
-            run_installer(new, parent(&s.app), self.relaunch)
+            check_installer(new, proof.as_ref()).and_then(|_| run_installer(new, parent(&s.app), self.relaunch))
         } else {
             swap(&s.app, new, &s.dir.join("old.app"))
         };
@@ -294,9 +294,9 @@ impl Source {
             (exe, PathBuf::from(cache).join(name).join("update"))
         } else {
             let app = exe.ancestors().nth(3).filter(|a| a.extension().is_some_and(|e| e == "app"))?.to_path_buf();
-        if app.components().any(|c| c.as_os_str() == "AppTranslocation") {
-            return None;
-        }
+            if app.components().any(|c| c.as_os_str() == "AppTranslocation") {
+                return None;
+            }
             let caches = PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches");
             (app, caches.join(bundle_id(name, feed)).join("update"))
         };
@@ -330,7 +330,7 @@ impl Source {
         if app.is_err() {
             let _ = fs::remove_dir_all(&self.dir);
         }
-        app.map(|a| State::Ready(release.version, a)).map_err(State::Failed)
+        app.map(|a| State::Ready(release.version, a, release.proof)).map_err(State::Failed)
     }
 
     /// `None`, если для этой системы ничего не выпускали.
@@ -500,6 +500,23 @@ fn swap(app: &Path, new: &Path, old: &Path) -> io::Result<()> {
     fs::rename(new, app).inspect_err(|_| {
         let _ = fs::rename(old, app);
     })
+}
+
+// Между скачиванием и выходом могут пройти дни. Установщик из кеша снова сверяем с подписью.
+fn check_installer(file: &Path, proof: Option<&(u64, Vec<u8>)>) -> io::Result<()> {
+    let bad = || io::Error::from(io::ErrorKind::InvalidData);
+    let (size, hash) = proof.ok_or_else(bad)?;
+    let mut src = fs::File::open(file)?.take(size + 1);
+    let mut sum = digest::Context::new(&digest::SHA256);
+    let mut chunk = vec![0; 64 << 10];
+    loop {
+        let n = src.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        sum.update(&chunk[..n]);
+    }
+    (src.limit() == 1 && sum.finish().as_ref() == hash).then_some(()).ok_or_else(bad)
 }
 
 /// Запускает установщик Windows. Он сам дождётся, пока программа закроется.

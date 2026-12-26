@@ -68,7 +68,7 @@ fn a_ready_update_takes_the_place_of_the_app_on_quit() {
     let mut u = updates(&dir, String::new());
     let new = dir.0.join("update/new/Leko.app");
     app(&new, "0.1.5");
-    u.state = State::Ready(Version([0, 1, 5]), new);
+    u.state = State::Ready(Version([0, 1, 5]), new, None);
     u.farewell();
     assert_eq!(u.state, State::Installed);
     assert_eq!(version_of(&dir.0.join("Leko.app")), Ok(Version([0, 1, 5])));
@@ -80,7 +80,7 @@ fn the_old_version_stays_when_the_new_one_cannot_be_installed() {
     let dir = Temp::new("update-rollback");
     let mut u = updates(&dir, String::new());
     fs::create_dir_all(dir.0.join("update")).unwrap();
-    u.state = State::Ready(Version([0, 1, 5]), dir.0.join("update/new/Leko.app"));
+    u.state = State::Ready(Version([0, 1, 5]), dir.0.join("update/new/Leko.app"), None);
     assert!(!u.restart());
     assert!(matches!(&u.state, State::Failed(why) if why.starts_with("Can’t replace Leko")));
     assert_eq!(version_of(&dir.0.join("Leko.app")), Ok(Version([0, 1, 4])));
@@ -181,4 +181,17 @@ fn an_installer_that_failed_is_told_about_once() {
     let u = start("0.1.4");
     assert!(u.shown && matches!(&u.state, State::Failed(why) if why.contains("0.1.5") && why.contains("example.com")));
     assert!(!start("0.1.4").shown);
+}
+
+#[test]
+fn installer_changed_while_waiting_for_exit() {
+    let dir = Temp::new("update-cache");
+    fs::create_dir_all(&dir.0).unwrap();
+    let file = dir.0.join("setup.exe");
+    fs::write(&file, b"good").unwrap();
+    let proof = (4, digest::digest(&digest::SHA256, b"good").as_ref().to_vec());
+    check_installer(&file, Some(&proof)).unwrap();
+    fs::write(&file, b"fake").unwrap();
+    assert!(check_installer(&file, Some(&proof)).is_err());
+    assert!(check_installer(&file, None).is_err());
 }

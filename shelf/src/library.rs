@@ -778,6 +778,10 @@ impl<B: Body> Library<B> {
         changed
     }
 
+    pub(crate) fn unsaved(&self) -> bool {
+        self.folder.is_some() && self.docs.iter().any(|d| d.dirty && !d.leaving)
+    }
+
     /// Последнее сохранение перед выходом, без ожидания паузы.
     pub fn save_now(&mut self, now: i64) {
         self.notice(0.0, now);

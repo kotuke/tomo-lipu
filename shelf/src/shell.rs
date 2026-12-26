@@ -659,6 +659,10 @@ pub trait Shell: Sized + 'static {
     fn hold(&mut self, tx: &mut Tx) -> bool {
         self.finish(tx);
         let lib = self.library_mut();
+        if lib.unsaved() {
+            tx.request_poll();
+            return true;
+        }
         if lib.closing.is_some() || !lib.is_unsent() {
             return false;
         }
@@ -747,6 +751,14 @@ pub trait Shell: Sized + 'static {
     }
 
     fn restart_to_update(&mut self, tx: &mut Tx) {
+        // При ошибке записи оставляем окно открытым и показываем причину вместо перезапуска.
+        self.finish(tx);
+        if self.library().unsaved() {
+            if let Some(u) = &mut self.library_mut().updates {
+                u.shown = false;
+            }
+            return;
+        }
         if let Some(u) = &mut self.library_mut().updates {
             if u.restart() {
                 return tx.quit();

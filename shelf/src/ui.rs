@@ -1408,7 +1408,7 @@ fn updates_dialog<S: Shell>(s: &S) -> Option<El> {
         State::Idle | State::Checking => tr!("Checking for updates…").to_owned(),
         State::Latest => tr!("This is the latest version.").into(),
         State::Loading(v) => tr!("Downloading version {}…", v),
-        State::Ready(v, _) => tr!("Version {} is ready. {} saves your work, closes and opens again. If you just quit, it updates then.", v, name),
+        State::Ready(v, ..) => tr!("Version {} is ready. {} saves your work, closes and opens again. If you just quit, it updates then.", v, name),
         State::Installed => tr!("Updated. Open {} again to use the new version.", name),
         State::Local => tr!("This copy can’t update itself. Download the app again to get updates.").into(),
         State::Failed(why) => why.clone(),
