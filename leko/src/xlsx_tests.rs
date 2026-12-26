@@ -171,12 +171,15 @@ fn values_and_styles_are_read() {
     assert_eq!((st.bold, st.italic, st.color, st.fill), (true, false, Some(0xFF0000), Some(0x00FF00)));
     assert_eq!((st.align, st.format), (Some(HAlign::Center), Format::Date));
     assert_eq!(docs[0].body.widths()[1..4], [140.0, 140.0, 104.0]);
-    assert_eq!(notes, [
-        "2 cells beyond column ZZ or row 10,000 were left out.",
-        "1 hidden row or column is now visible.",
-        "1 amount lost its currency symbol.",
-        "2 times became text.",
-    ]);
+    assert_eq!(
+        notes,
+        [
+            "2 cells beyond column ZZ or row 10,000 were left out.",
+            "1 hidden row or column is now visible.",
+            "1 amount lost its currency symbol.",
+            "1 time became text.",
+        ]
+    );
 }
 
 #[test]
@@ -186,7 +189,7 @@ fn formulas_stay_only_while_they_agree_with_excel() {
         r#"<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="0"/><v>2</v></c></row>"#,
         r#"<row r="3"><c r="A3"><v>3</v></c><c r="B3"><f t="shared" si="0"/><v>3</v></c></row>"#,
         // Неизвестная функция, она же под IFERROR, другой лист и расхождение в значении.
-        r#"<row r="4"><c r="A4"><f>MEDIAN(A1:A3)</f><v>2</v></c><c r="B4"><f>IFERROR(VLOOKUP(1,A1:B3,2),"none")</f><v>1</v></c>"#,
+        r#"<row r="4"><c r="A4"><f>UNKNOWN(A1:A3)</f><v>2</v></c><c r="B4"><f>IFERROR(UNKNOWN(1,A1:B3,2),"none")</f><v>1</v></c>"#,
         r#"<c r="C4"><f>Other!A1</f><v>7</v></c><c r="D4"><f>ROUND(-2.5,0)*A1</f><v>-99</v></c><c r="E4"><f>D4+1</f><v>-98</v></c></row>"#,
         r#"<row r="5"><c r="A5"><f>1/0</f><v>1</v></c><c r="B5"><f>1/0</f></c><c r="C5" t="e"><f>LOOKUP(1)</f><v>#N/A</v></c></row></sheetData>"#,
     ))
@@ -221,7 +224,8 @@ fn values_from_programs_that_do_not_calculate_are_not_trusted() {
     let (s, notes) = f.one();
     assert_eq!((s.input(at("B1")), s.display(at("B1")).as_str()), ("=A1*2", "4"));
     assert_eq!([s.input(at("C1")), s.input(at("D1"))], ["=MEDIAN(A1)"; 2]);
-    assert_eq!(notes, ["2 formulas use something Leko can’t calculate."]);
+    assert!(notes.is_empty());
+    assert_eq!([s.display(at("C1")), s.display(at("D1"))], ["2", "2"]);
 }
 
 #[test]
@@ -238,11 +242,11 @@ fn dates_from_the_1904_system_are_shifted() {
     f.workbook = r#"<workbookPr date1904="1"/>"#;
     f.styles = r#"<cellXfs><xf/><xf numFmtId="14"/></cellXfs>"#;
     assert_eq!(f.one().0.display(at("A1")), "Jan 1, 1904");
-    assert_eq!(from_serial(1.0, false), -25_567.0);
-    for days in [-25_567.0, -25_509.0, -25_508.0, 0.0, 20_000.0] {
-        assert_eq!(from_serial(to_serial(days).unwrap(), false), days);
+    assert_eq!(from_serial(1.0, false), 1.0);
+    assert_eq!(from_serial(0.0, true), 1462.0);
+    for n in [1.0, 59.0, 60.0, 61.0, 25_569.0, 46_123.0] {
+        assert_eq!(format::parse_input(&format::date(n).unwrap()).0, Value::Num(n));
     }
-    assert_eq!(to_serial(-25_568.0), None);
 }
 
 #[test]
@@ -363,4 +367,42 @@ fn imported_layout_and_styles_survive_partial_changes() {
     let xml = Package::open(recolored.clone()).unwrap().text("xl/st.xml").unwrap().unwrap();
     assert!(xml.contains(r#"<left style="dashDot"><color rgb="FF00DEAD"/></left>"#));
     assert!(is_same(&b, &read(recolored).unwrap()[0].body));
+}
+
+#[test]
+fn yesterday_is_not_a_reason_to_freeze_dependents() {
+    let file = File {
+        workbook: "",
+        strings: "",
+        styles: r#"<cellXfs><xf/><xf numFmtId="14"/></cellXfs>"#,
+        sheets: vec![
+            r#"<sheetData><row><c r="A1" s="1"><f>TODAY()</f><v>32000</v></c><c r="B1"><f>RAND()</f><v>4</v></c></row></sheetData>"#,
+            r#"<sheetData><row><c r="A1"><f>S0!A1+1</f><v>32001</v></c><c r="B1"><f>SUM(S0!A1:B1)</f><v>32004</v></c><c r="C1"><f>INDIRECT("S0!A1")</f><v>32000</v></c></row></sheetData>"#,
+        ],
+    };
+    let a = file.open().remove(0).body;
+    let b = file.open().remove(0).body;
+    assert!(is_same(&a, &b));
+    let p = &a.sheet.pages()[1];
+    assert_eq!(p.input(at("A1")), "=S0!A1+1");
+    assert_eq!(p.input(at("B1")), "=SUM(S0!A1:B1)");
+    assert_eq!(p.input(at("C1")), "=INDIRECT(\"S0!A1\")");
+    assert_eq!(p.value(at("C1")), a.sheet.value(at("A1")));
+    assert_ne!(p.value(at("C1")), Value::Num(32000.0));
+}
+
+#[test]
+fn future_names_are_excel_only_and_never_change_quoted_text() {
+    let mut b =
+        File::sheet(r#"<sheetData><row><c r="A1"><v>5</v></c><c r="B1"><f>_xlfn._xlws.XLOOKUP(5,A1,A1)</f><v>5</v></c></row></sheetData>"#)
+            .open()
+            .remove(0)
+            .body;
+    assert_eq!(b.sheet.input(at("B1")), "=XLOOKUP(5,A1,A1)");
+    b.sheet.set(at("C1"), "=TEXTJOIN(\";\",TRUE,\"XLOOKUP(\",{1,2;3,4})");
+    let mut pkg = Package::open(write(&b).unwrap()).unwrap();
+    let xml = pkg.part("xl/worksheets/sheet1.xml").unwrap().unwrap();
+    let mut formulas = xml.child("sheetData").unwrap().all("row").flat_map(|r| r.all("c")).filter_map(|c| c.child("f").map(Node::text));
+    assert_eq!(formulas.next().unwrap(), "_xlfn.XLOOKUP(5,A1,A1)");
+    assert_eq!(formulas.next().unwrap(), "_xlfn.TEXTJOIN(\";\",TRUE,\"XLOOKUP(\",{1,2;3,4})");
 }

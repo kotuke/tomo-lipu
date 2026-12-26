@@ -832,3 +832,27 @@ fn cell_toolbar_stays_reachable_in_the_smallest_window() {
     ui.click_key("item-No Borders");
     assert!(ui.0.state.sight().menu.is_none());
 }
+
+#[test]
+fn completing_a_function_keeps_the_caret_in_its_arguments() {
+    let mut ui = Ui::new();
+    ui.click("G8");
+    ui.click_key(BAR_FIELD);
+    ui.type_text("=сум");
+    assert!(ui.0.find("hint-SUMIFS").is_some());
+    ui.key(Key::Down);
+    ui.key(Key::Tab);
+    assert_eq!(ui.0.state.sight().field.text, "=SUMIF(");
+    ui.type_text("C2:C10,\">2000\")");
+    ui.key(Key::Enter);
+    assert_eq!(ui.shown("G8"), "2400");
+    ui.click("G9");
+    ui.type_text("=TOD");
+    ui.key(Key::Enter);
+    assert_eq!(ui.0.state.sight().field.text, "=TODAY()");
+    ui.key(Key::Enter);
+    assert_eq!(ui.input("G9"), "=TODAY()");
+    ui.click("G10");
+    ui.type_text("=\"SUM");
+    assert!(ui.0.find("functions").is_none());
+}

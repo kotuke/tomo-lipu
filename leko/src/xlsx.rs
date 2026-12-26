@@ -71,18 +71,9 @@ const BLACK: u32 = 0;
 
 // ── Даты ────────────────────────────────────────────────────────────────────────────────────────
 
-/// Дни от 1970-01-01 из порядкового номера Excel. Он считает 1900 год високосным, поэтому номера
-/// до 1 марта 1900 года сдвинуты на день.
+/// В книгах со старым календарём Mac отсчёт начинается с 1904 года.
 fn from_serial(n: f64, since_1904: bool) -> f64 {
-    let n = if since_1904 { n + 1462.0 } else { n };
-    if n < 60.0 { n - 25_568.0 } else { n - 25_569.0 }
-}
-
-/// `None` для дат раньше 1900 года: в Excel их нет.
-fn to_serial(days: f64) -> Option<f64> {
-    let n = days + 25_569.0;
-    let n = if n < 61.0 { n - 1.0 } else { n };
-    (n >= 1.0).then_some(n)
+    if since_1904 { n + 1462.0 } else { n }
 }
 
 // ── Числовые форматы ────────────────────────────────────────────────────────────────────────────
@@ -92,7 +83,7 @@ enum Kind {
     Cell(Format),
     /// Валюта, которой в приложении нет.
     OtherCurrency,
-    /// Дата, время или то и другое. Времени в приложении нет, такие ячейки становятся текстом.
+    /// Время суток, дата со временем или длительность.
     Time { date: bool, elapsed: bool },
 }
 
@@ -101,7 +92,9 @@ impl Kind {
         match self {
             Self::Cell(f) => f,
             Self::OtherCurrency => Format::Number,
-            Self::Time { .. } => Format::General,
+            Self::Time { elapsed: true, .. } => Format::General,
+            Self::Time { date: true, .. } => Format::DateTime,
+            Self::Time { .. } => Format::Time,
         }
     }
 }
@@ -188,7 +181,7 @@ fn clock(days: f64, date: bool, elapsed: bool) -> String {
     // Секунды округляем до выделения суток: 0.99999… это полночь следующего дня.
     let total = (days * 86_400.0).round();
     let (day, secs) = ((total / 86_400.0).floor(), total.rem_euclid(86_400.0) as u64);
-    let hours = secs / 3600 + if elapsed { day.max(0.0) as u64 * 24 } else { 0 };
+    let hours = secs / 3600 + if elapsed { (day.max(0.0) as u64).saturating_mul(24).min(u64::MAX - 24) } else { 0 };
     let mut out = if date { format::date(day).unwrap_or_default() + " " } else { String::new() };
     let _ = write!(out, "{hours}:{:02}", secs / 60 % 60);
     if secs % 60 != 0 {
@@ -685,13 +678,14 @@ fn read_cells(root: &Node, cx: &Context, layout: &mut Layout) -> Cells {
                 }
                 (Some("b"), Some(v)) => Saved::Bool(v.trim() == "1" || v.trim() == "true"),
                 (Some("e"), Some(v)) => Saved::Err(v),
-                (Some("str" | "d"), Some(v)) => Saved::Text(unescape(&v)),
+                (Some("d"), Some(v)) => format::moment_in(&v).map_or_else(|| Saved::Text(v), Saved::Num),
+                (Some("str"), Some(v)) => Saved::Text(unescape(&v)),
                 // openpyxl пишет у формулы пустое значение: это не пустой текст, а «не посчитано».
                 (_, Some(v)) if v.trim().is_empty() => Saved::Nothing,
                 (_, Some(v)) => number(&v).map_or_else(|| Saved::Text(v), Saved::Num),
             };
             let formula = c.child("f").and_then(|f| {
-                let src = f.text();
+                let src = crate::calc::unprefixed(&f.text());
                 let id = f.attr("si").filter(|_| f.attr("t") == Some("shared"));
                 match (id, src.is_empty()) {
                     (Some(id), true) => {
@@ -756,17 +750,12 @@ fn constant(c: &Cell, since_1904: bool) -> (String, Format) {
     match &c.saved {
         Saved::Nothing => (String::new(), format),
         Saved::Num(n) => match c.kind {
-            Kind::Time { date: true, .. } if n.fract() == 0.0 => {
-                (format::exact(from_serial(*n, since_1904), Format::Date), Format::Date)
-            }
-            Kind::Time { date, elapsed } => {
-                let n = if date { from_serial(*n, since_1904) } else { *n };
-                (format::literal(&clock(n, date, elapsed)), Format::General)
-            }
-            _ if format == Format::Date => (format::exact(from_serial(*n, since_1904), format), format),
+            Kind::Time { elapsed: true, .. } => (format::literal(&clock(*n, false, true)), Format::General),
+            _ if format.has_date() => (format::exact(from_serial(*n, since_1904), format), format),
             _ => (format::exact(*n, format), format),
         },
         Saved::Text(t) if t.trim().is_empty() => (String::new(), format),
+        Saved::Err(t) if CalcError::parse(t).is_some() => (t.clone(), format),
         Saved::Text(t) | Saved::Err(t) => (format::literal(t), format),
         Saved::Bool(b) => (if *b { "TRUE" } else { "FALSE" }.into(), format),
     }
@@ -789,11 +778,11 @@ fn settle_with_layout(pages: Vec<Raw>, layouts: Vec<Layout>, cx: &Context, lost:
     for (i, page) in pages.iter().enumerate() {
         for (p, c) in &page.cells {
             let has_value = !matches!(c.saved, Saved::Nothing | Saved::Err(_));
-            let time = matches!(c.kind, Kind::Time { .. });
+            let time = matches!(c.kind, Kind::Time { elapsed: true, .. });
             amounts += usize::from(c.kind == Kind::OtherCurrency && has_value);
             times += usize::from(time && matches!(c.saved, Saved::Num(n) if n.fract() != 0.0));
             if let Some(src) = &c.formula {
-                let known = Expr::parse(src).ok().filter(Expr::supported).filter(|e| {
+                let known = Expr::parse(src).ok().filter(Expr::supported).filter(Expr::arity_ok).filter(|e| {
                     // Скрытого листа здесь нет, и посчитать по нему нельзя.
                     let mut refs = Vec::new();
                     e.refs(&mut refs);
@@ -825,6 +814,8 @@ fn settle_with_layout(pages: Vec<Raw>, layouts: Vec<Layout>, cx: &Context, lost:
         Sheet::from_pages(pages.collect())
     };
     let mut sheet = build(&ready);
+    #[cfg(test)]
+    comparison::record(&pages, &sheet, &kept, cx);
     // Ошибка в одной формуле портит все зависимые, поэтому сначала заменяются только те, чьи
     // собственные исходные значения верны, и книга пересчитывается.
     for round in 0.. {
@@ -871,10 +862,14 @@ fn settle_with_layout(pages: Vec<Raw>, layouts: Vec<Layout>, cx: &Context, lost:
 
 /// Совпадает ли посчитанное с сохранённым. Без сохранённого значения сверять не с чем.
 fn agrees(page: &Page, p: Pos, c: &Cell, cx: &Context) -> bool {
+    // Вчерашний кеш не проверяет сегодняшний результат, включая формулы на других листах.
+    if page.volatile.contains(&p) {
+        return true;
+    }
     match (page.value(p), &c.saved) {
         (_, Saved::Nothing | Saved::Err(_)) => true,
         (Value::Num(a), Saved::Num(b)) => {
-            let b = if c.style.format == Format::Date { from_serial(*b, cx.since_1904) } else { *b };
+            let b = if c.style.format.has_date() { from_serial(*b, cx.since_1904) } else { *b };
             (a - b).abs() <= 1e-9 * b.abs().max(1.0)
         }
         (Value::Empty, Saved::Num(n)) => *n == 0.0,
@@ -945,6 +940,7 @@ fn foreign_formula(src: &str, names: &Names) -> Option<String> {
     let mut out = String::with_capacity(src.len());
     // По открытым скобкам: `ROUND` ли это и сколько в ней запятых. У Excel второй аргумент обязателен.
     let mut open: Vec<(bool, usize)> = Vec::new();
+    let mut array = false;
     let mut rest = src.as_str();
     while let Some(c) = rest.chars().next() {
         // Строки и имена листов остаются как есть.
@@ -965,7 +961,8 @@ fn foreign_formula(src: &str, names: &Names) -> Option<String> {
                 open.push((word == Some("ROUND"), 0));
             }
             ')' if open.pop() == Some((true, 0)) => out += ",0",
-            ',' | ';' => {
+            '{' | '}' => array = c == '{',
+            ',' | ';' if !array => {
                 if let Some(top) = open.last_mut() {
                     top.1 += 1;
                 }
@@ -1001,6 +998,8 @@ fn number_format(f: Format) -> (u32, Option<String>) {
             let i = usize::from(d.clamp(3, 6)) - 2;
             (165 + i as u32, Some(CUSTOM[i].into()))
         }
+        Format::Time => (21, None),
+        Format::DateTime => (22, None),
         Format::Date => (170, Some("mmm d, yyyy".into())),
     }
 }
@@ -1099,7 +1098,7 @@ fn style_sheet(styles: &[Style]) -> String {
 }
 
 /// Атрибут типа и содержимое ячейки.
-fn content(value: &Value, input: &str, format: Format, since_1904: bool, names: &Names) -> (&'static str, String) {
+fn content(p: Pos, value: &Value, input: &str, format: Format, since_1904: bool, names: &Names) -> (&'static str, String) {
     let text = |t: &str| {
         // Схема этого атрибута у ячеек не знает, но Excel сам пишет его там, где без него пропали бы пробелы.
         let space = if t.trim() == t { "" } else { r#" xml:space="preserve""# };
@@ -1113,9 +1112,13 @@ fn content(value: &Value, input: &str, format: Format, since_1904: bool, names: 
     }
     match (value, formula) {
         (Value::Text(t), None) => text(t),
-        (Value::Num(n), None) if format == Format::Date && to_serial(*n).is_none() => text(&format::date(*n).unwrap_or_default()),
+        (Value::Num(n), None) if format.has_date() && *n < 1.0 => text(&format::date(*n).unwrap_or_default()),
         (v, f) => {
-            let f = f.map_or(String::new(), |f| format!("<f>{}</f>", esc(&f)));
+            let f = f.map_or(String::new(), |f| {
+                let array = Expr::parse(&f).is_ok_and(|e| e.needs_array());
+                let attrs = if array { format!(r#" t="array" ref="{p}""#) } else { String::new() };
+                format!("<f{attrs}>{}</f>", esc(&crate::calc::prefixed(&f)))
+            });
             let (kind, v) = result(v, format, since_1904);
             (kind, f + &v)
         }
@@ -1125,9 +1128,9 @@ fn content(value: &Value, input: &str, format: Format, since_1904: bool, names: 
 /// Значение, посчитанное формулой или введённое числом.
 fn result(value: &Value, format: Format, since_1904: bool) -> (&'static str, String) {
     match value {
-        Value::Num(n) if format == Format::Date => {
-            let n = to_serial(*n).map(|n| if since_1904 { n - 1462.0 } else { n });
-            ("", n.filter(|n| *n >= 0.0).map_or(String::new(), |n| format!("<v>{n}</v>")))
+        Value::Num(n) if format.has_date() => {
+            let n = if since_1904 { *n - 1462.0 } else { *n };
+            ("", if n >= 0.0 { format!("<v>{n}</v>") } else { String::new() })
         }
         Value::Num(n) => ("", format!("<v>{n}</v>")),
         Value::Bool(b) => ("b", format!("<v>{}</v>", u8::from(*b))),
@@ -1204,7 +1207,7 @@ fn page_xml(page: &Page, names: &Names, styles: &mut Table<Style>) -> String {
                 None => {}
             }
             if !input.is_empty() || id != 0 {
-                let (kind, inside) = content(&page.value(p), input, st.format, false, names);
+                let (kind, inside) = content(p, &page.value(p), input, st.format, false, names);
                 rows += &cell_xml(p, id, kind, &inside);
             }
         }
@@ -1279,3 +1282,7 @@ fn columns(cells: &[Pos]) -> String {
 #[cfg(test)]
 #[path = "xlsx_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "comparison.rs"]
+mod comparison;

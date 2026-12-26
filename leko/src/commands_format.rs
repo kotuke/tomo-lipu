@@ -17,7 +17,7 @@ pub(super) const FORMAT: Command = Command {
         Param::may(
             "number",
             Kind::Text,
-            "general, number, date, percent0 to percent2, currency (US dollars) or currency-<code>, such as currency-eur or currency-rub.",
+            "general, number, date, time, datetime, percent0 to percent2, currency (US dollars) or currency-<code>, such as currency-eur or currency-rub.",
         ),
         Param::may("bold", Kind::Flag, "Bold text."),
         Param::may("italic", Kind::Flag, "Italic text."),

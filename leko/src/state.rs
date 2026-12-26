@@ -34,7 +34,8 @@ pub const NAME_FIELD: &str = "sheet-name";
 /// пропускал: документ прежней версии перечитывается, а его правки не стирают в файле незнакомое.
 /// 1: столбцы за Z.
 /// 2: высота, объединения, закрепление и оформление границ.
-pub const GRADE: u32 = 2;
+/// 3: формулы, порядковые номера дат Excel и время.
+pub const GRADE: u32 = 3;
 
 /// Содержимое документа: книга со всеми листами.
 pub struct Book {
@@ -179,6 +180,7 @@ pub struct Editor {
     pub editing: Option<Editing>,
     /// Текст строки формул. Вне правки совпадает с содержимым активной ячейки.
     pub field: TextEdit,
+    pub(crate) hint: (String, usize),
     pub menu: Option<Menu>,
     /// Область, на которую сейчас тянут маркер заполнения.
     pub filling: Option<Range>,
@@ -213,6 +215,7 @@ impl Default for Editor {
             head: Pos::default(),
             editing: None,
             field: TextEdit::default(),
+            hint: Default::default(),
             menu: None,
             filling: None,
             scroll: Rc::default(),
@@ -876,6 +879,7 @@ impl Desk<'_> {
     /// Записывает правку, не трогая фокус: нужно, когда его уже забрало другое поле.
     pub fn store(&mut self) {
         let Some(e) = self.editing.take() else { return };
+        self.hint = Default::default();
         self.pointed = None;
         let Some(at) = self.sheet().place_of(e.page) else { return };
         let text = self.field.text.trim_end().to_owned();
@@ -888,6 +892,7 @@ impl Desk<'_> {
 
     fn cancel(&mut self, tx: &mut Tx) {
         let was = self.editing.take();
+        self.hint = Default::default();
         self.pointed = None;
         if let Some(e) = was {
             self.come_back(e, tx);
@@ -923,6 +928,9 @@ impl Desk<'_> {
     /// Клавиши внутри поля ввода. `true` значит, что поле эту клавишу не получит.
     pub fn field_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let Some(e) = self.editing else { return false };
+        if crate::hints::key(self.editor, ev) {
+            return true;
+        }
         let (dr, dc) = match ev.key {
             Key::Escape => {
                 self.cancel(tx);

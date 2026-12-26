@@ -122,7 +122,9 @@ fn a_new_value_keeps_the_look_and_refreshes_what_depends_on_it() {
         .replace(r#"<c r="A2"><v>1</v></c>"#, r#"<c r="A2" s="0"><v>10</v></c>"#)
         .replace(r#"<c r="B2"><f t="shared" ref="B2:B4" si="0">A2*Other!$A$1+10</f><v>11</v>"#, r#"<c r="B2" s="0"><f t="shared" ref="B2:B4" si="0">A2*Other!$A$1+10</f><v>20</v>"#)
         .replace(r#"<c r="A5"><f>SUM(A2:A4)</f><v>6</v></c>"#, r#"<c r="A5" s="0"><f>SUM(A2:A4)</f><v>15</v></c>"#);
-    assert_eq!(now, expected, "формулы, которых Leko не знает, остаются формулами");
+    let expected = expected
+        .replace(r#"<c r="B5"><f>XLOOKUP(1,A2:A4,A2:A4)</f><v>1</v>"#, r#"<c r="B5" s="0" t="e"><f>XLOOKUP(1,A2:A4,A2:A4)</f><v>#N/A</v>"#);
+    assert_eq!(now, expected, "XLOOKUP сохраняет исходную запись и получает новый результат");
     assert!(part(&out, "xl/workbook.xml").contains(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/><extLst/>"#));
     assert!(part(&out, "xl/worksheets/sheet2.xml").contains("<f>One!A5</f><v>15</v>"), "и на других листах");
     assert!(!part(&out, "xl/calcChain.xml").is_empty(), "набор формул прежний");
@@ -561,4 +563,19 @@ fn older_books_keep_layout_multiline_text_and_styles() {
         assert_eq!(back.sheet.layout(), open(&source).sheet.layout());
         assert_eq!(part(&out, "xl/styles.xml"), part(&source, "xl/styles.xml"));
     }
+}
+
+#[test]
+fn a_book_with_layout_but_without_lookup_learns_its_formula() {
+    let original = file_with(
+        r#"<sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>5</v></c><c r="C1"><f>VLOOKUP(1,A1:B1,2,FALSE)</f><v>5</v></c></row></sheetData>"#,
+    );
+    let mut b = open(&original);
+    b.grade = 2;
+    b.sheet.set(at("C1"), "5");
+    b.sheet.set(at("B1"), "7");
+    let out = patch(&b, original, "").unwrap();
+    let b = open(&out);
+    assert_eq!(b.sheet.input(at("C1")), "=VLOOKUP(1,A1:B1,2,FALSE)");
+    assert_eq!(b.sheet.display(at("C1")), "7");
 }

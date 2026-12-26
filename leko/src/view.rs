@@ -56,7 +56,8 @@ pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
         .child(formula_bar::<H>(s.sight()))
         .child(grid(s))
         .child(tabs::<H>(s.sight()));
-    ui::frame(s, cx, main, menu(s, compact))
+    let menu = menu(s, compact).or_else(|| crate::hints::show(s, ui::editor_width(s, cx)));
+    ui::frame(s, cx, main, menu)
 }
 
 fn icon_button<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action<H>) -> El {

@@ -484,14 +484,15 @@ impl<'a> SheetReader<'a> {
                 0x1F => format::exact(f64::from_le_bytes(d.try_into().ok()?), Format::General),
                 0x21 if matches!(u16_at(d, 0), 34 | 35) => if u16_at(d, 0) == 34 { "TRUE" } else { "FALSE" }.to_owned(),
                 0x21 => {
-                    let (name, count) = FIXED.iter().find(|(id, ..)| *id == u16_at(d, 0)).map(|(_, name, n)| (*name, *n))?;
+                    let f = by_number(u16_at(d, 0))?;
+                    let (name, count) = (f.name, *f.arity.end());
                     format!("{name}({})", take(count)?.join(","))
                 }
                 0x22 => {
                     let mut args = take(usize::from(d[0] & 0x7F))?;
                     let id = u16_at(d, 1) & 0x7FFF;
                     // 255 это функция, которой в той версии ещё не было: её имя лежит первым.
-                    let name = if id == 255 { args.drain(..1).next()? } else { VARIED.iter().find(|(n, _)| *n == id)?.1.to_owned() };
+                    let name = if id == 255 && !args.is_empty() { args.remove(0) } else { by_number(id)?.name.to_owned() };
                     format!("{name}({})", args.join(","))
                 }
                 0x23 => {
@@ -567,21 +568,9 @@ fn column(mut c: usize) -> String {
     }
 }
 
-/// Функции с постоянным числом аргументов: номер, имя и сколько их.
-const FIXED: [(u16, &str, usize); 5] = [(24, "ABS", 1), (27, "ROUND", 2), (38, "NOT", 1), (346, "COUNTIF", 2), (480, "IFERROR", 2)];
-const VARIED: [(u16, &str); 11] = [
-    (0, "COUNT"),
-    (1, "IF"),
-    (4, "SUM"),
-    (5, "AVERAGE"),
-    (6, "MIN"),
-    (7, "MAX"),
-    (36, "AND"),
-    (37, "OR"),
-    (59, "PMT"),
-    (169, "COUNTA"),
-    (345, "SUMIF"),
-];
+fn by_number(id: u16) -> Option<&'static crate::calc::Function> {
+    crate::calc::ALL.iter().find(|f| f.number == Some(id))
+}
 
 /// Число в четырёх байтах: целое или верхняя половина обычного, иногда в сто раз больше.
 fn packed(n: u32) -> f64 {

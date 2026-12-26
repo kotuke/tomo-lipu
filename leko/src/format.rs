@@ -13,13 +13,19 @@ pub enum Format {
     Currency(Currency),
     /// Число знаков после запятой.
     Percent(u8),
-    /// Значение хранится как число дней от 1970-01-01.
+    /// Порядковый номер Excel. Формат влияет только на показ, не на арифметику.
     Date,
+    Time,
+    DateTime,
 }
 
 impl Format {
+    pub(crate) fn has_date(self) -> bool {
+        matches!(self, Self::Date | Self::DateTime)
+    }
+
     /// Остальные валюты задаёт введённый знак или открытый файл.
-    pub const MENU: [Self; 9] = [
+    pub const MENU: [Self; 11] = [
         Self::General,
         Self::Number,
         Self::Currency(Currency::Usd),
@@ -29,6 +35,8 @@ impl Format {
         Self::Currency(Currency::Jpy),
         Self::Percent(0),
         Self::Date,
+        Self::Time,
+        Self::DateTime,
     ];
 
     pub fn name(self) -> &'static str {
@@ -38,6 +46,8 @@ impl Format {
             Self::Currency(c) => c.name(),
             Self::Percent(_) => "Percent",
             Self::Date => "Date",
+            Self::Time => "Time",
+            Self::DateTime => "Date and time",
         }
     }
 }
@@ -57,6 +67,7 @@ pub fn display(v: &Value, f: Format) -> String {
 
 pub fn number(n: f64, f: Format) -> String {
     match f {
+        Format::Time | Format::DateTime => clock(n, f.has_date(), is_russian()),
         Format::General => comma(general(n)),
         Format::Number => grouped(n, 2, ""),
         Format::Currency(c) => {
@@ -76,6 +87,7 @@ fn comma(s: String) -> String {
 /// Запись числа для строки формул: без потери точности и с узнаваемым форматом.
 pub fn editable(n: f64, f: Format) -> String {
     match f {
+        Format::Time | Format::DateTime => clock(n, f.has_date(), false),
         Format::Date => date(n).unwrap_or_else(|| general(n)),
         Format::Percent(_) => general(n * 100.0) + "%",
         _ => general(n),
@@ -148,23 +160,61 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, doy - (153 * mp + 2) / 5 + 1)
 }
 
-pub fn date(n: f64) -> Option<String> {
-    if n.abs() > 3_000_000.0 {
+pub(crate) const EPOCH: f64 = 25_569.0;
+
+/// Числовой ввод старых документов: число дней после 1970-01-01.
+pub(crate) fn from_days(days: f64) -> f64 {
+    let n = days + EPOCH;
+    if n < 61.0 { n - 1.0 } else { n }
+}
+
+/// В Excel есть несуществующее 29 февраля 1900 года, с номером 60.
+pub(crate) fn serial_of(y: i64, m: i64, d: i64) -> i64 {
+    days_from_civil(y, m, d) + EPOCH as i64 - i64::from((y, m, d) < (1900, 3, 1))
+}
+
+pub(crate) fn civil(n: f64) -> Option<(i64, i64, i64)> {
+    if n.abs() > 3_000_000.0 || !n.is_finite() {
         return None;
     }
-    let (y, m, d) = civil_from_days(n.floor() as i64);
+    let day = n.floor() as i64;
+    if day == 60 {
+        return Some((1900, 2, 29));
+    }
+    Some(civil_from_days(day - EPOCH as i64 + i64::from(day < 60)))
+}
+
+fn clock(n: f64, with_date: bool, ru: bool) -> String {
+    let total = (n * 86_400.0).round();
+    let day = (total / 86_400.0).floor();
+    let secs = total.rem_euclid(86_400.0) as usize;
+    let mut out = String::new();
+    if with_date {
+        let Some(d) = (if ru { date_ru(day) } else { date(day) }) else { return general(n) };
+        out += &d;
+        out.push(' ');
+    }
+    out += &format!("{}:{:02}", secs / 3600, secs / 60 % 60);
+    if !secs.is_multiple_of(60) {
+        out += &format!(":{:02}", secs % 60);
+    }
+    out
+}
+
+pub fn date(n: f64) -> Option<String> {
+    let (y, m, d) = civil(n)?;
     Some(format!("{} {d}, {y}", MONTHS[(m - 1) as usize]))
 }
 
 /// Дата в виде `10.04.2027`.
 fn date_ru(n: f64) -> Option<String> {
-    let (y, m, d) = civil_from_days(n.floor() as i64);
+    let (y, m, d) = civil(n)?;
     (1000..=9999).contains(&y).then(|| format!("{d:02}.{m:02}.{y}"))
 }
 
 /// Дата в виде `2027-04-10`.
 pub fn iso(n: f64) -> Option<String> {
-    let (y, m, d) = civil_from_days(n.floor() as i64);
+    let (y, m, d) = civil(n)?;
     (1000..=9999).contains(&y).then(|| format!("{y}-{m:02}-{d:02}"))
 }
 
@@ -186,9 +236,67 @@ fn parse_date(s: &str) -> Option<f64> {
     if !(1000..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    let days = days_from_civil(y, m, d);
+    let days = serial_of(y, m, d) as f64;
     // 31 апреля обратно не сойдётся: такая строка остаётся текстом.
-    (civil_from_days(days) == (y, m, d)).then_some(days as f64)
+    (civil(days) == Some((y, m, d))).then_some(days)
+}
+
+pub(crate) fn moment_in(s: &str) -> Option<f64> {
+    let date = |s: &str| parse_date(s).or_else(|| s.contains('.').then(|| parse_date_ru(s)).flatten());
+    let s = s.trim();
+    if !s.contains(':') {
+        return date(s);
+    }
+    let (days, t) = match s.rsplit_once([' ', 'T']) {
+        Some((d, t)) => (date(d)?, t),
+        None => (0.0, s),
+    };
+    let mut parts = t.split(':');
+    let h = parts.next()?.parse::<u32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let sec = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || sec > 59 {
+        return None;
+    }
+    Some(days + f64::from(h * 3600 + m * 60 + sec) / 86_400.0)
+}
+
+pub(crate) use shelf::lang::is_russian as is_comma;
+
+pub(crate) fn fifteen(n: f64) -> f64 {
+    if n == 0.0 {
+        0.0
+    } else if n.fract() == 0.0 && n.abs() < 1e15 {
+        n
+    } else {
+        format!("{n:.14e}").parse().unwrap_or(n)
+    }
+}
+
+pub(crate) fn plain(n: f64) -> String {
+    fifteen(n).to_string()
+}
+
+/// В отличие от ввода в ячейку, VALUE понимает и показатель степени.
+pub(crate) fn number_in(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<f64>()
+        && n.is_finite()
+    {
+        return Some(n);
+    }
+    if let (Value::Num(n), _) = parse_input(s) {
+        return Some(n);
+    }
+    if s.contains('.')
+        && let Some(n) = parse_date_ru(s)
+    {
+        return Some(n);
+    }
+    match parse_input(&with_point(s)?) {
+        (Value::Num(n), _) => Some(n),
+        _ => None,
+    }
 }
 
 /// Распознаёт введённый текст: число, сумму со знаком валюты, процент, дату, логическое значение.
@@ -197,6 +305,11 @@ pub fn parse_input(input: &str) -> (Value, Format) {
     let s = input.trim();
     if let Some(t) = s.strip_prefix('\'') {
         return (Value::Text(t.into()), Format::General);
+    }
+    if s.starts_with('#')
+        && let Some(e) = crate::formula::CalcError::parse(s)
+    {
+        return (Value::Err(e), Format::General);
     }
     match s.to_ascii_uppercase().as_str() {
         "TRUE" => return (Value::Bool(true), Format::General),
@@ -216,6 +329,11 @@ pub fn parse_input(input: &str) -> (Value, Format) {
     if let Some(n) = parse_number(body.trim(), exp) {
         let n = if neg { -n } else { n };
         return (Value::Num(n), format);
+    }
+    if s.contains(':')
+        && let Some(n) = moment_in(s)
+    {
+        return (Value::Num(n), if s.contains([' ', 'T']) { Format::DateTime } else { Format::Time });
     }
     match parse_date(s) {
         Some(d) => (Value::Num(d), Format::Date),
@@ -240,7 +358,7 @@ fn parse_number(s: &str, exp: i32) -> Option<f64> {
     if !groups.all(|g| g.len() == 3 && digits(g)) {
         return None;
     }
-    format!("{}e{exp}", s.replace(',', "")).parse().ok()
+    format!("{}e{exp}", s.replace(',', "")).parse().ok().filter(|n: &f64| n.is_finite())
 }
 
 /// `1 234,5` это `1234.5`: такие числа пишут программы там, где поля делит точка с запятой.
@@ -282,6 +400,7 @@ pub fn shown(input: &str) -> String {
         return formula_shown(input);
     }
     match parse_input(input) {
+        (Value::Num(n), f @ (Format::DateTime | Format::Time)) => number(n, f),
         (Value::Num(n), Format::Date) => date_ru(n).unwrap_or_else(|| comma(exact(n, Format::Date))),
         (Value::Num(n), f) => comma(exact(n, f)),
         // «1,5» текстом осталось бы числом, поэтому у него появляется апостроф.
@@ -297,11 +416,18 @@ pub fn shown(input: &str) -> String {
 /// запись тоже принимается, если её нельзя понять по-русски.
 pub fn typed(text: &str) -> String {
     let s = text.trim();
+    if s.starts_with('=') {
+        let formula = crate::calc::english(text);
+        if !is_russian() {
+            return formula;
+        }
+        let local = formula_typed(&formula);
+        // Вставленная английская формула с несколькими числами: `DATE(2024,1,2)`.
+        let valid = |src: &str| crate::formula::Expr::parse(src.trim_start().trim_start_matches('=')).is_ok_and(|e| e.arity_ok());
+        return if formula != local && !valid(&local) && valid(&formula) { formula } else { local };
+    }
     if !is_russian() || s.starts_with('\'') {
         return text.into();
-    }
-    if s.starts_with('=') {
-        return formula_typed(text);
     }
     match s.to_uppercase().as_str() {
         "ИСТИНА" => return "TRUE".into(),
@@ -344,11 +470,18 @@ impl Quotes {
 fn formula_shown(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut quotes = Quotes::default();
-    for c in src.chars() {
+    let mut array = false;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
         let quoted = quotes.inside(c);
         match c {
+            '{' | '}' if !quoted => {
+                array = c == '{';
+                out.push(c);
+            }
+            ',' if !quoted && array => out.push('\\'),
             ',' if !quoted => out.push(';'),
-            '.' if !quoted => {
+            '.' if !quoted && chars.peek().is_some_and(char::is_ascii_digit) => {
                 if !out.ends_with(|c: char| c.is_ascii_digit()) {
                     out.push('0');
                 }
@@ -364,11 +497,17 @@ fn formula_shown(src: &str) -> String {
 fn formula_typed(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut quotes = Quotes::default();
+    let mut array = false;
     let mut chars = src.chars().peekable();
     while let Some(c) = chars.next() {
         let quoted = quotes.inside(c);
         match c {
-            ';' if !quoted => out.push(','),
+            '{' | '}' if !quoted => {
+                array = c == '{';
+                out.push(c);
+            }
+            '\\' if !quoted && array => out.push(','),
+            ';' if !quoted && !array => out.push(','),
             ',' if !quoted => {
                 let word = out.rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_' | '.'))).next();
                 let number = word.is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()));

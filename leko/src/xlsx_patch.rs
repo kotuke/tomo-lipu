@@ -122,12 +122,9 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
         if now.grade < 2 {
             restore_layout(page, file);
         }
-        if now.grade != 0 {
-            continue;
-        }
         // Удаление столбцов подвинуло неизвестное ближе.
         let gone: usize = page.ops().iter().filter(|op| op.axis == Axis::Cols && !op.insert).map(|op| op.count).sum();
-        let known = OLD_COLS.saturating_sub(gone);
+        let known = if now.grade == 0 { OLD_COLS.saturating_sub(gone) } else { COLS };
         let theirs = file.cells().filter(|(p, input, _)| {
             let far = p.col >= known && page.input(*p).is_empty();
             let swapped = input.starts_with('=') && !page.input(*p).starts_with('=') && near(&page.value(*p), &file.value(*p));
@@ -930,11 +927,11 @@ fn cells(
     let mut ready: BTreeMap<Pos, String> = BTreeMap::new();
     let mut fresh: Vec<Pos> = Vec::new();
     let all = positions(now, was);
-    // Одно и то же число у нас и в Excel означает разные дни, поэтому с форматом даты меняется и запись.
+    // В книгах со старым календарём Mac с форматом даты меняется и запись.
     let redated = |p: Pos| {
-        let date = |b: &Page| look(b, p).format == Format::Date;
+        let date = |b: &Page| look(b, p).format.has_date();
         let formula = raw.get(&p).is_some_and(|(_, c)| c.child("f").is_some());
-        date(now) != date(was) && !formula && matches!(now.value(p), Value::Num(_))
+        since_1904 && date(now) != date(was) && !formula && matches!(now.value(p), Value::Num(_))
     };
     let moved: BTreeSet<Pos> = all
         .iter()
@@ -983,7 +980,7 @@ fn cells(
         let has_formula = node.is_some_and(|(_, c)| c.child("f").is_some());
         let value = now.value(p);
         // У файла, который просит пересчёта, прежние значения могут быть пустыми или неверными.
-        let redone = file.cx.stale || !near(&value, &was.value(p)) || (to.format == Format::Date) != (from.format == Format::Date);
+        let redone = file.cx.stale || !near(&value, &was.value(p)) || since_1904 && to.format.has_date() != from.format.has_date();
         let recount = known && has_formula && !content_changed && redone;
         let restyled = look(was, p) != to;
         if !(content_changed || recount || restyled) {
@@ -999,7 +996,7 @@ fn cells(
         touched |= content_changed || recount;
         let text = if content_changed {
             *formulas |= known;
-            let (kind, inside) = content(&value, now.input(p), to.format, since_1904, names);
+            let (kind, inside) = content(p, &value, now.input(p), to.format, since_1904, names);
             cell_xml(p, style, kind, &inside)
         } else if let Some((_, c)) = node {
             let tag = &xml[c.range.start..c.inner.start];

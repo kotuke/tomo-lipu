@@ -23,8 +23,8 @@ use super::*;
 use crate::lines::{Axis, Op, reline};
 use crate::sheet::Entry;
 
-/// Дней от 1 января 1970 года до 1 января 2001 года, с которого считает Numbers.
-const SINCE_2001: f64 = 11_323.0;
+/// Номер дня 1 января 2001 года, с которого считает Numbers.
+const SINCE_2001: f64 = 11_323.0 + format::EPOCH;
 const DAY: f64 = 86_400.0;
 /// Столько строк и столбцов добавляем в таблицу за одну запись.
 const GROWTH: usize = 200;
@@ -100,7 +100,8 @@ impl Opened {
                 }
                 CellValue::Number(n) | CellValue::Currency(n) => Saved::Num(n.to_f64()),
                 CellValue::Bool(b) => Saved::Bool(*b),
-                CellValue::Date(s) => Saved::Num(s / DAY + SINCE_2001 + 25_569.0),
+                CellValue::Date(s) if kind.format() == Format::Time => Saved::Num(s / DAY),
+                CellValue::Date(s) => Saved::Num(s / DAY + SINCE_2001),
                 CellValue::Duration(s) => Saved::Num(s / DAY),
                 CellValue::Error => Saved::Err("#ERROR!".into()),
                 CellValue::Unknown(_) => Saved::Text("?".into()),
@@ -260,7 +261,15 @@ fn kind_of(t: &TableInfo, c: &iwork::Cell) -> Kind {
     let number = |n: &Decimal| n.to_f64();
     match &c.value {
         CellValue::Date(s) => {
-            if s.rem_euclid(DAY) == 0.0 { Kind::Cell(Format::Date) } else { Kind::Time { date: true, elapsed: false } }
+            let pattern = entry.and_then(|f| f.bytes(14)).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
+            let clock = pattern.contains(['H', 'h', 's']);
+            if clock && !pattern.contains(['d', 'y', 'M']) {
+                Kind::Cell(Format::Time)
+            } else if !clock && s.rem_euclid(DAY) == 0.0 {
+                Kind::Cell(Format::Date)
+            } else {
+                Kind::Time { date: true, elapsed: false }
+            }
         }
         CellValue::Duration(_) => Kind::Time { date: false, elapsed: true },
         CellValue::Currency(_) => {
@@ -739,7 +748,8 @@ impl Editor<'_> {
                 let mut t = self.doc.table_mut(self.table).map_err(&refused)?;
                 return t.currency_with(at, Decimal::from_f64(*n), &code(c), Some(2)).map(|_| ()).map_err(&refused);
             }
-            (Value::Num(n), Format::Date) => CellValue::Date((n - SINCE_2001) * DAY),
+            (Value::Num(n), Format::Time) => CellValue::Date(n * DAY),
+            (Value::Num(n), Format::Date | Format::DateTime) => CellValue::Date((n - SINCE_2001) * DAY),
             (Value::Num(n), _) => CellValue::Number(Decimal::from_f64(*n)),
             (Value::Text(s), _) => CellValue::Text(s.clone()),
             (Value::Bool(b), _) => CellValue::Bool(*b),
@@ -762,6 +772,9 @@ impl Editor<'_> {
         let want = match (value, format) {
             (Value::Num(_), Format::Number) => There::Number { decimals: Some(2) },
             (Value::Num(_), Format::Percent(d)) => There::Percent { decimals: Some(d) },
+            (Value::Num(_), Format::Time) => There::DateTime { pattern: "HH:mm:ss".into() },
+            (Value::Num(_), Format::DateTime) => There::DateTime { pattern: "dd.MM.y HH:mm:ss".into() },
+            (Value::Num(_), Format::Date) => There::DateTime { pattern: "dd.MM.y".into() },
             (Value::Num(_), Format::General) => There::Automatic,
             _ => return Ok(()),
         };

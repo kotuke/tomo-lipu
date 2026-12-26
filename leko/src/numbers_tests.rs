@@ -420,3 +420,9 @@ fn numbers_itself_agrees() {
     }
     println!("ячеек {cells}, расхождений {wrong}");
 }
+
+#[test]
+fn lookup_uses_numbers_name_without_excel_prefix() {
+    let out = edit(&file(), |s| s.set(at("A5"), "=XLOOKUP(1200,B2:B3,A2:A3)")).unwrap();
+    assert_eq!(open(&out).sheet.input(at("A5")), "=XLOOKUP(1200,B2:B3,A2:A3)");
+}
