@@ -1,7 +1,7 @@
 //! Окно заметки: панель инструментов, исходный текст с живым оформлением и страница для чтения.
 
 use rune::tok::TextStyle;
-use rune::{Color, Cx, El, Icon, LineFill, Span, Tx, col, el, text_input};
+use rune::{Align, Color, Cursor, Cx, El, Icon, LineFill, Span, Tx, col, el, row, text, text_input};
 use rune_kit::{Kit, Markdown, MarkdownStyle};
 use shelf::ui::{self, dropdown, font, gap, ink, muted, white};
 use shelf::words::{counts, grouped};
@@ -10,6 +10,7 @@ use shelf::{icons as ic, tr};
 use crate::edit::{self, Kind};
 use crate::scan::{Look, Scan, Style};
 use crate::state::*;
+use crate::table::{self, Side, Table};
 
 type Action<H> = fn(&mut H, &mut Tx);
 
@@ -76,6 +77,89 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
         .child(tool("reading", "Reading View", &ic::EYE, s.reading, |s: &mut H, tx| s.desk().toggle_reading(tx)))
 }
 
+/// Таблица сеткой. Ячейка правится на месте, строки и столбцы — в меню по правому щелчку.
+fn grid<H: Host>(s: Sight, i: usize, t: &Table) -> El {
+    let src = &s.edit().text;
+    // Ширина столбца по самому длинному слову и длине текста, как в готовых таблицах.
+    let weight = |c: usize| {
+        let texts = (0..t.rows.len()).map(|r| table::typed(t.raw(src, r, c)));
+        let (word, all) = texts.fold((3, 3), |(w, l), t| {
+            let word = t.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0);
+            (w.max(word), l.max(t.chars().count()))
+        });
+        all.min(48).max(word.min(24)) as f32
+    };
+    let weights: Vec<f32> = (0..t.columns()).map(weight).collect();
+    let rows = (0..t.rows.len()).map(|r| {
+        let head = r == 0;
+        let cells = weights.iter().enumerate().map(|(c, w)| grid_cell::<H>(s, i, t, r, c, *w));
+        row()
+            .key(format!("row-{i}-{r}"))
+            .w_full()
+            .items_stretch()
+            .border_sides([if head { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0], rule())
+            .fill(if head { code_bg() } else { white() })
+            .children(cells)
+    });
+    let sheet = col().w_full().radius(8.0).border(1.0, rule()).clip_rounded(8.0).children(rows);
+    // Строка под таблицей идёт сразу за ней, поэтому воздух снизу нужен свой.
+    col().key(format!("table-{i}")).w_full().pb(4.0).role("table").child(sheet)
+}
+
+fn grid_cell<H: Host>(s: Sight, i: usize, t: &Table, r: usize, c: usize, weight: f32) -> El {
+    let head = r == 0;
+    let base = TextStyle { line_height: 21.0, ..font(14.0, if head { 600.0 } else { 400.0 }) };
+    let align = match t.sides[c] {
+        Side::Right => Align::End,
+        Side::Center => Align::Center,
+        _ => Align::Start,
+    };
+    let frame = row()
+        .key(format!("cell-{i}-{r}-{c}"))
+        .flex_basis(0.0)
+        .grow(weight)
+        .min_w(36.0)
+        .min_h(37.0)
+        .px(10.0)
+        .py(8.0)
+        .border_sides([0.0, 0.0, 0.0, if c == 0 { 0.0 } else { 1.0 }], rule())
+        .on_secondary_press(move |s: &mut H, at, tx| cell_menu(s, i, r, c, at, tx));
+    let editing = s.editor.cell.as_ref().filter(|e| (e.table, e.row, e.column) == (i, r, c));
+    if let Some(e) = editing {
+        let field = text_input(&e.edit, base)
+            .key(CELL)
+            .grow(1.0)
+            .min_w(0.0)
+            .label(tr!("Cell"))
+            .align(align)
+            .caret(accent(), accent().alpha(0.22))
+            .return_inserts_newline(true)
+            .on_input_key(|s: &mut H, ev, tx| s.desk().cell_key(ev, tx))
+            .on_edit_opt(|s: &mut H| s.desk().editor.cell.as_mut().map(|c| &mut c.edit))
+            .on_focus_change(move |s: &mut H, on, _| {
+                // Поле соседней ячейки могло уже занять это место.
+                if !on && s.sight().editor.cell.as_ref().is_some_and(|e| (e.table, e.row, e.column) == (i, r, c)) {
+                    s.desk().store_cell();
+                }
+            });
+        let ring = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).border(2.0, accent());
+        return frame.child(field).child(ring);
+    }
+    let (shown, looks) = table::shown(t.raw(&s.edit().text, r, c));
+    let label = if shown.is_empty() { tr!("Empty cell").to_owned() } else { shown.clone() };
+    let struck: Vec<_> = looks.iter().filter(|(_, l)| *l == Look::Strike).map(|(r, _)| (r.start, r.end, Some(muted()))).collect();
+    let body = text(shown)
+        .font(base)
+        .color(ink())
+        .grow(1.0)
+        .min_w(0.0)
+        .wrap_anywhere()
+        .align(align)
+        .spans(looks.into_iter().map(|(r, l)| look(r, l)).collect::<Vec<_>>())
+        .strikes(struck);
+    frame.role("cell").label(label).cursor(Cursor::Text).on_press(move |s: &mut H, tx: &mut Tx| s.desk().edit_cell(i, r, c, tx)).child(body)
+}
+
 fn look(r: std::ops::Range<usize>, look: Look) -> Span {
     let s = Span::new(r.start, r.end);
     match look {
@@ -103,7 +187,9 @@ fn editor<H: Host>(s: Sight) -> El {
     let veils = scan.veils.iter().filter(|v| b < v.node.start || v.node.end < a);
     let code = scan.code.iter().map(|r| LineFill::new(r.start, r.end).bg(code_bg()).outset(14.0, 6.0));
     let quotes = scan.quotes.iter().map(|r| LineFill::new(r.start, r.end).left_bar(3.0, bar()).outset_x(14.0));
-    text_input(s.edit(), TextStyle { line_height: SIZE * 1.65, ..font(SIZE, 400.0) })
+    let tables = s.tables();
+    let hidden = tables.iter().map(|t| if t.range.start > 0 { t.hidden() } else { t.range.clone() });
+    let field = text_input(s.edit(), TextStyle { line_height: SIZE * 1.65, ..font(SIZE, 400.0) })
         .key(EDITOR)
         .w_full()
         .min_h(PAGE_H - 2.0 * PAD)
@@ -113,13 +199,15 @@ fn editor<H: Host>(s: Sight) -> El {
         .spans(scan.looks.iter().map(|(r, l)| look(r.clone(), *l)).collect::<Vec<_>>())
         .strikes(strikes(&scan))
         .replace_ranges(veils.flat_map(|v| v.parts.iter().cloned()))
+        .conceal(hidden)
         .line_fills(code.chain(quotes))
         .spellcheck(true)
         .spellcheck_skip(scan.looks.iter().filter(|(_, l)| literal(*l)).map(|(r, _)| r.clone()))
         .spellcheck_skip(scan.inlines.iter().map(|i| i.close.clone()))
         .return_inserts_newline(true)
         .on_input_key(|s: &mut H, ev, tx| s.desk().editor_key(ev, tx))
-        .on_edit(|s: &mut H| &mut s.desk().note.edit)
+        .on_edit(|s: &mut H| &mut s.desk().note.edit);
+    tables.iter().enumerate().fold(field, |f, (i, t)| f.line_widget_auto(t.range.start.saturating_sub(1), grid::<H>(s, i, t)))
 }
 
 /// Код и разметку проверка правописания не касается.

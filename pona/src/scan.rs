@@ -5,7 +5,9 @@
 
 use std::ops::Range;
 
-use rune_markdown::{CodeBlockKind, Event, Options, Parser, Tag};
+use rune_markdown::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
+
+use crate::table::{Side, Table};
 
 /// Как выглядит кусок исходного текста.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +95,8 @@ pub struct Scan {
     pub inlines: Vec<Inline>,
     pub code: Vec<Range<usize>>,
     pub quotes: Vec<Range<usize>>,
+    /// Таблицы верхнего уровня. Вложенные в цитаты и списки остаются исходным текстом.
+    pub tables: Vec<Table>,
     /// Текст без разметки: по нему считаются слова.
     pub plain: String,
     /// Первая строка, которая не заголовок.
@@ -152,6 +156,7 @@ impl Scan {
             match event {
                 Event::Start(tag) => {
                     scan.start(src, &tag, &r, &stack);
+                    scan.table(src, &tag, &r, &stack);
                     stack.push(Open { tag, range: r, inside: None });
                 }
                 Event::End(_) => {
@@ -257,6 +262,31 @@ impl Scan {
             }
             Tag::Table(_) => self.looks.push((r, Look::Table)),
             Tag::HtmlBlock => self.looks.push((r, Look::Html)),
+            _ => {}
+        }
+    }
+
+    fn table(&mut self, src: &str, tag: &Tag, r: &Range<usize>, stack: &[Open]) {
+        match tag {
+            Tag::Table(sides) if stack.is_empty() => {
+                let side = |a: &Alignment| match a {
+                    Alignment::None => Side::None,
+                    Alignment::Left => Side::Left,
+                    Alignment::Center => Side::Center,
+                    Alignment::Right => Side::Right,
+                };
+                self.tables.push(Table { range: trimmed(src, r.clone()), sides: sides.iter().map(side).collect(), rows: Vec::new() });
+            }
+            Tag::TableHead | Tag::TableRow if stack.len() == 1 => {
+                if let Some(t) = self.tables.last_mut() {
+                    t.rows.push(Vec::new());
+                }
+            }
+            Tag::TableCell if stack.len() == 2 => {
+                if let Some(row) = self.tables.last_mut().and_then(|t| t.rows.last_mut()) {
+                    row.push(r.clone());
+                }
+            }
             _ => {}
         }
     }
