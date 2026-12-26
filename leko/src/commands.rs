@@ -4,7 +4,7 @@
 //! человеку, команда `read` сообщает отдельно.
 
 use rune::rune_json::{Value as Json, json};
-use shelf::commands::{Args, Command, Commands, FIND, Kind, Param};
+use shelf::commands::{Args, Command, Commands, FIND, Kind, Lit, Param};
 
 use crate::formula::{COLS, Pos, ROWS, Range, Value};
 use crate::sheet::{HAlign, Sheet, Style};
@@ -224,6 +224,7 @@ fn find(sheet: &Sheet, args: &Args) -> Result<Json, String> {
 impl Commands for Book {
     /// Глубина отмены.
     type Mark = usize;
+    type Place = Pos;
 
     fn commands() -> &'static [Command] {
         &ALL
@@ -252,6 +253,18 @@ impl Commands for Book {
 
     fn join(&mut self, mark: usize) {
         self.sheet.join(mark);
+    }
+
+    fn changed(&self, mark: &usize) -> Vec<Pos> {
+        self.sheet.changed(*mark)
+    }
+
+    fn lit(&self) -> &Lit<Pos> {
+        &self.lit
+    }
+
+    fn lit_mut(&mut self) -> &mut Lit<Pos> {
+        &mut self.lit
     }
 }
 
@@ -282,7 +295,7 @@ mod tests {
     #[test]
     fn a_column_with_tax_is_added_the_way_a_person_would() {
         let mut b = budget();
-        let turn = Turn::begin(&b);
+        let turn = Turn::begin(&mut b);
         ask(&mut b, "write", json!({ "at": "C1", "rows": [["VAT"], ["=B2*0.2"]] })).unwrap();
         let answer = ask(&mut b, "fill", json!({ "from": "C2", "to": "C2:C3" })).unwrap();
         assert_eq!(answer.get("errors").unwrap(), &json!({}));
@@ -358,7 +371,7 @@ mod tests {
         for i in 0..150 {
             b.sheet.set(Pos::new(10, 0), i.to_string());
         }
-        let turn = Turn::begin(&b);
+        let turn = Turn::begin(&mut b);
         ask(&mut b, "write", json!({ "at": "A11", "rows": [["a"]] })).unwrap();
         ask(&mut b, "write", json!({ "at": "A11", "rows": [["b"]] })).unwrap();
         turn.finish(&mut b);
@@ -367,9 +380,26 @@ mod tests {
         b.sheet.undo();
         assert_eq!(shown(&b, "A11"), "148");
         // Ответ без правок ничего не склеивает.
-        let turn = Turn::begin(&b);
+        let turn = Turn::begin(&mut b);
         b.sheet.undo();
         turn.finish(&mut b);
         assert_eq!(shown(&b, "A11"), "147");
+    }
+
+    #[test]
+    fn changed_cells_are_lit_until_the_next_edit() {
+        let mut b = budget();
+        let turn = Turn::begin(&mut b);
+        let now = version(&b);
+        turn.run(&mut b, "write", &json!({ "at": "F9", "rows": [["1", "2"]], "version": now })).unwrap();
+        let now = version(&b);
+        turn.run(&mut b, "clear", &json!({ "range": "F9", "version": now })).unwrap();
+        assert_eq!(shelf::commands::lit(&b), [Pos::new(8, 6)]);
+        assert!(turn.finish(&mut b));
+        assert_eq!(shelf::commands::lit(&b), [Pos::new(8, 6)]);
+        b.sheet.set(Pos::new(0, 0), "x");
+        assert!(shelf::commands::lit(&b).is_empty());
+        let turn = Turn::begin(&mut b);
+        assert!(!turn.finish(&mut b));
     }
 }

@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use rune::rune_json::{Value, json};
 use rune::{Block, Mark, TextEdit};
-use shelf::commands::{self, Args, Command, Commands, Content, FIND, Kind, MOST_CHARS, Param, REPLACE};
+use shelf::commands::{self, Args, Command, Commands, Content, FIND, Kind, Lit, MOST_CHARS, Param, REPLACE};
 use shelf::words::link_url;
 
 use crate::text::Text;
@@ -182,6 +182,7 @@ fn read(e: &TextEdit, args: &Args) -> Result<Value, String> {
 
 impl Commands for Text {
     type Mark = Content;
+    type Place = Range<usize>;
 
     fn commands() -> &'static [Command] {
         &ALL
@@ -240,6 +241,18 @@ impl Commands for Text {
 
     fn join(&mut self, mark: Content) {
         commands::join(&mut self.edit, &mark);
+    }
+
+    fn changed(&self, mark: &Content) -> Vec<Range<usize>> {
+        commands::changed(mark, &self.edit)
+    }
+
+    fn lit(&self) -> &Lit<Range<usize>> {
+        &self.lit
+    }
+
+    fn lit_mut(&mut self) -> &mut Lit<Range<usize>> {
+        &mut self.lit
     }
 }
 
@@ -334,7 +347,7 @@ mod tests {
     fn a_whole_answer_is_undone_at_once() {
         let mut t = text(LETTER);
         let was = Content::of(&t.edit);
-        let turn = Turn::begin(&t);
+        let turn = Turn::begin(&mut t);
         ask(&mut t, "style", json!({ "from": 2, "style": "heading" })).unwrap();
         ask(&mut t, "write", json!({ "from": 1, "html": "<h1>Новый <u>план</u></h1>" })).unwrap();
         ask(&mut t, "remove", json!({ "from": 5 })).unwrap();

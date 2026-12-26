@@ -1,7 +1,7 @@
 //! Окно таблицы: панель инструментов, строка формул и сетка.
 
 use shelf::ui::{self, dropdown, font, gap, hairline, ink, muted, red, swatch_button, white};
-use shelf::{icons as ic, tr};
+use shelf::{commands, icons as ic, tr};
 use rune::tok::TextStyle;
 use rune::{Align, Color, Cursor, Cx, El, Icon, KeyEvent, Tx, col, el, row, text, text_input};
 
@@ -62,6 +62,7 @@ fn open_menu<H: Host>(m: Menu) -> impl Fn(&mut H, &mut Tx) {
 
 fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
     let bar = ui::toolbar(s, cx);
+    let corner = s.corner();
     let s = s.sight();
     let st = s.sheet().style(s.anchor);
     let align = s.sheet().align(s.anchor);
@@ -96,6 +97,7 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>) -> El {
         .child(gap())
         .child(icon_button("sum", "Insert Sum", &ic::SUM, false, |s: &mut H, tx| s.desk().auto_sum(tx)))
         .child(icon_button("menu-more", "More", &ic::DOTS_CIRCLE_HORIZONTAL, false, |s: &mut H, _| s.desk().menu = Some(Menu::More)))
+        .children(corner)
 }
 
 fn formula_bar<H: Host>(s: Sight) -> El {
@@ -265,6 +267,10 @@ fn cell(s: Sight, p: Pos, sel: Range) -> El {
         .border_sides([0.0, 1.0, 1.0, 0.0], grid_line());
     if let Some(fill) = st.fill {
         e = e.fill(Color::srgb(fill));
+    }
+    // Места идут по строкам и столбцам.
+    if commands::lit(s.book).binary_search_by_key(&(p.row, p.col), |q| (q.row, q.col)).is_ok() {
+        e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(ui::edited()));
     }
     if sel.contains(p) && !sel.is_single() {
         let mut shade = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(tint());

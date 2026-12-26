@@ -6,9 +6,12 @@
 //! Правящая команда называет версию документа, которую видела. Если за это время текст поменял
 //! человек, команда ничего не делает и просит перечитать: чужая правка дороже потраченного запроса.
 
-use rune::rune_json::{Value, json};
-use rune::{Block, MarkRange, TextEdit};
+use std::ops::Range;
 
+use rune::rune_json::{Value, json};
+use rune::{Block, Mark, MarkRange, TextEdit};
+
+use crate::diff::align;
 use crate::library::Body;
 
 /// Больше этого команда за раз не отдаёт: ответ должен помещаться в запрос к модели.
@@ -175,6 +178,8 @@ impl<'a> Args<'a> {
 pub trait Commands: Body {
     /// Состояние, от которого отсчитывается ход помощника.
     type Mark;
+    /// Место правки, как его подсвечивает окно: кусок текста или ячейка.
+    type Place: Clone;
 
     fn commands() -> &'static [Command];
     /// Выполняет проверенную команду. Ошибка это текст для модели; документ при ней не меняется.
@@ -183,6 +188,36 @@ pub trait Commands: Body {
     fn mark(&self) -> Self::Mark;
     /// Склеивает шаги отмены, сделанные после `mark`, в один.
     fn join(&mut self, mark: Self::Mark);
+
+    /// Места, изменённые после `mark`, по порядку.
+    fn changed(&self, mark: &Self::Mark) -> Vec<Self::Place>;
+    fn lit(&self) -> &Lit<Self::Place>;
+    fn lit_mut(&mut self) -> &mut Lit<Self::Place>;
+}
+
+/// Что изменил помощник. Окно подсвечивает это, пока документ не поправят дальше.
+#[derive(Clone)]
+pub struct Lit<P> {
+    revision: u64,
+    places: Vec<P>,
+    here: Option<P>,
+}
+
+impl<P> Default for Lit<P> {
+    fn default() -> Self {
+        Self { revision: 0, places: Vec::new(), here: None }
+    }
+}
+
+/// Подсвеченные места. Пусто, если документ после помощника уже правили.
+pub fn lit<B: Commands>(body: &B) -> &[B::Place] {
+    let l = body.lit();
+    if l.places.is_empty() || l.revision != body.revision() { &[] } else { &l.places }
+}
+
+/// Где была последняя правка: туда прокручивается окно.
+pub fn here<B: Commands>(body: &B) -> Option<&B::Place> {
+    body.lit().here.as_ref()
 }
 
 /// Версия документа, как её видит помощник.
@@ -211,12 +246,30 @@ pub fn run<B: Commands>(body: &mut B, name: &str, args: &Value) -> Result<Value,
 pub struct Turn<B: Commands>(B::Mark);
 
 impl<B: Commands> Turn<B> {
-    pub fn begin(body: &B) -> Self {
+    pub fn begin(body: &mut B) -> Self {
+        *body.lit_mut() = Lit::default();
         Self(body.mark())
     }
 
-    pub fn finish(self, body: &mut B) {
+    /// [`run`] с подсветкой всего, что изменилось с начала хода.
+    pub fn run(&self, body: &mut B, name: &str, args: &Value) -> Result<Value, String> {
+        let (before, was) = (body.mark(), body.revision());
+        let answer = run(body, name, args)?;
+        if body.revision() != was {
+            let here = body.changed(&before).into_iter().next();
+            *body.lit_mut() = Lit { revision: body.revision(), places: body.changed(&self.0), here };
+        }
+        Ok(answer)
+    }
+
+    /// `true`, если документ за этот ход изменился.
+    pub fn finish(self, body: &mut B) -> bool {
+        let places = body.changed(&self.0);
+        let here = body.lit_mut().here.take();
         body.join(self.0);
+        let changed = !places.is_empty();
+        *body.lit_mut() = Lit { revision: body.revision(), places, here };
+        changed
     }
 }
 
@@ -270,6 +323,110 @@ pub fn join(e: &mut TextEdit, was: &Content) {
         }
     }
     e.set_selection(carets.0, carets.1);
+}
+
+/// [`Commands::changed`] для поля с текстом. Удалённому отвечает пустой кусок на его месте.
+pub fn changed(was: &Content, e: &TextEdit) -> Vec<Range<usize>> {
+    let now = Content::of(e);
+    if now == *was {
+        return Vec::new();
+    }
+    let (old, new) = (was.lines(), now.lines());
+    let pairs = align(&old, &new, |a, b| a == b, |l| !l.text.trim().is_empty());
+    let (mut out, mut at) = (Vec::new(), 0);
+    let mut fresh = |gone: Range<usize>, came: Range<usize>| {
+        if gone.len() == came.len() {
+            out.extend(gone.zip(came).map(|(a, b)| old[a].differs(&new[b])));
+        } else if came.is_empty() {
+            let place = new.get(came.start).map_or(now.text.len(), |l| l.start);
+            out.push(place..place);
+        } else {
+            // Среди новых строк могут быть и поправленные старые.
+            let mut from = gone.start;
+            for l in &new[came] {
+                let pair = (from..gone.end).find(|i| old[*i].is_like(l));
+                out.push(pair.map_or(l.start..l.start + l.text.len(), |i| old[i].differs(l)));
+                from = pair.map_or(from, |i| i + 1);
+            }
+        }
+    };
+    let mut gone = 0;
+    for (i, j) in pairs.iter().enumerate().filter_map(|(i, j)| Some((i, (*j)?))) {
+        if gone < i || at < j {
+            fresh(gone..i, at..j);
+        }
+        (gone, at) = (i + 1, j + 1);
+    }
+    if gone < old.len() || at < new.len() {
+        fresh(gone..old.len(), at..new.len());
+    }
+    out
+}
+
+/// Строка документа с её оформлением.
+struct Line<'a> {
+    start: usize,
+    text: &'a str,
+    block: Option<Block>,
+    marks: Vec<(usize, usize, &'a Mark)>,
+}
+
+impl PartialEq for Line<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        self.text == o.text && self.block == o.block && self.marks == o.marks
+    }
+}
+
+/// Сколько байтов совпадает у строк в начале и в конце.
+fn edges(a: &str, b: &str) -> (usize, usize) {
+    let head: usize = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum();
+    let tail = a[head..].chars().rev().zip(b[head..].chars().rev()).take_while(|(x, y)| x == y);
+    (head, tail.map(|(c, _)| c.len_utf8()).sum())
+}
+
+impl Line<'_> {
+    /// Та же строка, в которой поправили меньше половины.
+    fn is_like(&self, new: &Self) -> bool {
+        let (head, tail) = edges(self.text, new.text);
+        (head + tail) * 2 > self.text.len().max(new.text.len())
+    }
+
+    /// Чем строка `new` отличается от этой: слова целиком.
+    fn differs(&self, new: &Self) -> Range<usize> {
+        let (a, b) = (self.text, new.text);
+        if a == b {
+            return new.start..new.start + b.len();
+        }
+        let (head, tail) = edges(a, b);
+        let (mut from, mut to) = (head, b.len() - tail);
+        if from < to {
+            from -= b[..from].chars().rev().take_while(|c| c.is_alphanumeric()).map(char::len_utf8).sum::<usize>();
+            to += b[to..].chars().take_while(|c| c.is_alphanumeric()).map(char::len_utf8).sum::<usize>();
+        }
+        new.start + from..new.start + to
+    }
+}
+
+impl Content {
+    fn lines(&self) -> Vec<Line<'_>> {
+        let mut at = 0;
+        let mut out: Vec<Line> = Vec::new();
+        for (i, text) in self.text.split('\n').enumerate() {
+            out.push(Line { start: at, text, block: self.blocks.get(i).copied(), marks: Vec::new() });
+            at += text.len() + 1;
+        }
+        for m in &self.marks {
+            let first = out.partition_point(|l| l.start + l.text.len() <= m.start);
+            for l in out[first..].iter_mut().take_while(|l| l.start < m.end) {
+                let cut = |p: usize| p.clamp(l.start, l.start + l.text.len()) - l.start;
+                let (a, b) = (cut(m.start), cut(m.end));
+                if a < b {
+                    l.marks.push((a, b, &m.mark));
+                }
+            }
+        }
+        out
+    }
 }
 
 pub const FIND: Command = Command {
@@ -340,4 +497,31 @@ pub fn replace(e: &mut TextEdit, args: &Args) -> Result<Value, String> {
     let (a, b) = (shifted(a), shifted(b));
     e.set_selection(a, b);
     Ok(json!({ "replaced": places.len() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit_after(was: &str, now: &str) -> Vec<String> {
+        let (was, now) = (Content::of(&TextEdit::new(was)), TextEdit::new(now));
+        changed(&was, &now).into_iter().map(|r| now.text[r].to_owned()).collect()
+    }
+
+    #[test]
+    fn only_what_changed_is_marked() {
+        assert_eq!(lit_after("один два три\nчетыре", "один двадцать три\nчетыре"), ["двадцать"]);
+        assert_eq!(lit_after("а\nб", "а\nновая\nещё\nб"), ["новая", "ещё"]);
+        assert_eq!(lit_after("а\nб\nв", "а\nв"), [""]);
+        assert_eq!(lit_after("а\nаванс 30 процентов\nв", "а\nновая\nаванс 50 процентов\nв"), ["новая", "50"]);
+        assert_eq!(lit_after("сумма 100", "сумма 1000"), ["1000"]);
+        assert_eq!(lit_after("то же", "то же"), [""; 0]);
+        assert_eq!(lit_after("а, б", "а б"), [""]);
+        // Оформление без правки слов.
+        let mut e = TextEdit::new("раз\nдва").rich();
+        let was = Content::of(&e);
+        e.set_selection(7, 13);
+        e.toggle_mark(Mark::Bold);
+        assert_eq!(changed(&was, &e).first(), Some(&(7..13)));
+    }
 }

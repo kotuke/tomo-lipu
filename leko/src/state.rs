@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use rune::{Drag, Key, KeyEvent, Phase, ScrollPos, TextEdit, Tx};
 use shelf::Shell;
+use shelf::commands::{self, Lit};
 
 use crate::format;
 use crate::formula::{COLS, Pos, ROWS, Range};
@@ -33,6 +34,8 @@ pub struct Book {
     /// Книга прочитана версией, которая знает не только доллары. У старых документов суммы в других
     /// валютах записаны обычными числами, а в файле знак есть.
     pub currencies: bool,
+    /// Что изменил помощник.
+    pub lit: Lit<Pos>,
 }
 
 impl Default for Book {
@@ -43,7 +46,7 @@ impl Default for Book {
 
 impl Book {
     pub fn new(sheet: Sheet) -> Self {
-        Self { sheet, widths: [104.0; COLS], rows: ROWS, currencies: true }
+        Self { sheet, widths: [104.0; COLS], rows: ROWS, currencies: true, lit: Lit::default() }
     }
 
     /// Левый край столбца в координатах области ячеек, без полосы с номерами строк.
@@ -230,6 +233,13 @@ impl Desk<'_> {
         }
         if let Some(y) = shift(p.row as f32 * ROW, ROW, oy, vh - HEADER) {
             tx.scroll_to_y(GRID, y);
+        }
+    }
+
+    /// Показывает ячейку, которую помощник поправил последней.
+    pub fn follow(&mut self, tx: &mut Tx) {
+        if let Some(p) = commands::here(&*self.book).copied() {
+            self.reveal(p, tx);
         }
     }
 

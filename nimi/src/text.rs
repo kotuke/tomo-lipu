@@ -1,9 +1,11 @@
 //! Содержимое документа: форматированный текст, его запись в файл и счётчики.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 
 use rune::rune_json::{Value, json};
 use rune::{Block, Mark, MarkRange, TextEdit};
+use shelf::commands::Lit;
 use shelf::{Body, Foreign, Imported};
 
 use crate::docs::Paper;
@@ -11,6 +13,8 @@ use crate::docx;
 
 pub struct Text {
     pub edit: TextEdit,
+    /// Что изменил помощник.
+    pub lit: Lit<Range<usize>>,
 }
 
 impl Default for Text {
@@ -21,7 +25,7 @@ impl Default for Text {
 
 impl Text {
     pub fn new(edit: TextEdit) -> Self {
-        Self { edit: edit.rich().allow_color(true).with_return_inserts_newline(true) }
+        Self { edit: edit.rich().allow_color(true).with_return_inserts_newline(true), lit: Lit::default() }
     }
 }
 
@@ -87,7 +91,7 @@ impl Body for Text {
         edit.set_marks(marks);
         edit.set_soft_breaks(breaks);
         edit.clear_history();
-        Some(Self { edit })
+        Some(Self { edit, lit: Lit::default() })
     }
 
     fn preview(&self) -> String {

@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rune::TextEdit;
 use rune::rune_json::{Value, json};
-use shelf::commands::{self, Args, Command, Commands, Content, FIND, Kind, MOST_CHARS, Param, REPLACE};
+use shelf::commands::{self, Args, Command, Commands, Content, FIND, Kind, Lit, MOST_CHARS, Param, REPLACE};
 
 use crate::note::Note;
 
@@ -86,6 +86,7 @@ fn put(e: &mut TextEdit, r: Range<usize>, text: &str) {
 
 impl Commands for Note {
     type Mark = Content;
+    type Place = Range<usize>;
 
     fn commands() -> &'static [Command] {
         &ALL
@@ -129,6 +130,18 @@ impl Commands for Note {
     fn join(&mut self, mark: Content) {
         commands::join(&mut self.edit, &mark);
     }
+
+    fn changed(&self, mark: &Content) -> Vec<Range<usize>> {
+        commands::changed(mark, &self.edit)
+    }
+
+    fn lit(&self) -> &Lit<Range<usize>> {
+        &self.lit
+    }
+
+    fn lit_mut(&mut self) -> &mut Lit<Range<usize>> {
+        &mut self.lit
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +183,7 @@ mod tests {
         let mut n = Note::new("a");
         n.edit.set_caret(1);
         n.edit.insert("b");
-        let turn = Turn::begin(&n);
+        let turn = Turn::begin(&mut n);
         ask(&mut n, "insert", json!({ "after": 1, "text": "c" })).unwrap();
         ask(&mut n, "write", json!({ "from": 1, "text": "d" })).unwrap();
         turn.finish(&mut n);
@@ -190,7 +203,7 @@ mod tests {
         for i in 0..200 {
             n.edit.replace_text_recorded(format!("{i}"));
         }
-        let turn = Turn::begin(&n);
+        let turn = Turn::begin(&mut n);
         for i in 0..5 {
             ask(&mut n, "insert", json!({ "after": 1, "text": format!("x{i}") })).unwrap();
         }

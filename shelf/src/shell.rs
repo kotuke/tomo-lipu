@@ -58,6 +58,26 @@ pub trait Shell: Sized + 'static {
     /// Текущий документ тот же, но в него пришли чужие правки.
     fn refreshed(&mut self, _: &mut Tx) {}
 
+    /// Кнопки самого приложения в конце панели инструментов.
+    fn corner(&self) -> Option<El> {
+        None
+    }
+
+    /// Стоит ли справа от документа панель приложения.
+    fn has_aside(&self) -> bool {
+        false
+    }
+
+    /// Сама панель справа. `trailing` это место, которое в Windows занимают кнопки окна.
+    fn aside(&self, _trailing: f32) -> Option<El> {
+        None
+    }
+
+    /// Работа приложения, которая идёт сама: ответы из сети и тому подобное. `true`, если пора перерисовать окно.
+    fn tick(&mut self, _t: f64, _: &mut Tx) -> bool {
+        false
+    }
+
     /// `leave` вместе с начатым переименованием: иначе новое название досталось бы следующему документу.
     fn settle(&mut self, tx: &mut Tx) {
         self.leave(tx);
@@ -540,7 +560,8 @@ pub trait Shell: Sized + 'static {
     }
 
     fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
-        let mut changed = self.library_mut().tick(t, tx);
+        let mut changed = self.tick(t, tx);
+        changed |= self.library_mut().tick(t, tx);
         changed |= self.library_mut().updates.as_mut().is_some_and(|u| u.tick(t, tx));
         let arrived = std::mem::take(&mut self.library_mut().arrived);
         for (file, found) in arrived {

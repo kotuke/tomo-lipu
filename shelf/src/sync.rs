@@ -576,6 +576,7 @@ impl<B: Body> Library<B> {
 
     /// Отправка без ожидания паузы: приложение закрывается.
     pub(crate) fn hurry(&mut self) {
+        self.held = None;
         self.hurry_files();
         for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
             l.last_edit = f64::NEG_INFINITY;

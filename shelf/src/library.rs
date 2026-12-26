@@ -297,6 +297,8 @@ pub struct Library<B: Body> {
     pub(crate) arrived: Vec<(String, Opened<B::Cloud>)>,
     /// Приложение закрывают, но правки ещё уходят в Google: столько ждём.
     pub(crate) closing: Option<f64>,
+    /// Документ, который пока не отправляем: его правит помощник, и наружу уйдёт только готовое.
+    pub(crate) held: Option<String>,
     /// Документы, для которых в Google сейчас создаётся файл.
     pub(crate) creating: Vec<String>,
     /// Открытый документ изменился не из окна: ему нужно обновить свои поля.
@@ -381,6 +383,7 @@ impl<B: Body> Library<B> {
             wanted: None,
             arrived: Vec::new(),
             closing: None,
+            held: None,
             creating: Vec::new(),
             refreshed: false,
             placed: None,
@@ -477,6 +480,21 @@ impl<B: Body> Library<B> {
             || self.updates.as_ref().is_some_and(|u| u.shown)
             || self.has_file_clash()
             || self.clash().is_some()
+    }
+
+    /// Не отправляет документ в облако и не берёт оттуда чужие правки, пока снова не вызвать с `None`.
+    pub fn hold_back(&mut self, id: Option<String>) {
+        self.held = id;
+    }
+
+    /// Папка с документами. `None` у полки в памяти.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// Окно закрывают: последние правки уже уходят.
+    pub fn is_closing(&self) -> bool {
+        self.closing.is_some()
     }
 
     pub fn doc(&self) -> &Doc<B> {
