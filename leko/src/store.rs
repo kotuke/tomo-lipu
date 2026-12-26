@@ -10,6 +10,7 @@ use crate::currency::Currency;
 use crate::format::{Format, parse_input};
 use crate::formula::{COLS, OLD_ROWS, Pos, ROWS};
 use crate::sheets::Grids;
+use crate::lines::Lines;
 use crate::sheet::{Alert, HAlign, Page, PageId, Sheet, Style, first_name};
 use crate::state::{Book, MIN_COL};
 use crate::xlsx::{self, numbers};
@@ -37,7 +38,13 @@ impl Body for Book {
         let page = |p: &Page| {
             let widths: Vec<Value> = p.widths.iter().map(|w| f64::from(*w).into()).collect();
             let cells: Vec<Value> = p.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
-            json!({ "id": i64::from(p.id), "name": p.name.as_str(), "widths": widths, "cells": cells })
+            let mut page = vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
+            // Вставленные и удалённые строки, о которых файл ещё не знает.
+            if !p.ops().is_empty() {
+                let (now, file) = p.lines();
+                page.push(("lines", now.iter().chain(file).map(Lines::save).collect::<Vec<_>>().into()));
+            }
+            Value::Object(page.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
         };
         let pages: Vec<Value> = self.sheet.pages().iter().map(page).collect();
         json!({
@@ -69,6 +76,11 @@ impl Body for Book {
             for (w, v) in page.widths.iter_mut().zip(v.get("widths")?.as_array()?) {
                 *w = (v.as_f64()? as f32).clamp(MIN_COL, 4000.0);
             }
+            if let Some(v) = v.get("lines") {
+                let [rows, cols, old_rows, old_cols] = v.as_array()? else { return None };
+                let read = Lines::load;
+                page.set_lines([read(rows)?, read(cols)?], [read(old_rows)?, read(old_cols)?]);
+            }
             Some(page)
         };
         // Прежние версии держали в документе один лист и имени его не знали.
@@ -89,6 +101,21 @@ impl Body for Book {
         book.sheet.open(v.get("open").and_then(Value::as_u64).unwrap_or(0) as usize);
         book.sheet.reserve(v.get("taken").and_then(Value::as_u64).and_then(|n| n.try_into().ok()).unwrap_or(0));
         Some(book)
+    }
+
+    fn shape(&self) -> Option<Value> {
+        let page = |p: &Page| (p.id.to_string(), p.lines().0.iter().map(Lines::save).collect::<Vec<_>>().into());
+        let all: Vec<(String, Value)> = self.sheet.pages().iter().filter(|p| !p.ops().is_empty()).map(page).collect();
+        (!all.is_empty()).then(|| Value::Object(all.into_iter().collect()))
+    }
+
+    fn synced(&mut self, shape: &Value) {
+        for (id, lines) in shape.as_object().unwrap_or_default() {
+            let lines = lines.as_array().and_then(|l| Some([Lines::load(l.first()?)?, Lines::load(l.get(1)?)?]));
+            if let (Ok(id), Some(lines)) = (id.parse(), lines) {
+                self.sheet.settle(id, lines);
+            }
+        }
     }
 
     fn is_outdated(&self) -> bool {

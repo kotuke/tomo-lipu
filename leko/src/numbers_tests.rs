@@ -94,6 +94,32 @@ fn values_formulas_and_looks_are_written() {
 }
 
 #[test]
+fn rows_and_columns_go_into_the_middle() {
+    let out = edit(&file(), |s| {
+        s.on(1, |s| s.set(at("A1"), "Имя"));
+        s.on(1, |s| s.set(at("A3"), "конец"));
+    })
+    .unwrap();
+    let out = edit(&out, |s| {
+        s.on(1, |s| {
+            s.insert(Axis::Rows, 1, 2, Some(1)).unwrap();
+            s.set(at("A2"), "новая");
+            s.insert(Axis::Cols, 1, 1, Some(0)).unwrap();
+        });
+    })
+    .unwrap();
+    let t = &Opened::new(&out).unwrap().tables[1];
+    assert_eq!((t.rows, t.columns, t.value(4, 0).to_text().as_str(), t.value(1, 0).to_text().as_str()), (5, 3, "конец", "новая"));
+    let out = edit(&out, |s| s.on(1, |s| s.delete(Axis::Rows, 1, 2))).unwrap();
+    assert_eq!(Opened::new(&out).unwrap().tables[1].rows, 3);
+    // Формулы, которым сдвиг меняет ссылки, крейт переписать не умеет: это делаем мы.
+    let out = edit(&file(), |s| s.insert(Axis::Rows, 2, 1, Some(1)).unwrap()).unwrap();
+    let b = open(&out);
+    let page = &b.sheet.pages()[0];
+    assert_eq!((page.input(at("C2")), page.input(at("B5")), page.display(at("B5"))), ("=B2/$B$5", "=SUM(B2:B4)", "1285.5".into()));
+}
+
+#[test]
 fn what_numbers_must_do_itself_is_refused() {
     let no = |f: fn(&mut Sheet)| edit(&file(), f).unwrap_err();
     assert!(no(|s| s.add_page("New".into())).contains("only be added"));
@@ -170,14 +196,15 @@ fn real_spreadsheets_take_heavy_edits() {
         let bytes = std::fs::read(&path).unwrap();
         let file = Opened::new(&bytes).unwrap();
         let mut b = read(bytes.clone()).unwrap().remove(0).body;
-        let mut now = bytes;
-        let mut step = |what: &str, i: usize, b: &mut Book, f: &mut dyn FnMut(&mut Sheet)| {
+        let now = std::cell::RefCell::new(bytes);
+        let step = |what: &str, i: usize, b: &mut Book, f: &mut dyn FnMut(&mut Sheet)| {
             let before = b.sheet.revision();
             b.sheet.on(i, |s| f(s));
             if b.sheet.revision() == before {
                 return;
             }
-            match patch(b, now.clone()) {
+            let bytes = now.borrow().clone();
+            match patch(b, bytes) {
                 Err(e) => {
                     println!("{name}: {what}: отказ: {e}");
                     b.sheet.undo();
@@ -192,12 +219,21 @@ fn real_spreadsheets_take_heavy_edits() {
                             }
                         }
                     }
-                    now = out;
+                    if let Some(shape) = shelf::Body::shape(b) {
+                        println!("{name}: {what}: записано");
+                        shelf::Body::synced(b, &shape);
+                    }
+                    *now.borrow_mut() = out;
                 }
             }
         };
         for i in 0..b.sheet.pages().len().min(3) {
-            let t = &file.tables[i];
+            let (rows, columns) = (file.tables[i].rows, file.tables[i].columns);
+            step("строки в середине", i, &mut b, &mut |s| s.insert(Axis::Rows, rows / 2, 2, Some(Sheet::like(rows / 2))).unwrap());
+            step("столбец в середине", i, &mut b, &mut |s| drop(s.insert(Axis::Cols, columns / 2, 1, Some(Sheet::like(columns / 2)))));
+            step("строки прочь", i, &mut b, &mut |s| s.delete(Axis::Rows, rows / 2, 1));
+            let changed = Opened::new(&now.borrow()).unwrap();
+            let t = &changed.tables[i];
             let formulas: Vec<(Pos, String)> =
                 b.sheet.pages()[i].cells().filter(|(_, i, _)| i.starts_with('=')).map(|(p, i, _)| (p, i.to_owned())).collect();
             if let Some((p, src)) = formulas.first() {
@@ -224,7 +260,7 @@ fn real_spreadsheets_take_heavy_edits() {
                 });
             });
         }
-        std::fs::write(dir.join("rich").join(format!("{name}.numbers")), now).unwrap();
+        std::fs::write(dir.join("rich").join(format!("{name}.numbers")), now.into_inner()).unwrap();
     }
 }
 

@@ -168,6 +168,49 @@ impl Book {
                     _ => return bad("dimension"),
                 }
             }
+            "insertDimension" | "deleteDimension" => {
+                let insert = kind == "insertDimension";
+                let id = at(r, "range.sheetId").and_then(Value::as_f64).unwrap_or(-1.0) as i64;
+                let (from, to) = (int(r, "range.startIndex"), int(r, "range.endIndex"));
+                let rows = text(r, "range.dimension") == "ROWS";
+                let t = self.tab(at(r, "range.sheetId").unwrap_or(&Value::Null))?;
+                let size = if rows { &mut t.rows } else { &mut t.cols };
+                if from >= to || from >= *size || !insert && to > *size {
+                    return bad("Invalid dimension range.");
+                }
+                let n = to - from;
+                *size = if insert { *size + n } else { *size - n };
+                let moved = |i: usize| match (insert, i >= from) {
+                    (_, false) => Some(i),
+                    (true, true) => Some(i + n),
+                    (false, true) => i.checked_sub(n).filter(|i| *i >= from),
+                };
+                let place = |(r, c): (usize, usize)| if rows { Some((moved(r)?, c)) } else { Some((r, moved(c)?)) };
+                let like = from.checked_sub(1).filter(|_| insert && at(r, "inheritFromBefore").and_then(Value::as_bool) == Some(true));
+                let old = std::mem::take(&mut t.cells);
+                for ((r, c), cell) in &old {
+                    if like == Some(if rows { *r } else { *c }) {
+                        for i in from..to {
+                            let key = if rows { (i, *c) } else { (*r, i) };
+                            t.cells.insert(key, Cell { value: None, format: cell.format.clone() });
+                        }
+                    }
+                }
+                t.cells.extend(old.into_iter().filter_map(|(p, c)| Some((place(p)?, c))));
+                if !rows {
+                    let old = std::mem::take(&mut t.widths);
+                    let new = like.and_then(|i| old.get(&i).copied());
+                    t.widths = old.into_iter().filter_map(|(c, w)| Some((moved(c)?, w))).collect();
+                    t.widths.extend(new.into_iter().flat_map(|w| (from..to).map(move |c| (c, w))));
+                }
+                // Формулы на этом листе и на других Google переписывает сам.
+                for t in &mut self.tabs {
+                    for c in t.cells.values_mut() {
+                        let Some(f) = c.value.as_ref().and_then(|v| v.get("formulaValue")).and_then(Value::as_str) else { continue };
+                        c.value = Some(json!({ "formulaValue": follow(f, t.id == id, rows, &moved) }));
+                    }
+                }
+            }
             "updateDimensionProperties" => {
                 let t = self.tab(at(r, "range.sheetId").unwrap_or(&Value::Null))?;
                 let (from, to) = (int(r, "range.startIndex"), int(r, "range.endIndex"));
@@ -242,4 +285,25 @@ impl Book {
         }
         Ok(())
     }
+}
+
+/// Формула после сдвига. Хватает простых ссылок вида `B12` и `Лист!B12`: других проверки не пишут.
+fn follow(src: &str, here: bool, rows: bool, moved: &dyn Fn(usize) -> Option<usize>) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        let digits = rest[c.len_utf8()..].bytes().take_while(u8::is_ascii_digit).count();
+        let far = out.ends_with('!') || out.rsplit_once(':').is_some_and(|(a, b)| b.is_empty() && a.rsplit(['(', ',']).next().is_some_and(|a| a.contains('!')));
+        if c.is_ascii_uppercase() && digits > 0 && !out.ends_with(|c: char| c.is_alphanumeric()) && here != far {
+            let row: usize = rest[1..=digits].parse().unwrap_or(1);
+            let col = usize::from(c as u8 - b'A');
+            let new = if rows { moved(row - 1).map(|r| (r, col)) } else { moved(col).map(|c| (row - 1, c)) };
+            out += &new.map_or("#REF!".to_owned(), |(r, c)| format!("{}{}", char::from(b'A' + c as u8), r + 1));
+            rest = &rest[1 + digits..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
 }

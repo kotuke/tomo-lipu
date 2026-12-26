@@ -73,6 +73,8 @@ pub struct Edits<C> {
     pub requests: Vec<Value>,
     /// Каким файл станет, когда Google примет правки.
     pub after: C,
+    /// Строение документа в этот момент, см. [`Body::shape`](crate::Body::shape).
+    pub shape: Option<Value>,
 }
 
 /// Состояние файла в Google и всё, что приложение умеет с ним делать. `B` это документ.
@@ -296,7 +298,7 @@ pub(crate) enum Event<C> {
     Created { doc: String, made: Result<(String, Opened<C>), ApiError> },
     Pulled { doc: String, got: Result<Pulled<C>, ApiError> },
     /// `fresh` это файл уже после правок. Его может не быть, если связь пропала сразу после отправки.
-    Pushed { doc: String, after: C, done: Result<Option<Pulled<C>>, ApiError> },
+    Pushed { doc: String, after: C, shape: Option<Value>, done: Result<Option<Pulled<C>>, ApiError> },
     Renamed { doc: String, title: String, done: Result<(), ApiError> },
 }
 
@@ -520,9 +522,9 @@ fn run<B, C: Cloud<B>>(api: &mut Api, job: Job<C>) -> Option<Event<C>> {
         }
         Job::Pull { doc, file, tab, have } => Event::Pulled { got: C::pull(api, &file, &tab, &have), doc },
         Job::Push { doc, file, tab, base, edits } => {
-            let Edits { requests, after } = edits;
+            let Edits { requests, after, shape } = edits;
             let done = base.push(api, &file, requests).map(|()| C::pull(api, &file, &tab, &after).ok());
-            Event::Pushed { doc, after, done }
+            Event::Pushed { doc, after, shape, done }
         }
         Job::Rename { doc, file, title } => {
             let url = format!("{}/drive/v3/files/{}?fields=id", api.hosts.drive, escape(&file));

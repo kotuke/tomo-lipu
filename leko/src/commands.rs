@@ -7,6 +7,7 @@ use rune::rune_json::{Value as Json, json};
 use shelf::commands::{Args, Command, Commands, FIND, Kind, Lit, Param};
 
 use crate::formula::{COLS, Pos, ROWS, Range, Value, sheet_ref};
+use crate::lines::Axis;
 use crate::sheet::{HAlign, Page, PageId, Sheet};
 use crate::state::Book;
 use crate::store::{load_style, save_style};
@@ -18,7 +19,7 @@ const RANGE: &str = "Cells such as B2, B2:D10, whole columns B:C or rows 2:5.";
 
 const SHEET: &str = "The name of the sheet. The one that is open if omitted.";
 
-static ALL: [Command; 7] = [
+static ALL: [Command; 9] = [
     Command {
         name: "read",
         about: "Read the filled cells of a sheet. `sheets` lists all sheets of the workbook. Formulas reach another sheet as =Budget!B2 or ='Next year'!B2. A plain cell is just its input. Others also have `shown` if that differs, the number `format` and looks such as `bold` and `fill`. Large sheets come in parts: `next` is the row to continue from.",
@@ -65,6 +66,18 @@ static ALL: [Command; 7] = [
             Param::may("align", Kind::OneOf(&["left", "center", "right", "auto"]), "Horizontal alignment."),
             Param::may("sheet", Kind::Text, SHEET),
         ],
+        edits: true,
+    },
+    Command {
+        name: "insert",
+        about: "Insert empty rows or columns and move the rest of the sheet. Formulas keep pointing at the same cells, and ranges that contain the place grow. New rows look like the row above. Use it whenever something has to go between filled rows or columns.",
+        params: &[Param::must("place", Kind::Text, "Where the new rows or columns will be: 5:5 adds one before the current row 5, 5:7 adds three, C:C adds one before column C."), Param::may("sheet", Kind::Text, SHEET)],
+        edits: true,
+    },
+    Command {
+        name: "remove",
+        about: "Delete whole rows or columns with everything in them and close the gap. Formulas that point at a deleted cell become #REF!. To only empty cells use clear.",
+        params: &[Param::must("place", Kind::Text, "Whole rows such as 5:7 or whole columns such as C:C."), Param::may("sheet", Kind::Text, SHEET)],
         edits: true,
     },
     Command {
@@ -229,6 +242,31 @@ fn fill(sheet: &mut Sheet, args: &Args) -> Result<Json, String> {
     Ok(broken(&sheet.pages()[sheet.here()], to.cells()))
 }
 
+/// Вставляет или удаляет строки и столбцы целиком.
+fn lines(sheet: &mut Sheet, args: &Args, insert: bool) -> Result<Json, String> {
+    let place = args.text("place").unwrap_or_default();
+    let r = range(place)?;
+    let (axis, count) = match (r.picked(Axis::Rows), r.picked(Axis::Cols)) {
+        (Some(n), None) => (Axis::Rows, n),
+        (None, Some(n)) => (Axis::Cols, n),
+        _ => return Err(format!("“{place}” must be whole rows such as 5:7 or whole columns such as C:C.")),
+    };
+    let at = axis.of(r.lo);
+    if insert {
+        sheet.insert(axis, at, count, Some(Sheet::like(at)))?;
+    } else {
+        sheet.delete(axis, at, count);
+    }
+    let page = &sheet.pages()[sheet.here()];
+    let used = Range::new(Pos::default(), page.last_used()).to_string();
+    let errors = page.cells().filter(|(_, input, _)| input.starts_with('=')).map(|(p, _, _)| p).collect::<Vec<_>>();
+    let mut answer = broken(page, errors);
+    if let Some(o) = answer.as_object_mut() {
+        o.insert(0, ("used".to_owned(), used.into()));
+    }
+    Ok(answer)
+}
+
 /// Ищет на всех листах. У ячеек с других листов в адресе стоит имя листа.
 fn find(sheet: &Sheet, args: &Args) -> Result<Json, String> {
     let what = args.text("text").unwrap_or_default().to_lowercase();
@@ -301,6 +339,7 @@ impl Commands for Book {
             }
             "find" => find(sheet, args),
             "sheet" => arrange(sheet, args),
+            "insert" | "remove" => sheet.on(at, |s| lines(s, args, name == "insert")),
             "write" => sheet.on(at, |s| write(s, args)),
             "fill" => sheet.on(at, |s| fill(s, args)),
             "format" => sheet.on(at, |s| format(s, args)),
@@ -376,6 +415,36 @@ mod tests {
         assert!(!b.sheet.undo(), "весь ответ был одним шагом");
         assert!(b.sheet.redo());
         assert_eq!(shown(&b, "C3"), "4.00\u{A0}₽");
+    }
+
+    #[test]
+    fn a_row_goes_between_the_others_and_out_again() {
+        let mut b = budget();
+        ask(&mut b, "write", json!({ "at": "B4", "rows": [["=SUM(B2:B3)"]] })).unwrap();
+        ask(&mut b, "sheet", json!({ "action": "add", "name": "Итог" })).unwrap();
+        ask(&mut b, "write", json!({ "at": "A1", "rows": [["=Sheet1!B4"]] })).unwrap();
+        let turn = Turn::begin(&mut b);
+        let args = |mut v: Json, b: &Book| {
+            v.as_object_mut().unwrap().push(("version".to_owned(), version(b).into()));
+            v
+        };
+        let a = args(json!({ "place": "3:4", "sheet": "Sheet1" }), &b);
+        let answer = turn.run(&mut b, "insert", &a).unwrap();
+        assert_eq!((answer.get("used").unwrap(), answer.get("errors").unwrap()), (&json!("A1:B6"), &json!({})));
+        let a = args(json!({ "at": "A3", "rows": [["Glue", 30]], "sheet": "Sheet1" }), &b);
+        turn.run(&mut b, "write", &a).unwrap();
+        let sheet = &b.sheet;
+        assert_eq!((sheet.pages()[0].input(Pos::new(5, 1)), sheet.pages()[0].display(Pos::new(5, 1))), ("=SUM(B2:B5)", "150".into()));
+        assert_eq!((sheet.pages()[1].input(Pos::new(0, 0)), shown(&b, "A1")), ("=Sheet1!B6", "150".into()));
+        turn.finish(&mut b);
+        assert!(b.sheet.undo());
+        assert_eq!(b.sheet.pages()[0].input(Pos::new(3, 1)), "=SUM(B2:B3)");
+        let answer = ask(&mut b, "remove", json!({ "place": "B:B", "sheet": "Sheet1" })).unwrap();
+        assert_eq!(answer.get("used").unwrap(), &json!("A1:A3"));
+        assert_eq!(shown(&b, "A1"), "#REF!");
+        for bad in ["B2:C3", "A:Z", "5"] {
+            assert!(ask(&mut b, "insert", json!({ "place": bad })).is_err(), "{bad}");
+        }
     }
 
     #[test]

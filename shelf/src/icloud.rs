@@ -240,13 +240,14 @@ enum Event {
     Listed(Result<Vec<Item>, NoList>),
     Opened { path: String, copy: bool, got: Result<Found, String> },
     Looked { doc: String, got: Result<Look, Trouble> },
-    Saved { doc: String, path: String, seen: u64, old: Stamp, done: Result<Stamp, Fail> },
+    /// `shape` это строение документа, каким оно ушло в файл.
+    Saved { doc: String, path: String, seen: u64, shape: Option<Value>, old: Stamp, done: Result<Stamp, Fail> },
     Renamed { doc: String, title: String, done: Result<String, String> },
     Joined(Result<Box<Server>, String>),
     /// Чем кончился вход в браузере. `None`, если его отменили.
     Signed(Option<Result<Box<Server>, String>>),
     Folders(Result<Vec<Folder>, String>),
-    Put { doc: String, seen: u64, done: Result<Placed, String> },
+    Put { doc: String, seen: u64, shape: Option<Value>, done: Result<Placed, String> },
 }
 
 /// Папка, в которую можно положить документ.
@@ -993,9 +994,9 @@ impl<B: Body> Library<B> {
             }
             l.busy = true;
             l.first_edit = None;
-            let (seen, old) = (d.seen, l.stamp);
+            let (seen, old, shape) = (d.seen, l.stamp, d.body.shape());
             let job = Save { at, path: path.clone(), home: c.home.clone(), place: l.place.clone(), body: d.body.save(), old, kept: l.kept };
-            c.work(move || Event::Saved { doc: id, path, seen, old, done: save::<B>(&job) });
+            c.work(move || Event::Saved { doc: id, path, seen, shape, old, done: save::<B>(&job) });
             return NEVER;
         }
         if l.sole && d.title != l.name && l.trouble.is_none() {
@@ -1024,7 +1025,12 @@ impl<B: Body> Library<B> {
                 self.putting.folders = self.putting.doc.is_some().then_some(got);
                 true
             }
-            Event::Put { doc, seen, done } => self.was_put(c, &doc, seen, done, t),
+            Event::Put { doc, seen, shape, done } => {
+                if let Some((d, shape)) = self.docs.iter_mut().find(|d| d.id == doc).zip(shape).filter(|_| done.is_ok()) {
+                    d.body.synced(&shape);
+                }
+                self.was_put(c, &doc, seen, done, t)
+            }
             Event::Listed(got) => {
                 let every = c.every();
                 let afar = matches!(c.place, Place::Server(_));
@@ -1080,8 +1086,11 @@ impl<B: Body> Library<B> {
                 }
                 l.trouble != was || !c.arrived.is_empty()
             }
-            Event::Saved { doc, path, seen, old, done } => {
+            Event::Saved { doc, path, seen, shape, old, done } => {
                 let mut fresh = None;
+                if let Some((d, shape)) = self.docs.iter_mut().find(|d| d.id == doc).zip(shape).filter(|_| done.is_ok()) {
+                    d.body.synced(&shape);
+                }
                 if let Some(i) = self.position(&doc)
                     && let Some(l) = &mut self.docs[i].file
                 {
@@ -1420,6 +1429,7 @@ impl<B: Body> Library<B> {
         self.putting = Putting::default();
         let Some(i) = self.position(id) else { return };
         let d = &self.docs[i];
+        let shape = d.body.shape();
         let (doc, title, body, seen) = (d.id.clone(), d.title.clone(), d.body.save(), d.body.revision());
         let (folder, ext) = (folder.trim_end_matches('/').to_owned(), d.body.format().0);
         let Some(c) = &mut self.server else { return };
@@ -1428,7 +1438,7 @@ impl<B: Body> Library<B> {
             return;
         }
         self.sending.push(doc.clone());
-        c.work(move || Event::Put { doc, seen, done: create::<B>(&s, &folder, &title, ext, &body) });
+        c.work(move || Event::Put { doc, seen, shape, done: create::<B>(&s, &folder, &title, ext, &body) });
     }
 
     fn was_put(&mut self, c: &mut Icloud, doc: &str, seen: u64, done: Result<Placed, String>, t: f64) -> bool {

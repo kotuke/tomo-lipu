@@ -6,6 +6,7 @@ use std::rc::Rc;
 use shelf::tr;
 
 use crate::format::{self, Format};
+use crate::lines::{Axis, FRESH, Lines, Op, reline};
 use crate::formula::{COLS, CalcError, Expr, Lookup, Pos, ROWS, Range, Value, rename_sheet, shift};
 
 const UNDO_LIMIT: usize = 100;
@@ -126,6 +127,43 @@ struct Step {
     cells: BTreeMap<(PageId, Pos), Option<Cell>>,
     /// Прежний состав листов, если шаг его менял.
     shape: Option<Shape>,
+    /// Листы целиком, если шаг вставлял или удалял строки: после этого места ячеек уже другие.
+    pages: Vec<Page>,
+}
+
+impl Step {
+    /// Добавляет шаг `next`, сделанный позже: отмена вернёт оба сразу.
+    fn absorb(&mut self, next: Self) {
+        let Self { cells, shape, pages } = next;
+        for mut page in pages {
+            if self.pages.iter().any(|p| p.id == page.id) {
+                continue;
+            }
+            // Копия снята перед `next`, а нужен лист до обоих шагов.
+            let here: Vec<_> = self.cells.keys().filter(|(id, _)| *id == page.id).copied().collect();
+            for at in here {
+                match self.cells.remove(&at).flatten() {
+                    Some(cell) => page.cells.insert(at.1, cell),
+                    None => page.cells.remove(&at.1),
+                };
+            }
+            self.pages.push(page);
+        }
+        for (at, old) in cells {
+            // Прежнее содержимое знает самый ранний шаг.
+            if !self.pages.iter().any(|p| p.id == at.0) {
+                self.cells.entry(at).or_insert(old);
+            }
+        }
+        match (&mut self.shape, shape) {
+            // Лист, который за это время и появился, и пропал, возвращать незачем.
+            (Some(first), Some(next)) => {
+                let known = |p: &Page| first.order.iter().any(|(id, _)| *id == p.id);
+                first.gone.extend(next.gone.into_iter().filter(known));
+            }
+            (first, next) => *first = first.take().or(next),
+        }
+    }
 }
 
 /// Состав листов: порядок и имена, а также листы, которых сейчас в книге нет.
@@ -176,6 +214,10 @@ pub struct Page {
     values: HashMap<Pos, Value>,
     /// Что показывает Google, если лист связан с ним.
     given: HashMap<Pos, Given>,
+    /// Номера строк и столбцов: сейчас и в файле, с которым связан документ. По разнице видно, что
+    /// вставили и удалили.
+    lines: [Lines; 2],
+    file: [Lines; 2],
 }
 
 /// Книга: её листы, пересчёт и отмена. Правки идут в открытый лист, а формулы видят все.
@@ -239,7 +281,58 @@ pub struct Summary {
 
 impl Page {
     pub fn new(id: PageId, name: impl Into<String>) -> Self {
-        Self { id, name: name.into(), widths: [WIDTH; COLS], cells: Cells::new(), values: HashMap::new(), given: HashMap::new() }
+        Self { id, name: name.into(), widths: [WIDTH; COLS], cells: Cells::new(), values: HashMap::new(), given: HashMap::new(), lines: Default::default(), file: Default::default() }
+    }
+
+    /// Чем строки и столбцы листа отличаются от файла.
+    pub fn ops(&self) -> Vec<Op> {
+        let [rows, cols] = &self.file;
+        let mut out = rows.ops(&self.lines[0], Axis::Rows);
+        out.extend(cols.ops(&self.lines[1], Axis::Cols));
+        out
+    }
+
+    pub fn lines(&self) -> (&[Lines; 2], &[Lines; 2]) {
+        (&self.lines, &self.file)
+    }
+
+    pub fn set_lines(&mut self, lines: [Lines; 2], file: [Lines; 2]) {
+        (self.lines, self.file) = (lines, file);
+    }
+
+    /// Сдвигает ячейки листа. Формулы переписываются, если смотрят на этот же лист.
+    pub fn apply(&mut self, op: Op) {
+        let most = Pos::new(ROWS - 1, COLS - 1);
+        let name = self.name.to_lowercase();
+        let to = |p: Pos| op.pos(p).filter(|p| p.row < ROWS && p.col < COLS);
+        for (p, mut cell) in std::mem::take(&mut self.cells) {
+            let Some(p) = to(p) else { continue };
+            if cell.input.starts_with('=') {
+                let new = reline(&cell.input, &name, true, op, most);
+                if new != cell.input {
+                    let style = cell.style;
+                    cell.write(new);
+                    cell.style = style;
+                }
+            }
+            self.cells.insert(p, cell);
+        }
+        for (p, mut g) in std::mem::take(&mut self.given) {
+            let Some(p) = to(p) else { continue };
+            if let Entry::Formula(f) = &mut g.entry {
+                *f = reline(f, &name, true, op, most);
+            }
+            self.given.insert(p, g);
+        }
+        if op.axis == Axis::Cols {
+            let old = self.widths;
+            self.widths = [WIDTH; COLS];
+            for (i, w) in old.into_iter().enumerate() {
+                if let Some(i) = op.moved(i).filter(|i| *i < COLS) {
+                    self.widths[i] = w;
+                }
+            }
+        }
     }
 
     pub fn input(&self, p: Pos) -> &str {
@@ -574,6 +667,103 @@ impl Sheet {
         Ok(())
     }
 
+    // --- Строки и столбцы -----------------------------------------------------------------------
+
+    /// У кого новые строки перед местом `at` берут оформление. Обычно это строка выше, но под шапкой
+    /// нужна первая строка с данными.
+    pub fn like(at: usize) -> usize {
+        if at > 1 { at - 1 } else { at }
+    }
+
+    /// Вставляет `count` строк или столбцов перед местом `at`. Оформление они берут у соседа `like`.
+    pub fn insert(&mut self, axis: Axis, at: usize, count: usize, like: Option<usize>) -> Result<(), String> {
+        let last = self.page().cells.iter().filter(|(_, c)| !c.input.is_empty()).map(|(p, _)| axis.of(*p) + 1).max().unwrap_or(0);
+        if count == 0 || last.max(at) + count > axis.count() {
+            return Err(match axis {
+                Axis::Rows => tr!("There is no room: a sheet holds {} rows.", ROWS),
+                Axis::Cols => tr!("There is no room: a sheet holds {} columns, from A to Z.", COLS),
+            });
+        }
+        let source: Vec<(Pos, Style)> =
+            self.page().cells.iter().filter(|(p, _)| Some(axis.of(**p)) == like).map(|(p, c)| (*p, c.style)).collect();
+        let width = like.filter(|_| axis == Axis::Cols).map(|i| self.page().widths[i]);
+        self.reline(Op { axis, at, count, insert: true });
+        let page = &mut self.pages[self.here];
+        for i in at..at + count {
+            for (p, style) in source.iter().filter(|(_, s)| *s != Style::default()) {
+                page.cells.entry(axis.with(*p, i)).or_default().style = *style;
+            }
+            if let Some(w) = width {
+                page.widths[i] = w;
+            }
+        }
+        self.recalc_all();
+        Ok(())
+    }
+
+    /// Удаляет строки или столбцы. Ссылки на них становятся ошибками, как в других таблицах.
+    pub fn delete(&mut self, axis: Axis, at: usize, count: usize) {
+        let count = count.min(axis.count().saturating_sub(at));
+        if count > 0 {
+            self.reline(Op { axis, at, count, insert: false });
+            self.recalc_all();
+        }
+    }
+
+    fn reline(&mut self, op: Op) {
+        let fresh = self.pages.iter().flat_map(|p| p.lines.iter().chain(&p.file)).map(Lines::last);
+        // Номера из истории тоже заняты: отмена вернёт их.
+        let old = self.undo.iter().chain(&self.redo).flat_map(|s| &s.pages).flat_map(|p| &p.lines).map(Lines::last);
+        let fresh = fresh.chain(old).max().unwrap_or(0).max(FRESH);
+        self.checkpoint();
+        let page = self.page().clone();
+        let name = page.name.to_lowercase();
+        self.step().pages.push(page);
+        let page = &mut self.pages[self.here];
+        page.apply(op);
+        let lines = &mut page.lines[usize::from(op.axis == Axis::Cols)];
+        if op.insert { lines.insert(op.at, op.count, fresh) } else { lines.delete(op.at, op.count) }
+        self.reline_others(self.here, &name, op);
+    }
+
+    /// Переписывает формулы других листов, которые смотрят на лист `at`.
+    fn reline_others(&mut self, at: usize, name: &str, op: Op) {
+        let most = Pos::new(ROWS - 1, COLS - 1);
+        for i in (0..self.pages.len()).filter(|i| *i != at) {
+            let far = self.pages[i].cells.iter().filter(|(_, c)| c.input.starts_with('=') && c.input.contains('!'));
+            let moved: Vec<(Pos, String)> = far
+                .map(|(p, c)| (*p, reline(&c.input, name, false, op, most)))
+                .filter(|(p, new)| self.pages[i].input(*p) != new)
+                .collect();
+            self.on(i, |s| moved.into_iter().for_each(|(p, input)| s.write(p, input)));
+        }
+    }
+
+    /// Книга, какой она стала бы после вставок и удалений `ops` на листе `id`. Для сверки с файлом.
+    pub fn relined(&mut self, id: PageId, ops: &[Op]) {
+        let Some(at) = self.place_of(id) else { return };
+        let name = self.pages[at].name.to_lowercase();
+        for op in ops {
+            self.pages[at].apply(*op);
+            self.reline_others(at, &name, *op);
+        }
+        self.recalc_all();
+    }
+
+    /// Формула в файле посчитана иначе, чем здесь.
+    pub fn recount(&mut self, id: PageId, p: Pos, v: Value) {
+        if let Some(at) = self.place_of(id).filter(|at| self.pages[*at].values.contains_key(&p)) {
+            self.pages[at].values.insert(p, v);
+        }
+    }
+
+    /// Файл теперь такой же: номера его строк и столбцов известны.
+    pub fn settle(&mut self, id: PageId, file: [Lines; 2]) {
+        if let Some(at) = self.place_of(id) {
+            self.pages[at].file = file;
+        }
+    }
+
     pub fn summary(&self, r: Range) -> Option<Summary> {
         let nums: Vec<(Pos, f64)> = self
             .page()
@@ -755,7 +945,20 @@ impl Sheet {
             self.here = self.place_of(shape.here).or(self.place_of(open)).unwrap_or(0);
             Shape { gone: all, ..back }
         });
-        let mut back = Step { cells: BTreeMap::new(), shape };
+        let mut back = Step { cells: BTreeMap::new(), shape, pages: Vec::new() };
+        for mut old in step.pages {
+            let Some(page) = self.pages.iter_mut().find(|p| p.id == old.id) else { continue };
+            // Каким лист знает файл и как он называется, от отмены не зависит.
+            old.file.clone_from(&page.file);
+            old.name.clone_from(&page.name);
+            // Ответы Google переезжают вместе со строками.
+            let mut given = Page { cells: Cells::new(), given: std::mem::take(&mut page.given), ..page.clone() };
+            for (i, axis) in [Axis::Rows, Axis::Cols].into_iter().enumerate() {
+                page.lines[i].ops(&old.lines[i], axis).into_iter().for_each(|op| given.apply(op));
+            }
+            old.given = given.given;
+            back.pages.push(std::mem::replace(page, old));
+        }
         for ((id, p), old) in step.cells {
             // Лист, которого больше нет, сохранил свои ячейки сам.
             let Some(page) = self.pages.iter_mut().find(|page| page.id == id) else { continue };
@@ -765,9 +968,11 @@ impl Sheet {
             };
             back.cells.insert((id, p), now);
         }
+        let seen = |id: PageId| back.pages.iter().any(|p| p.id == id) || back.cells.keys().any(|(i, _)| *i == id);
+        let first = back.pages.first().map(|p| p.id).or(back.cells.keys().next().map(|(id, _)| *id));
         if back.shape.is_none()
-            && !back.cells.keys().any(|(id, _)| *id == open)
-            && let Some(i) = back.cells.keys().next().and_then(|(id, _)| self.place_of(*id))
+            && !seen(open)
+            && let Some(i) = first.and_then(|id| self.place_of(id))
         {
             self.here = i;
         }
@@ -830,19 +1035,35 @@ impl Sheet {
     /// Ячейки, изменённые после глубины `depth`, по листам и строкам.
     pub fn changed(&self, depth: usize) -> Vec<(PageId, Pos)> {
         let steps = self.depth.saturating_sub(depth).min(self.undo.len());
-        let mut was: BTreeMap<(PageId, Pos), &Option<Cell>> = BTreeMap::new();
-        for (at, old) in self.undo[self.undo.len() - steps..].iter().flat_map(|s| &s.cells) {
-            was.entry(*at).or_insert(old);
+        let mut whole = Step::default();
+        for s in &self.undo[self.undo.len() - steps..] {
+            whole.absorb(Step { cells: s.cells.clone(), shape: None, pages: s.pages.clone() });
         }
         let look = |c: Option<&Cell>| c.map(|c| (c.input.clone(), c.style)).unwrap_or_default();
-        let now = |(id, p): &(PageId, Pos)| self.pages.iter().find(|page| page.id == *id).map(|page| page.cells.get(p));
-        was.into_iter().filter(|(at, old)| now(at).is_some_and(|now| look(old.as_ref()) != look(now))).map(|(at, _)| at).collect()
+        let mut out = std::collections::BTreeSet::new();
+        for ((id, p), old) in &whole.cells {
+            let now = self.pages.iter().find(|page| page.id == *id).map(|page| page.cells.get(p));
+            if now.is_some_and(|now| look(old.as_ref()) != look(now)) {
+                out.insert((*id, *p));
+            }
+        }
+        // Строки, которые просто сдвинулись, не менялись: сначала сдвигаем прежний лист.
+        for mut old in whole.pages {
+            let Some(page) = self.pages.iter().find(|p| p.id == old.id) else { continue };
+            for (i, axis) in [Axis::Rows, Axis::Cols].into_iter().enumerate() {
+                old.lines[i].ops(&page.lines[i], axis).into_iter().for_each(|op| old.apply(op));
+            }
+            let all = old.cells.keys().chain(page.cells.keys());
+            let differs = all.filter(|p| look(old.cells.get(p)) != look(page.cells.get(p)));
+            out.extend(differs.map(|p| (page.id, *p)));
+        }
+        out.into_iter().collect()
     }
 
     /// Менялся ли после глубины `depth` состав листов.
     pub fn reshaped(&self, depth: usize) -> bool {
         let steps = self.depth.saturating_sub(depth).min(self.undo.len());
-        self.undo[self.undo.len() - steps..].iter().any(|s| s.shape.is_some())
+        self.undo[self.undo.len() - steps..].iter().any(|s| s.shape.is_some() || !s.pages.is_empty())
     }
 
     /// Склеивает в один шаги отмены, сделанные глубже `depth`.
@@ -852,20 +1073,8 @@ impl Sheet {
             return;
         }
         let mut whole = Step::default();
-        for step in self.undo.drain(self.undo.len() - steps..) {
-            for (p, old) in step.cells {
-                // Прежнее содержимое знает самый ранний шаг.
-                whole.cells.entry(p).or_insert(old);
-            }
-            match (&mut whole.shape, step.shape) {
-                // Лист, который за это время и появился, и пропал, возвращать незачем.
-                (Some(first), Some(next)) => {
-                    let known = |p: &Page| first.order.iter().any(|(id, _)| *id == p.id);
-                    first.gone.extend(next.gone.into_iter().filter(known));
-                }
-                (first, next) => *first = first.take().or(next),
-            }
-        }
+        let joined: Vec<Step> = self.undo.drain(self.undo.len() - steps..).collect();
+        joined.into_iter().for_each(|step| whole.absorb(step));
         self.undo.push(whole);
         self.depth = depth + 1;
     }
@@ -873,7 +1082,8 @@ impl Sheet {
     /// Ячейка для правки. Прежнее содержимое попадает в текущий шаг отмены.
     fn cell_mut(&mut self, p: Pos) -> &mut Cell {
         let page = &mut self.pages[self.here];
-        if let Some(step) = self.undo.last_mut() {
+        // Лист, который шаг запомнил целиком, по ячейкам записывать незачем.
+        if let Some(step) = self.undo.last_mut().filter(|s| !s.pages.iter().any(|p| p.id == page.id)) {
             step.cells.entry((page.id, p)).or_insert_with(|| page.cells.get(&p).cloned());
         }
         page.cells.entry(p).or_default()
@@ -886,6 +1096,10 @@ impl Sheet {
     /// Принимает чужие правки и свежие результаты Google. В историю они не попадают, но и прежние
     /// состояния получают их же: иначе отмена своей правки откатила бы чужую.
     pub fn adopt(&mut self, patches: &[(Pos, Patch)], given: HashMap<Pos, Given>) {
+        // У шагов до вставки строк места другие, и чужую правку в них не внести.
+        if !patches.is_empty() {
+            self.forget(|s| !s.pages.is_empty());
+        }
         let page = &mut self.pages[self.here];
         for (p, patch) in patches {
             patch.apply(page.cells.entry(*p).or_default());
@@ -913,13 +1127,19 @@ impl Sheet {
             self.pages.push(Page::new(1, first_name()));
         }
         self.here = self.place_of(open).unwrap_or(0);
-        let keep = |steps: &mut Vec<Step>| steps.iter().rposition(|s| s.shape.is_some()).map(|i| steps.drain(..=i).count());
-        keep(&mut self.undo);
-        if self.redo.iter().any(|s| s.shape.is_some()) {
-            self.redo.clear();
-        }
+        self.forget(|s| s.shape.is_some());
         self.revision += 1;
         self.recalc_all();
+    }
+
+    /// Забывает историю до последнего шага, который подходит под `f`, вместе с ним.
+    fn forget(&mut self, f: impl Fn(&Step) -> bool) {
+        if let Some(i) = self.undo.iter().rposition(&f) {
+            self.undo.drain(..=i);
+        }
+        if self.redo.iter().any(f) {
+            self.redo.clear();
+        }
     }
 
     /// Пересчитывает открытый лист, а если листы ссылаются друг на друга, то все.
@@ -1242,5 +1462,109 @@ mod tests {
                 future.clear();
             }
         }
+    }
+
+    /// Два листа с формулами друг на друга.
+    fn linked() -> Sheet {
+        let mut s = Sheet::default();
+        for (p, v) in [("A1", "Статья"), ("A2", "10"), ("A3", "20"), ("A4", "30"), ("A6", "=SUM(A2:A4)"), ("B6", "=A3*2")] {
+            s.set(at(p), v);
+        }
+        s.restyle(Range::new(at("A2"), at("A2")), |st| st.bold = true);
+        s.add_page("Итог".into());
+        s.set(at("A1"), "=Sheet1!A6+Sheet1!A3");
+        s.open(0);
+        s
+    }
+
+    fn all(s: &Sheet) -> Vec<(usize, Pos, String, Style, String)> {
+        s.pages().iter().enumerate().flat_map(|(i, p)| p.cells().filter(|(_, v, st)| !v.is_empty() || *st != Style::default()).map(move |(at, v, st)| (i, at, v.to_owned(), st, p.display(at)))).collect()
+    }
+
+    #[test]
+    fn rows_and_columns_go_in_and_out() {
+        let mut s = linked();
+        let before = all(&s);
+        s.insert(Axis::Rows, 2, 2, Some(1)).unwrap();
+        s.set(at("A3"), "5");
+        assert_eq!([s.input(at("A8")), s.input(at("B8")), s.pages()[1].input(at("A1"))], ["=SUM(A2:A6)", "=A5*2", "=Sheet1!A8+Sheet1!A5"]);
+        assert_eq!((s.display(at("A8")), s.pages()[1].display(at("A1"))), ("65".into(), "85".into()));
+        assert!(s.style(at("A3")).bold && s.style(at("A4")).bold && !s.style(at("A5")).bold, "новые строки как соседняя");
+        s.insert(Axis::Cols, 0, 1, None).unwrap();
+        assert_eq!((s.input(at("B8")), s.display(at("C8"))), ("=SUM(B2:B6)", "40".into()));
+        s.delete(Axis::Rows, 4, 1);
+        assert_eq!((s.input(at("C7")), s.display(at("C7"))), ("=#REF!*2", "#REF!".into()));
+        assert_eq!(s.pages()[1].input(at("A1")), "=Sheet1!B7+Sheet1!#REF!");
+        // Отмена и повтор проходят весь путь в обе стороны.
+        let after = all(&s);
+        for _ in 0..4 {
+            assert!(s.undo());
+        }
+        assert_eq!(all(&s), before);
+        assert!(s.pages()[0].ops().is_empty());
+        while s.redo() {}
+        assert_eq!(all(&s), after);
+        // Лист не резиновый: заполненное за край не выталкиваем.
+        s.set(at("Z1"), "край");
+        assert!(s.insert(Axis::Cols, 3, 1, None).is_err());
+        s.set(at("Z1"), "");
+        s.insert(Axis::Cols, 3, 1, None).unwrap();
+        assert!(s.insert(Axis::Rows, 0, ROWS, None).is_err());
+    }
+
+    #[test]
+    fn one_answer_with_new_rows_is_undone_at_once() {
+        let mut s = linked();
+        let before = all(&s);
+        let depth = s.depth();
+        s.set(at("A2"), "11");
+        s.insert(Axis::Rows, 3, 1, Some(2)).unwrap();
+        s.set(at("A4"), "7");
+        s.delete(Axis::Rows, 4, 1);
+        s.on(1, |s| s.set(at("B1"), "x"));
+        // Сдвинутое не считается изменённым.
+        let changed: Vec<String> = s.changed(depth).into_iter().map(|(page, p)| format!("{page}:{p}")).collect();
+        assert_eq!(changed, ["1:A2", "1:A4", "2:B1"]);
+        s.join(depth);
+        assert_eq!(s.depth(), depth + 1);
+        s.undo();
+        assert_eq!(all(&s), before);
+        s.redo();
+        assert_eq!((s.input(at("A4")), s.input(at("A6"))), ("7", "=SUM(A2:A4)"));
+    }
+
+    /// Случайные вставки, удаления и правки: отмена возвращает всё как было.
+    #[test]
+    fn undo_survives_any_mix_of_changes() {
+        let mut s = linked();
+        let mut seed = 21_u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) as usize % n
+        };
+        let (mut history, start) = (vec![all(&s)], s.depth());
+        for _ in 0..80 {
+            let page = next(2);
+            let (axis, i, n) = (if next(3) == 0 { Axis::Cols } else { Axis::Rows }, next(7), 1 + next(2));
+            let (p, v) = (Pos::new(next(9), next(4)), next(50).to_string());
+            let kind = next(4);
+            s.on(page, |s| match kind {
+                0 => s.insert(axis, i, n, i.checked_sub(1)).unwrap(),
+                1 => s.delete(axis, i, n),
+                2 => s.set(p, v),
+                _ => s.set(p, format!("=Sheet1!A{}+B{}", 1 + i, 2 + n)),
+            });
+            history.push(all(&s));
+        }
+        let last = history.pop().unwrap();
+        for was in history.iter().rev() {
+            assert!(s.undo());
+            assert_eq!(all(&s), *was);
+        }
+        while s.redo() {}
+        assert_eq!(all(&s), last);
+        s.join(start + 5);
+        s.undo();
+        assert_eq!(all(&s), history[5]);
     }
 }
