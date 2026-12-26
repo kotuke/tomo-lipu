@@ -103,9 +103,7 @@ fn toolbar_buttons_keep_the_selection_and_typing_goes_on() {
     let mut ui = Ui::blank();
     ui.type_text("plain word");
     ui.select_back(4);
-    for (button, mark) in
-        [("bold", Mark::Bold), ("italic", Mark::Italic), ("underline", Mark::Underline), ("strike", Mark::Strike)]
-    {
+    for (button, mark) in [("bold", Mark::Bold), ("italic", Mark::Italic), ("underline", Mark::Underline), ("strike", Mark::Strike)] {
         ui.click_key(button);
         assert_eq!(ui.0.state.sight().edit().selected(), "word", "{button}");
         assert!(ui.0.state.sight().edit().has_mark(&mark), "{button}");
@@ -528,4 +526,120 @@ fn finding_walks_the_document_and_replacing_keeps_the_formatting() {
     assert!(ui.0.find("find-bar").is_none());
     ui.cmd('z');
     assert_eq!(ui.text(), "Аванс, Остаток и аванс", "вся замена это один шаг, и фокус снова в тексте");
+}
+
+#[test]
+fn table_cells_accept_rich_paragraphs_and_tab() {
+    let mut ui = Ui::blank();
+    ui.type_text("Before");
+    ui.click_key("menu-table");
+    ui.type_text("Cell");
+    ui.key(Key::Enter);
+    ui.type_text("text");
+    ui.select_back(4);
+    ui.click_key("bold");
+    assert_eq!(ui.text(), "Cell\ntext");
+    assert!(ui.0.state.sight().edit().has_mark(&Mark::Bold));
+    ui.key(Key::Tab);
+    ui.type_text("Second");
+    assert_eq!(ui.text(), "Second");
+    ui.key_mods(Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(ui.text(), "Cell\ntext");
+    ui.click_key("menu-table");
+    ui.click_key("item-Add Column After");
+    ui.type_text("New");
+    assert_eq!(ui.text(), "New");
+    let dims = |ui: &Ui| {
+        let t = ui.0.state.sight().text;
+        let table = t.tables.get(t.anchors()[0].1).unwrap();
+        (table.rows.len(), table.columns())
+    };
+    assert_eq!(dims(&ui), (3, 4));
+    ui.click_key("menu-table");
+    ui.click_key("item-Delete Column");
+    assert_eq!(ui.text(), "Second");
+    assert_eq!(dims(&ui), (3, 3));
+    ui.click_key("menu-table");
+    ui.click_key("item-Add Row Above");
+    assert_eq!(dims(&ui), (4, 3));
+    ui.key(Key::Escape);
+    ui.type_text("After");
+    assert_eq!(ui.text(), "Before\n\u{fffc}\nAfter");
+    ui.click_key("cell-0-1-1");
+    ui.click_key("menu-table");
+    ui.click_key("item-Delete Table");
+    assert_eq!(ui.text(), "Before\nAfter");
+    ui.cmd('z');
+    assert_eq!(dims(&ui), (4, 3));
+}
+
+#[test]
+fn type_and_alignment_work_in_the_document_and_cells() {
+    let mut ui = Ui::blank();
+    for inside in [false, true] {
+        if inside {
+            ui.click_key("menu-table");
+        }
+        ui.type_text("Heading");
+        ui.click_key("menu-size");
+        ui.type_text("17.5");
+        ui.key(Key::Enter);
+        ui.key_mods(Key::Command('e'), Mods { cmd: true, shift: true, ..Mods::default() });
+        let edit = ui.0.state.sight().edit();
+        assert_eq!(nimi::face::face_at(edit, 0).size, Some(35));
+        assert_eq!(nimi::face::paragraphs(edit)[0].align, nimi::face::Align::Center);
+        ui.click_key("align-right");
+        ui.select_back(3);
+        ui.click_key("menu-size");
+        ui.click_key("item-12");
+        let edit = ui.0.state.sight().edit();
+        assert_eq!(nimi::face::face_at(edit, 0).size, Some(35));
+        assert_eq!(nimi::face::face_at(edit, 5).size, Some(24));
+        assert_eq!(nimi::face::paragraphs(edit)[0].align, nimi::face::Align::End);
+        ui.key(Key::Right);
+    }
+}
+
+#[test]
+fn pasted_table_participates_in_find_replace_and_undo() {
+    let mut ui = Ui::blank();
+    ui.0.paste_content(ClipboardContent::new("x\nx\nx").with_html("<p>x</p><table><tr><td>x</td><td><b>x</b></td></tr></table><p>end</p>"));
+    ui.settle();
+    assert_eq!(ui.0.state.sight().text.plain(), "x\nx\nx\nend");
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.type_text("x");
+    assert_eq!((nimi::finder().found)(&ui.0.state).count, 3);
+    ui.key(Key::Enter);
+    ui.key(Key::Enter);
+    assert!(ui.0.state.sight().text.active_cell().is_some());
+    ui.click_key("find-replace");
+    ui.type_text("yes");
+    ui.click_key("replace-all");
+    ui.click_key("find-close");
+    assert_eq!(ui.0.state.sight().text.plain(), "yes\nyes\nyes\nend");
+    ui.cmd('z');
+    assert_eq!(ui.0.state.sight().text.plain(), "x\nx\nx\nend");
+}
+
+#[test]
+fn copying_a_row_offers_both_text_and_an_html_table() {
+    let mut ui = Ui::blank();
+    ui.click_key("menu-table");
+    ui.type_text("Example");
+    ui.click_key("menu-size");
+    ui.click_key("item-18");
+    ui.key(Key::Tab);
+    ui.type_text("2");
+    ui.click_key("menu-table");
+    ui.click_key("item-Select Row");
+    ui.cmd('c');
+    let clip = ui.0.take_copy_request().unwrap();
+    assert_eq!(clip.content().text(), "Example\t2\t");
+    let html = clip.content().html().unwrap();
+    assert!(html.contains("<table") && html.contains("18pt"), "{html}");
+    let t = nimi::Text::from_html(html);
+    let row = t.tables.get(t.anchors()[0].1).unwrap();
+    assert_eq!(row.rows.len(), 1);
+    assert_eq!(nimi::face::face_at(&row.rows[0][0].edit, 0).size, Some(36), "{html}");
 }

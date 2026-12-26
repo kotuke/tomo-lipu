@@ -9,13 +9,15 @@ use rune::Block;
 use shelf::cfb::{Cfb, decode, page_of_language, u16_at, u32_at};
 use shelf::{Imported, tr};
 
-use crate::draft::{Draft, Look, Numbers, Piece, block_of_style, field_link, is_monospaced, text_color};
+use crate::draft::{Draft, Look, Numbers, Piece, block_of_style, field_link, text_color};
+use crate::face::{Align, Face};
+use crate::old::{Column, Grid, Row};
 use crate::text::Text;
 
 /// Цвета из палитры прежних версий: сам цвет в файле мог и не записаться.
 const PALETTE: [u32; 17] = [
-    0, 0, 0x0000FF, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000, 0xFFFF00, 0xFFFFFF, 0x000080, 0x008080, 0x008000, 0x800080, 0x800000,
-    0x808000, 0x808080, 0xC0C0C0,
+    0, 0, 0x0000FF, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000, 0xFFFF00, 0xFFFFFF, 0x000080, 0x008080, 0x008000, 0x800080, 0x800000, 0x808000,
+    0x808080, 0xC0C0C0,
 ];
 
 /// Места таблиц в заголовке файла, по порядку [MS-DOC].
@@ -34,9 +36,19 @@ mod part {
 struct File {
     main: Vec<u8>,
     table: Vec<u8>,
+    data: Vec<u8>,
 }
 
 impl File {
+    /// Длинные свойства строки не помещаются на странице абзацев. Вместо них в ней
+    /// лежит смещение в потоке Data (sprmPHugePapx или sprmPTableProps).
+    fn extended(&self, own: &[u8]) -> &[u8] {
+        let Some((_, d)) = sprms(own).find(|(code, _)| matches!(code, 0x6646 | 0x646B)) else { return &[] };
+        let at = u32_at(d, 0) as usize;
+        let len = usize::from(u16_at(&self.data, at));
+        self.data.get(at + 2..at + 2 + len).unwrap_or_default()
+    }
+
     fn part(&self, i: usize) -> &[u8] {
         let at = 0x9A + 8 * i;
         let known = usize::from(u16_at(&self.main, 0x98));
@@ -123,7 +135,8 @@ fn look_of(data: &[u8], base: &Look, fonts: &[String]) -> Look {
                 let rgb = u32::from(d[0]) << 16 | u32::from(d[1]) << 8 | u32::from(d[2]);
                 out.color = Some((!auto).then_some(rgb).and_then(text_color));
             }
-            0x4A4F => out.code = Some(fonts.get(usize::from(u16_at(d, 0))).is_some_and(|f| is_monospaced(f))),
+            0x4A4F => out.font = fonts.get(usize::from(u16_at(d, 0))).filter(|f| !f.is_empty()).cloned(),
+            0x4A43 => out.size = Some(u16_at(d, 0)).filter(|s| (1..=3276).contains(s)),
             _ => {}
         }
     }
@@ -138,6 +151,7 @@ struct Para {
     outline: Option<u8>,
     in_table: bool,
     row_end: bool,
+    align: Align,
     border: bool,
 }
 
@@ -145,6 +159,14 @@ impl Para {
     fn apply(&mut self, data: &[u8]) {
         for (code, d) in sprms(data) {
             match code {
+                0x2403 | 0x2461 => {
+                    self.align = match d[0] {
+                        1 => Align::Center,
+                        2 => Align::End,
+                        3..=5 | 7..=9 => Align::Justify,
+                        _ => Align::Start,
+                    }
+                }
                 0x260A => self.level = d[0].min(8),
                 0x460B => self.list = u16_at(d, 0),
                 0x2640 => self.outline = Some(d[0]),
@@ -158,6 +180,55 @@ impl Para {
             }
         }
     }
+}
+
+/// На знаке конца строки хранятся границы и свойства всех её ячеек (TDefTable).
+fn row(parts: [&[u8]; 3]) -> Row {
+    let mut row = Row::default();
+    for (code, d) in parts.into_iter().flat_map(sprms) {
+        match code {
+            0xD608 => {
+                let Some(&count) = d.get(2) else { continue };
+                let count = usize::from(count);
+                let edge = |i| i32::from(u16_at(d, 3 + 2 * i) as i16);
+                let mut columns = Vec::new();
+                for i in 0..count {
+                    let at = 5 + 2 * count + 20 * i;
+                    let flags = u16_at(d, at);
+                    let borders = d.get(at + 4..at + 20).unwrap_or_default();
+                    row.lined |= borders.as_chunks::<4>().0.iter().any(|b| !matches!(b[1], 0 | 255));
+                    columns.push(Column {
+                        end: edge(i + 1) - edge(0),
+                        from_left: flags & 3 == 2,
+                        from_above: flags & 0x60 == 0x20,
+                        down: flags & 0x40 != 0,
+                        fill: None,
+                    });
+                }
+                row.columns = columns;
+            }
+            // Заливка из старой палитры и из SHD (по 22 ячейки на свойство).
+            0xD609 => {
+                for (col, shd) in row.columns.iter_mut().zip(d[1..].as_chunks::<2>().0) {
+                    let color = usize::from((u16_at(shd, 0) >> 5) & 31);
+                    col.fill = PALETTE.get(color).copied().filter(|_| color != 0);
+                }
+            }
+            0xD612 | 0xD616 | 0xD60C => {
+                let start = match code {
+                    0xD616 => 22,
+                    0xD60C => 44,
+                    _ => 0,
+                };
+                for (col, shd) in row.columns.iter_mut().skip(start).zip(d[1..].as_chunks::<10>().0) {
+                    let color = if u16_at(shd, 8) == 1 { &shd[..4] } else { &shd[4..8] };
+                    col.fill = (color[3] == 0).then(|| u32::from_be_bytes([0, color[0], color[1], color[2]]));
+                }
+            }
+            _ => {}
+        }
+    }
+    row
 }
 
 #[derive(Default)]
@@ -204,7 +275,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Text>>, String> {
     }
     let table = cfb.stream(if flags & 0x0200 != 0 { "1Table" } else { "0Table" }).unwrap_or_default();
     let mut r = Reader {
-        file: File { main, table },
+        file: File { main, table, data: Vec::new() },
         runs: Vec::new(),
         letters: Vec::new(),
         paragraphs: Vec::new(),
@@ -222,12 +293,15 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Text>>, String> {
             (at, style, data)
         })
         .collect();
+    if r.paragraphs.iter().any(|(_, _, own)| sprms(own).any(|(code, _)| matches!(code, 0x6646 | 0x646B))) {
+        r.file.data = cfb.stream("Data").unwrap_or_default();
+    }
     r.letters.sort_by_key(|l| l.0);
     r.paragraphs.sort_by_key(|p| p.0);
     r.fonts = fonts(r.file.part(part::FONTS));
     r.styles = styles(r.file.part(part::STYLES));
     (r.lists, r.overrides) = (r.read_lists(), r.read_overrides());
-    let draft = r.document();
+    let draft = r.document()?;
     if draft.text.trim().is_empty() && draft.lost.clone().into_notes().is_empty() && r.runs.is_empty() {
         return Err(tr!("The document has no text.").into());
     }
@@ -252,7 +326,7 @@ fn ancient(main: &[u8]) -> Vec<Imported<Text>> {
                 fields -= i32::from(fields > 0);
             }
             _ if hidden > 0 => {}
-            '\r' => draft.paragraph(Block::Paragraph, None, vec![(std::mem::take(&mut line), Vec::new())]),
+            '\r' => draft.paragraph(Block::Paragraph, None, Face::default(), vec![(std::mem::take(&mut line), Vec::new())]),
             '\u{7}' => line += " | ",
             '\u{b}' => line.push('\n'),
             '\t' => line.push('\t'),
@@ -260,7 +334,7 @@ fn ancient(main: &[u8]) -> Vec<Imported<Text>> {
             c => line.push(c),
         }
     }
-    draft.paragraph(Block::Paragraph, None, vec![(line, Vec::new())]);
+    draft.paragraph(Block::Paragraph, None, Face::default(), vec![(line, Vec::new())]);
     draft.lost.say(tr!("The file is from Word 95 or older, so only its text was read.").into());
     draft.trimmed().finish()
 }
@@ -374,7 +448,8 @@ impl Reader {
                 let wide = place & 0x4000_0000 == 0;
                 let place = (place & 0x3FFF_FFFF) as usize;
                 let extra = u16_at(t, d + 6);
-                let extra = if extra & 1 != 0 { extras.get(usize::from(extra >> 1)).copied().unwrap_or_default().to_vec() } else { small(extra) };
+                let extra =
+                    if extra & 1 != 0 { extras.get(usize::from(extra >> 1)).copied().unwrap_or_default().to_vec() } else { small(extra) };
                 let (from, to) = (u32_at(t, 4 * i) as usize, u32_at(t, 4 * i + 4) as usize);
                 Run { from, to: to.max(from), at: if wide { place } else { place / 2 }, wide, extra }
             })
@@ -473,20 +548,18 @@ impl Reader {
         std::iter::successors(self.styles.get(id), |s| self.styles.get(s.base)).take(20).collect()
     }
 
-    fn style_look(&self, id: usize, under: &Look, skip_normal: bool) -> Look {
-        let mut chain = self.chain(id);
-        // Базовый стиль абзаца это и есть обычный текст: его вид задаёт приложение.
-        if skip_normal {
-            chain.pop();
-        }
-        chain.iter().rev().fold(under.clone(), |look, s| look_of(&s.letters, &look, &self.fonts))
+    fn style_look(&self, id: usize, under: &Look) -> Look {
+        self.chain(id).iter().rev().fold(under.clone(), |look, s| look_of(&s.letters, &look, &self.fonts))
     }
 
-    fn document(&self) -> Draft {
+    fn document(&self) -> Result<Draft, String> {
         let len = |i: usize| u32_at(&self.file.main, 0x4C + 4 * i) as usize;
         let mut d = Walk::new(self);
         let main = self.letters_in(0, len(0));
         d.walk(&main);
+        if d.grid.too_large {
+            return Err(tr!("The file is too large.").into());
+        }
         let mut draft = d.draft;
         let headers = len(0) + len(1);
         let text: String = self.letters_in(headers, headers + len(2)).into_iter().map(|c| c.0).collect();
@@ -495,7 +568,7 @@ impl Reader {
         draft.lost.add("header or footer was left out.", "headers or footers were left out.", full.min(1));
         let boxes = self.file.part(part::BOXES).len().saturating_sub(4) / 26;
         draft.lost.add("text box was left out.", "text boxes were left out.", if len(6) > 0 { boxes.max(2) - 1 } else { 0 });
-        draft
+        Ok(draft)
     }
 }
 
@@ -532,35 +605,35 @@ struct Walk<'a> {
     seen: Vec<u16>,
     fields: Vec<Field>,
     pieces: Vec<Piece>,
-    cells: Vec<Vec<Piece>>,
-    table: bool,
+    grid: Grid,
 }
 
 impl<'a> Walk<'a> {
     fn new(r: &'a Reader) -> Self {
-        Self {
-            r,
-            draft: Draft::default(),
-            numbers: Numbers::default(),
-            seen: Vec::new(),
-            fields: Vec::new(),
-            pieces: Vec::new(),
-            cells: Vec::new(),
-            table: false,
+        let mut draft = Draft::default();
+        for (id, style) in r.styles.iter().enumerate() {
+            let block = if id == 0 {
+                Block::Paragraph
+            } else if let Some(b) = block_of_style(&style.name) {
+                b
+            } else {
+                continue;
+            };
+            let look = r.style_look(id, &Look::default());
+            draft.styles.set(block, look.font, look.size);
         }
+        Self { r, draft, numbers: Numbers::default(), seen: Vec::new(), fields: Vec::new(), pieces: Vec::new(), grid: Grid::default() }
     }
 
     fn walk(&mut self, text: &[(char, usize, &[u8])]) {
         let mut from = 0;
-        while from < text.len() {
+        while from < text.len() && !self.grid.too_large {
             // Свойства абзаца держит его последний знак.
             let end = text[from..].iter().position(|c| matches!(c.0, '\r' | '\u{7}' | '\u{c}')).map_or(text.len() - 1, |i| from + i);
             self.paragraph(&text[from..=end]);
             from = end + 1;
         }
-        if !self.cells.is_empty() {
-            self.row();
-        }
+        self.grid.finish(&mut self.draft);
     }
 
     fn paragraph(&mut self, text: &[(char, usize, &[u8])]) {
@@ -569,16 +642,30 @@ impl<'a> Walk<'a> {
         let i = r.paragraphs.partition_point(|p| p.0 <= at);
         let (style, own) = i.checked_sub(1).map_or((0, &[][..]), |i| (usize::from(r.paragraphs[i].1), &r.paragraphs[i].2[..]));
         // После быстрого сохранения новый стиль записан свойством, а не номером.
-        let restyled = sprms(own).chain(sprms(extra)).filter(|(c, _)| *c == 0x4600).last();
+        let parts = [own, r.file.extended(own), extra];
+        let restyled = parts.into_iter().flat_map(sprms).filter(|(c, _)| *c == 0x4600).last();
         let style = restyled.map_or(style, |(_, d)| usize::from(u16_at(d, 0)));
         let mut p = Para::default();
         for s in r.chain(style).iter().rev() {
             p.apply(&s.paragraph);
         }
-        p.apply(own);
-        p.apply(extra);
+        for data in parts {
+            p.apply(data);
+        }
+        if p.row_end {
+            return self.grid.row(&mut self.draft, row(parts));
+        }
+        if p.in_table {
+            self.grid.start(&mut self.draft);
+        } else {
+            self.grid.finish(&mut self.draft);
+        }
         let (block, number) = self.block(style, &p);
-        let look = r.style_look(style, &Look::default(), true);
+        let look = r.style_look(style, &Look::default());
+        let run = r.letters.partition_point(|l| l.0 <= at);
+        let last_style = run.checked_sub(1).map_or(&[][..], |i| &r.letters[i].1[..]);
+        let mut end = look_of(last_style, &look, &r.fonts).face(block, &self.draft.styles);
+        end.align = p.align;
 
         let text = if matches!(last, '\r' | '\u{7}' | '\u{c}') { &text[..text.len() - 1] } else { text };
         let mut now: Option<(usize, *const u8, Look)> = None;
@@ -589,26 +676,10 @@ impl<'a> Walk<'a> {
                 now = Some((run, extra.as_ptr(), self.look(own, extra, &look)));
             }
             if let Some((_, _, look)) = &now {
-                let look = look.clone();
-                self.letter(c, &look);
+                self.letter(c, look, block);
             }
         }
 
-        if p.in_table {
-            if p.row_end {
-                self.pieces.clear();
-                self.row();
-            } else if last == '\u{7}' {
-                self.cells.push(std::mem::take(&mut self.pieces));
-            } else if self.pieces.iter().any(|(t, _)| !t.trim().is_empty()) {
-                self.pieces.push((" ".into(), Vec::new()));
-            }
-            return;
-        }
-        if !self.cells.is_empty() {
-            self.row();
-        }
-        self.table = false;
         let pieces = std::mem::take(&mut self.pieces);
         let blank = pieces.iter().all(|(t, _)| t.trim().is_empty());
         // Разрыв страницы сам по себе пустым абзацем не выглядит.
@@ -616,24 +687,20 @@ impl<'a> Walk<'a> {
             return;
         }
         if p.border && blank {
-            return self.draft.paragraph(Block::Rule, None, Vec::new());
+            self.draft.paragraph(Block::Rule, None, Face::default(), Vec::new());
+        } else {
+            self.draft.paragraph(block, number, end, pieces);
         }
-        self.draft.paragraph(block, number, pieces);
-    }
-
-    fn row(&mut self) {
-        if !std::mem::replace(&mut self.table, true) {
-            self.draft.table();
+        if p.in_table && last == '\u{7}' {
+            self.grid.end(&mut self.draft);
         }
-        let cells = std::mem::take(&mut self.cells);
-        self.draft.row(cells);
     }
 
     fn look(&mut self, own: &[u8], extra: &[u8], paragraph: &Look) -> Look {
         let mut base = paragraph.clone();
         for (code, d) in sprms(own).chain(sprms(extra)) {
             match code {
-                0x4A30 => base = self.r.style_look(usize::from(u16_at(d, 0)), &base, false),
+                0x4A30 => base = self.r.style_look(usize::from(u16_at(d, 0)), &base),
                 0x0800 if d[0] != 0 => {
                     self.draft.lost.add("tracked change was accepted.", "tracked changes were accepted.", 1);
                     return Look { hidden: Some(true), ..Look::default() };
@@ -651,7 +718,7 @@ impl<'a> Walk<'a> {
         look_of(extra, &look_of(own, &base, &self.r.fonts), &self.r.fonts)
     }
 
-    fn letter(&mut self, c: char, look: &Look) {
+    fn letter(&mut self, c: char, look: &Look, block: Block) {
         let mut lose = |one, many| self.draft.lost.add(one, many, 1);
         let c = match c {
             '\u{13}' => return self.fields.push(Field::default()),
@@ -688,7 +755,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let link = self.fields.iter().rev().find_map(|f| f.link.as_deref());
-        let marks = look.marks(link);
+        let marks = look.marks(link, block, &self.draft.styles);
         match self.pieces.last_mut() {
             Some((t, m)) if *m == marks => t.push(c),
             _ => self.pieces.push((c.into(), marks)),

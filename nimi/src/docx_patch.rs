@@ -1,6 +1,6 @@
 //! Правки в чужом документе Word: меняются только затронутые абзацы, остальной файл остаётся
-//! байт в байт. Картинки, таблицы, шрифты и поля страницы приложение не показывает, поэтому
-//! потерять их молча нельзя: правка, которой они мешают, возвращает ошибку.
+//! байт в байт. Картинки, сноски и поля страницы приложение не показывает, поэтому потерять их
+//! молча нельзя: правка, которой они мешают, возвращает ошибку.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -12,7 +12,7 @@ use shelf::tr;
 use super::*;
 
 fn locked() -> String {
-    tr!("This change touches a table, field, equation or tracked change, and those can only be changed in Word.").to_owned()
+    tr!("This change touches a field, equation, tracked change or nested table, and those can only be changed in Word.").to_owned()
 }
 
 fn hidden() -> String {
@@ -38,21 +38,20 @@ pub struct Seg {
     wrap: Option<Range<usize>>,
     text: Vec<Ch>,
     precious: bool,
+    /// Шрифт и размер, которые задаёт сам кусок.
+    own: Look,
 }
 
 pub fn is_plain_run(n: &Node) -> bool {
     const KNOWN: [&str; 8] = ["rPr", "t", "tab", "br", "cr", "noBreakHyphen", "softHyphen", "lastRenderedPageBreak"];
-    n.name == "r"
-        && n.nodes().all(|c| KNOWN.contains(&c.name.as_str()) && !matches!(c.attr("type"), Some("page" | "column")))
+    n.name == "r" && n.nodes().all(|c| KNOWN.contains(&c.name.as_str()) && !matches!(c.attr("type"), Some("page" | "column")))
 }
 
 /// То, чего в тексте не видно, а в файле терять нельзя.
 fn is_precious(n: &Node) -> bool {
     const KINDS: [&str; 8] =
         ["drawing", "pict", "object", "AlternateContent", "footnoteReference", "endnoteReference", "sectPr", "commentReference"];
-    KINDS.contains(&n.name.as_str())
-        || (n.name == "br" && matches!(n.attr("type"), Some("page" | "column")))
-        || n.nodes().any(is_precious)
+    KINDS.contains(&n.name.as_str()) || (n.name == "br" && matches!(n.attr("type"), Some("page" | "column"))) || n.nodes().any(is_precious)
 }
 
 fn chars(pieces: &[Piece]) -> Vec<Ch> {
@@ -66,7 +65,7 @@ fn sorted(mut marks: Vec<Mark>) -> Vec<Mark> {
 }
 
 impl Seg {
-    pub fn new(n: &Node, out: &[Piece], wrap: Option<Range<usize>>) -> Self {
+    pub fn new(n: &Node, out: &[Piece], wrap: Option<Range<usize>>, own: Look) -> Self {
         Self {
             range: n.range.clone(),
             // Скрытый текст и команды полей приложение не показало: резать их нельзя.
@@ -75,26 +74,79 @@ impl Seg {
             wrap,
             text: chars(out),
             precious: is_precious(n),
+            own,
+        }
+    }
+
+    /// Начертания первого знака, какими они были бы в абзаце вида `block`.
+    fn base(&self, was: Block, block: Block, styles: &Styles) -> Vec<Mark> {
+        self.as_in(&self.text[0].1, was, block, styles)
+    }
+
+    fn as_in(&self, marks: &[Mark], was: Block, block: Block, styles: &Styles) -> Vec<Mark> {
+        // Шрифт и размер, взятые из стиля абзаца, сменились вместе с ним.
+        if styles.of(was) == styles.of(block) || was == Block::Code || block == Block::Code {
+            return marks.to_vec();
+        }
+        let t = styles.of(block);
+        let look =
+            Look { font: self.own.font.clone().or_else(|| Some(t.font.clone())), size: self.own.size.or(Some(t.size)), ..Look::default() };
+        let face = look.face(block, styles);
+        sorted(face::with_face(marks, &Face { color: Face::of_marks(marks).color, ..face }))
+    }
+}
+
+/// Место ячейки в файле.
+pub struct Slot {
+    pub range: Range<usize>,
+    /// Столбец сетки, с которого она начинается.
+    pub column: usize,
+    pub units: Vec<Unit>,
+}
+
+#[derive(Default)]
+pub struct Line {
+    pub range: Range<usize>,
+    pub cells: Vec<Slot>,
+    /// Строка собрана не из одних ячеек.
+    pub precious: bool,
+}
+
+/// Таблица в файле: строки и ячейки, как они записаны.
+pub struct Grid {
+    /// Описание столбцов.
+    columns: Option<Range<usize>>,
+    /// Ширина всей таблицы.
+    width: Option<Range<usize>>,
+    pub rows: Vec<Line>,
+}
+
+impl Grid {
+    pub fn new(t: &Node, rows: usize) -> Self {
+        let width = t.child("tblPr").and_then(|p| p.child("tblW")).filter(|w| w.attr("type") == Some("dxa"));
+        Self {
+            columns: t.child("tblGrid").map(|g| g.range.clone()),
+            width: width.map(|w| w.range.clone()),
+            rows: (0..rows).map(|_| Line::default()).collect(),
         }
     }
 }
 
 /// Абзац приложения вместе с мягкими переносами и место, откуда он взялся.
 pub struct Unit {
-    block: Block,
-    text: Vec<Ch>,
+    now: Para,
     range: Range<usize>,
-    /// Таблица, если это её строка.
-    pub outer: Range<usize>,
     props: Option<Range<usize>>,
-    /// `None` у строк таблиц, формул и линеек: такой абзац можно только оставить или убрать.
+    /// `None` у формул, линеек и таблиц.
     segs: Option<Vec<Seg>>,
-    row: bool,
+    grid: Option<Grid>,
+    /// Таблица внутри ячейки: её здесь не меняют и не убирают.
+    locked: bool,
     precious: bool,
 }
 
 impl Unit {
-    pub fn new(block: Block, n: &Node, out: &[Piece], segs: Option<Vec<Seg>>) -> Self {
+    pub fn new(block: Block, align: Align, n: &Node, out: &[Piece], segs: Option<Vec<Seg>>) -> Self {
         // В коде начертаний нет, их отбрасывает и само приложение.
         let mut text = chars(out);
         let mut segs = segs;
@@ -103,35 +155,107 @@ impl Unit {
             text.iter_mut().chain(all).for_each(|(_, m)| m.clear());
         }
         Self {
-            block,
-            text,
+            now: Para { block, align, text, table: None },
             range: n.range.clone(),
-            outer: n.range.clone(),
             props: n.child("pPr").map(|p| p.range.clone()),
             segs,
-            row: n.name == "tr",
+            grid: None,
+            locked: false,
             precious: is_precious(n),
         }
     }
+
+    pub fn table(n: &Node, table: Table, grid: Grid) -> Self {
+        let now = Para { block: Block::Paragraph, align: Align::Start, text: Vec::new(), table: Some(table) };
+        Self { now, range: n.range.clone(), props: None, segs: None, grid: Some(grid), locked: false, precious: is_precious(n) }
+    }
+
+    pub fn locked(n: &Node, line: &str) -> Self {
+        let piece = [(line.to_owned(), Vec::new())];
+        Self { locked: true, props: None, ..Self::new(Block::Paragraph, Align::Start, n, &piece, None) }
+    }
+}
+
+/// Абзац документа: то, что попадает в файл.
+#[derive(Clone, Debug, PartialEq)]
+struct Para {
+    block: Block,
+    align: Align,
+    text: Vec<Ch>,
+    table: Option<Table>,
+}
+
+fn same_para(a: &Para, b: &Para) -> bool {
+    a.block == b.block
+        && a.align == b.align
+        && match (&a.table, &b.table) {
+            (Some(a), Some(b)) => same_table(a, b),
+            (None, None) => same_text(&a.text, &b.text),
+            _ => false,
+        }
+}
+
+fn same_paras(a: &[Para], b: &[Para]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_para(a, b))
+}
+
+fn same_table(a: &Table, b: &Table) -> bool {
+    a.rows.len() == b.rows.len()
+        && a.columns() == b.columns()
+        && a.widths.iter().zip(&b.widths).all(|(a, b)| (a - b).abs() < 0.2)
+        && a.rows.iter().flatten().zip(b.rows.iter().flatten()).all(|(a, b)| same_cell(a, b))
+}
+
+fn same_cell(a: &Cell, b: &Cell) -> bool {
+    a.span == b.span && (a.is_covered() || a.fill == b.fill && same_paras(&of_cell(a), &of_cell(b)))
 }
 
 /// Абзацы документа в том же виде.
-fn paragraphs(t: &Text) -> Vec<(Block, Vec<Ch>)> {
-    let edit = &t.edit;
-    let mut out: Vec<(Block, Vec<Ch>)> = Vec::new();
+fn paragraphs(t: &Text) -> Vec<Para> {
+    of_edit(&t.edit, |id| t.tables.get(id).cloned())
+}
+
+fn of_cell(c: &Cell) -> Vec<Para> {
+    let mut out = of_edit(&c.edit, |_| None);
+    if let ([one], true) = (&mut out[..], c.edit.text.is_empty()) {
+        one.align = c.face.align;
+    }
+    out
+}
+
+fn of_edit(edit: &TextEdit, table: impl Fn(u64) -> Option<Table>) -> Vec<Para> {
+    let mut out: Vec<Para> = Vec::new();
+    // Пометки идут по порядку начала, а кончиться раньше абзаца может любая.
+    let mut open: Vec<(Range<usize>, Mark)> = Vec::new();
+    let mut coming = edit.marks().iter().peekable();
+    let aligns = face::paragraphs(edit);
+    let mut hard = 0;
     for (i, p) in edit.paragraphs().into_iter().enumerate() {
-        let here: Vec<&MarkRange> =
-            edit.marks().iter().filter(|m| m.start < p.range.end && m.end > p.range.start).collect();
+        open.retain(|(r, _)| r.end > p.range.start);
+        while let Some(m) = coming.next_if(|m| m.start < p.range.end) {
+            open.extend(face::unaligned(&m.mark).map(|mark| (m.range(), mark)));
+        }
+        let here: Vec<&(Range<usize>, Mark)> = open.iter().filter(|(r, _)| r.start < p.range.end && r.end > p.range.start).collect();
+        if let Some(t) = here.iter().find_map(|(_, m)| table::id_of(m)).and_then(&table) {
+            out.push(Para { block: Block::Paragraph, align: Align::Start, text: Vec::new(), table: Some(t) });
+            hard += 1;
+            continue;
+        }
         let line = edit.text[p.range.clone()].char_indices().map(|(at, c)| {
             let at = p.range.start + at;
-            (c, sorted(here.iter().filter(|m| m.start <= at && at < m.end).map(|m| m.mark.clone()).collect()))
+            (c, sorted(here.iter().filter(|(r, _)| r.contains(&at)).map(|(_, m)| m.clone()).collect()))
         });
         match out.last_mut().filter(|_| i > 0 && p.soft_break) {
-            Some((_, text)) => {
-                text.push(('\n', Vec::new()));
-                text.extend(line);
+            Some(last) => {
+                last.text.push(('\n', Vec::new()));
+                last.text.extend(line);
             }
-            None => out.push((p.block, line.collect())),
+            None => {
+                let shown = !matches!(p.block, Block::Code | Block::Rule);
+                let align = aligns.get(hard).map(|a| a.align).filter(|_| shown).unwrap_or_default();
+                out.push(Para { block: p.block, align, text: line.collect(), table: None });
+                hard += 1;
+            }
         }
     }
     out
@@ -139,8 +263,69 @@ fn paragraphs(t: &Text) -> Vec<(Block, Vec<Ch>)> {
 
 /// Совпадает ли то, что попадает в файл.
 pub fn is_same(a: &Text, b: &Text) -> bool {
-    let (a, b) = (paragraphs(a), paragraphs(b));
-    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.0 == b.0 && same_text(&a.1, &b.1))
+    if a.old != b.old {
+        let (old, new) = if a.old { (a, b) } else { (b, a) };
+        return upgrade(old, new).is_ok_and(|p| same_paras(&p, &paragraphs(new)));
+    }
+    same_paras(&paragraphs(a), &paragraphs(b))
+}
+
+/// В старой копии строки таблицы были абзацами. Возвращаем исходную таблицу только при точном
+/// совпадении: изменённую или удалённую строку нельзя надёжно отнести к конкретной ячейке.
+fn upgrade(old: &Text, new: &Text) -> Result<Vec<Para>, String> {
+    let mut now = paragraphs(old);
+    let was = paragraphs(new);
+    let mut start = 0;
+    let plain = |p: &Para| p.text.iter().map(|c| c.0).collect::<String>();
+    for p in &was {
+        if let Some(t) = &p.table {
+            let lines: Vec<_> = t
+                .rows
+                .iter()
+                .map(|row| row.iter().filter(|c| !c.is_covered()).map(|c| c.edit.text.replace('\n', " ")).collect::<Vec<_>>().join(" | "))
+                .collect();
+            let mut hits = now[start..].windows(lines.len()).enumerate().filter(|(_, w)| w.iter().map(&plain).eq(lines.iter().cloned()));
+            let i = start + hits.next().ok_or_else(locked)?.0;
+            if hits.next().is_some() {
+                return Err(locked());
+            }
+            now.splice(i..i + lines.len(), [p.clone()]);
+            start = i + 1;
+        }
+    }
+    if now.last().is_some_and(|p| p.table.is_some()) {
+        now.push(Para { block: Block::Paragraph, align: Align::Start, text: Vec::new(), table: None });
+    }
+    let matches = align(&was, &now, |a, b| a.table == b.table && plain(a) == plain(b), |_| false);
+    for (p, j) in was.iter().zip(matches) {
+        if p.table.is_some() {
+            continue;
+        }
+        let styled = p.align != Align::Start
+            || p.text.iter().any(|(_, m)| {
+                let f = Face::of_marks(m);
+                f.font.is_some() || f.size.is_some()
+            });
+        let Some(j) = j else {
+            if styled {
+                return Err(unknown());
+            } else {
+                continue;
+            }
+        };
+        let dest = &mut now[j];
+        if dest.align == Align::Start {
+            dest.align = p.align;
+        }
+        for ((_, a), (_, b)) in p.text.iter().zip(&mut dest.text) {
+            let mut f = Face::of_marks(b);
+            let src = Face::of_marks(a);
+            f.font = f.font.or(src.font);
+            f.size = f.size.or(src.size);
+            *b = sorted(face::with_face(b, &f));
+        }
+    }
+    Ok(now)
 }
 
 /// Начертания переноса строки не видны и в документе не хранятся.
@@ -149,21 +334,26 @@ fn same_text(a: &[Ch], b: &[Ch]) -> bool {
 }
 
 /// Какой новый абзац получился из какого старого: иначе вставка строки сверху переписала бы все ниже.
-fn partners(old: &[Unit], new: &[(Block, Vec<Ch>)]) -> Vec<Option<usize>> {
+fn partners(old: &[Unit], new: &[Para]) -> Vec<Option<usize>> {
     /// Больше сравнивать попарно долго, а документ уже переписан целиком.
     const MOST: usize = 40_000;
     let (n, m) = (old.len(), new.len());
     if n * m > MOST {
-        return (0..n).map(|i| (i < m).then_some(i)).collect();
+        return (0..n).map(|i| (i < m && !old[i].locked && old[i].now.table.is_some() == new[i].table.is_some()).then_some(i)).collect();
     }
-    let alike = |u: &Unit, (block, text): &(Block, Vec<Ch>)| -> f32 {
+    let alike = |u: &Unit, p: &Para| -> f32 {
+        if let (Some(a), Some(b)) = (&u.now.table, &p.table) {
+            return 0.01 + if a.columns() == b.columns() { 1.0 } else { 0.3 };
+        }
+        let text = &p.text;
+        let own = &u.now.text;
         let same = |a: &&Ch, b: &&Ch| a.0 == b.0;
-        let head = u.text.iter().zip(text).take_while(|(a, b)| same(a, b)).count();
-        let most = u.text.len().min(text.len()) - head;
-        let tail = u.text.iter().rev().zip(text.iter().rev()).take(most).take_while(|(a, b)| same(a, b)).count();
-        let share = 2.0 * (head + tail) as f32 / (u.text.len() + text.len()).max(1) as f32;
-        // Таблицу и формулу править нельзя, поэтому и менять их на соседний абзац незачем.
-        if u.segs.is_none() { 0.0 } else { 0.01 + share + if u.block == *block { 0.005 } else { 0.0 } }
+        let head = own.iter().zip(text).take_while(|(a, b)| same(a, b)).count();
+        let most = own.len().min(text.len()) - head;
+        let tail = own.iter().rev().zip(text.iter().rev()).take(most).take_while(|(a, b)| same(a, b)).count();
+        let share = 2.0 * (head + tail) as f32 / (own.len() + text.len()).max(1) as f32;
+        // Формулу править нельзя, поэтому и менять её на соседний абзац незачем.
+        if u.segs.is_none() || p.table.is_some() { 0.0 } else { 0.01 + share + if u.now.block == p.block { 0.005 } else { 0.0 } }
     };
     // Лучшая сумма сходства для хвостов, начинающихся с `i` и `j`.
     let mut best = vec![vec![0.0_f32; m + 1]; n + 1];
@@ -197,21 +387,34 @@ struct Patcher<'a> {
     /// Новые внешние связи: ссылки.
     links: Vec<String>,
     changes: BTreeMap<String, Option<String>>,
+    /// Стили и шрифты, с которыми файл прочитан.
+    im: Importer,
 }
 
 pub fn patch(now: &Text, original: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut now = if now.old {
+        let fresh = read(original.clone())?.remove(0).body;
+        upgrade(now, &fresh)?
+    } else {
+        paragraphs(now)
+    };
     let mut pkg = Package::open(original)?;
     if pkg.is_signed() {
         return Err(tr!("The file is digitally signed, and any change would break the signature.").into());
     }
-    let im = import(&mut pkg, true)?;
+    let mut im = import(&mut pkg, true)?;
     let settings = pkg.main().and_then(|m| pkg.rels(&m))?.into_iter().find(|r| r.kind == "settings" && !r.external);
     let settings = settings.map(|r| pkg.part(&r.target)).transpose()?.flatten();
     if settings.and_then(|s| Some(s.child("documentProtection")?.attr("enforcement")? != "0")).unwrap_or(false) {
         return Err(tr!("The document is protected from changes in Word.").into());
     }
-    let was = im.units.unwrap_or_default();
-    let now = paragraphs(now);
+    let was = im.units.take().unwrap_or_default();
+
+    // Пустой абзац, которым кончается файл, в документе не виден.
+    let blank = |p: &Para| p.table.is_none() && p.block == Block::Paragraph && p.text.is_empty();
+    if was.last().is_none_or(|u| u.grid.is_some()) && now.len() > 1 && now.last().is_some_and(blank) && now[now.len() - 2].table.is_some() {
+        now.pop();
+    }
     let main = pkg.main()?;
     let xml = pkg.text(&main)?.ok_or_else(unknown)?;
     let root = parse(&xml)?;
@@ -219,43 +422,53 @@ pub fn patch(now: &Text, original: Vec<u8>) -> Result<Vec<u8>, String> {
         return Err(unknown());
     }
     let rels = pkg.rels(&main)?;
-    let mut p = Patcher { xml: &xml, pkg, main, rels, links: Vec::new(), changes: BTreeMap::new() };
+    let mut p = Patcher { xml: &xml, pkg, main, rels, links: Vec::new(), changes: BTreeMap::new(), im };
     let mut edits = Splices::default();
-    let left: Vec<(Block, &[Ch])> = was.iter().map(|u| (u.block, &u.text[..])).collect();
-    let right: Vec<(Block, &[Ch])> = now.iter().map(|(b, t)| (*b, &t[..])).collect();
-    let pairs = align(&left, &right, |a, b| a.0 == b.0 && same_text(a.1, b.1), |a| !a.1.is_empty());
-    let (mut i, mut j) = (0, 0);
-    while i < was.len() || j < now.len() {
-        if i < was.len() && pairs[i] == Some(j) {
-            (i, j) = (i + 1, j + 1);
-            continue;
-        }
-        let gap = (i..was.len()).find(|i| pairs[*i].is_some()).unwrap_or(was.len());
-        let end = pairs.get(gap).copied().flatten().unwrap_or(now.len());
-        p.gap(&was, i..gap, &now[j..end], &mut edits)?;
-        (i, j) = (gap, end);
-    }
+    p.body(&was, &now, &mut edits)?;
     p.finish(edits)
 }
 
 impl Patcher<'_> {
+    /// Абзацы документа или одной ячейки.
+    fn body(&mut self, was: &[Unit], now: &[Para], edits: &mut Splices) -> Result<(), String> {
+        let left: Vec<&Para> = was.iter().map(|u| &u.now).collect();
+        let right: Vec<&Para> = now.iter().collect();
+        let pairs = align(&left, &right, |a, b| same_para(a, b), |a| !a.text.is_empty());
+        let (mut i, mut j) = (0, 0);
+        while i < was.len() || j < now.len() {
+            if i < was.len() && pairs[i] == Some(j) {
+                (i, j) = (i + 1, j + 1);
+                continue;
+            }
+            let gap = (i..was.len()).find(|i| pairs[*i].is_some()).unwrap_or(was.len());
+            let end = pairs.get(gap).copied().flatten().unwrap_or(now.len());
+            self.gap(was, i..gap, &now[j..end], edits)?;
+            (i, j) = (gap, end);
+        }
+        Ok(())
+    }
+
     /// Участок, который изменился: старые абзацы `old` стали новыми `new`.
-    fn gap(&mut self, was: &[Unit], old: Range<usize>, new: &[(Block, Vec<Ch>)], edits: &mut Splices) -> Result<(), String> {
+    fn gap(&mut self, was: &[Unit], old: Range<usize>, new: &[Para], edits: &mut Splices) -> Result<(), String> {
         let mut pairs = partners(&was[old.clone()], new).into_iter();
         let mut partner = vec![None; new.len()];
         for i in old.clone() {
             let u = &was[i];
             if let Some(j) = pairs.next().flatten() {
                 partner[j] = Some(i);
-                let (block, text) = &new[j];
+                let p = &new[j];
+                if let (Some(grid), Some(old), Some(new)) = (&u.grid, &u.now.table, &p.table) {
+                    self.table(grid, old, new, edits)?;
+                    continue;
+                }
                 let segs = u.segs.as_ref().ok_or_else(locked)?;
-                let props = self.props(u, *block, was, i)?;
-                let body = self.runs(segs, text)?;
+                let props = self.props(u, p, was, i)?;
+                let body = self.runs(segs, &p.text, u.now.block, p.block)?;
                 // Открывающий тег хранит метки Word, по которым он узнаёт абзац.
                 let open = self.xml[u.range.clone()].split_inclusive('>').next().unwrap_or("<w:p>");
                 let open = open.trim_end_matches('>').trim_end_matches('/').trim_end();
                 edits.replace(u.range.clone(), format!("{open}>{props}{body}</w:p>"));
-            } else if u.row {
+            } else if u.locked {
                 return Err(locked());
             } else if u.precious {
                 return Err(hidden());
@@ -263,39 +476,50 @@ impl Patcher<'_> {
                 edits.replace(u.range.clone(), "");
             }
         }
-        // Новые абзацы встают за своим соседом сверху, но не внутрь таблицы.
+        // Новые абзацы встают за своим соседом сверху.
         let mut above = old.start;
-        let mut last = above.checked_sub(1).map(|i| was[i].block);
-        for ((block, text), partner) in new.iter().zip(partner) {
+        let mut last = above.checked_sub(1).map(|i| was[i].now.block);
+        for (p, partner) in new.iter().zip(partner) {
             if let Some(i) = partner {
                 above = i + 1;
-                last = Some(*block);
+                last = Some(p.block);
                 continue;
             }
             let before = above.checked_sub(1).map(|i| &was[i]);
             let at = match (before, was.get(above)) {
-                (Some(b), Some(a)) if b.row && a.row && b.outer == a.outer => return Err(locked()),
-                (Some(b), _) => b.outer.end,
-                (None, Some(a)) => a.outer.start,
+                // Обе строки из одной таблицы внутри ячейки.
+                (Some(b), Some(a)) if b.range == a.range => return Err(locked()),
+                (Some(b), _) => b.range.end,
+                (None, Some(a)) => a.range.start,
                 (None, None) => return Err(unknown()),
             };
-            let like = before.filter(|b| b.segs.is_some() && b.block == *block && last == Some(*block));
-            let props = match like.and_then(|b| b.props.clone()) {
-                // Граница раздела принадлежит только тому абзацу, за которым она стоит.
-                Some(r) => self.without(r, &["sectPr", "pPrChange"])?,
-                None if like.is_some() => String::new(),
-                None => self.fresh(*block, was, above)?,
-            };
-            let look = like.and_then(|b| b.segs.as_ref()?.iter().rfind(|s| s.plain)?.look.clone());
-            let look = look.map(|r| self.xml[r].to_owned()).unwrap_or_default();
-            let mut body = String::new();
-            let base = self.marks_of(like);
-            let whole: Vec<(&Ch, &str, &[Mark])> = text.iter().map(|c| (c, look.as_str(), base.as_slice())).collect();
-            self.write(&whole, &mut body)?;
-            edits.insert(at, format!("<w:p>{props}{body}</w:p>"));
-            last = Some(*block);
+            let like = before.filter(|b| b.segs.is_some() && b.now.block == p.block && last == Some(p.block));
+            let xml = self.new_para(p, like, was, above)?;
+            edits.insert(at, xml);
+            last = Some(p.block);
         }
         Ok(())
+    }
+
+    /// Новый абзац. Вид он берёт у соседа `like`, а без него у стиля.
+    fn new_para(&mut self, p: &Para, like: Option<&Unit>, was: &[Unit], at: usize) -> Result<String, String> {
+        if let Some(t) = &p.table {
+            return self.new_table(t);
+        }
+        let props = match like.and_then(|b| b.props.clone()) {
+            // Граница раздела принадлежит только тому абзацу, за которым она стоит.
+            Some(r) => self.without(r, &["sectPr", "pPrChange"])?,
+            None if like.is_some() => String::new(),
+            None => self.fresh(p.block, was, at)?,
+        };
+        let props = self.aligned(&props, p)?;
+        let look = like.and_then(|b| b.segs.as_ref()?.iter().rfind(|s| s.plain)?.look.clone());
+        let look = look.map(|r| self.xml[r].to_owned()).unwrap_or_default();
+        let base = self.marks_of(like);
+        let whole: Vec<(&Ch, &str, &[Mark])> = p.text.iter().map(|c| (c, look.as_str(), base.as_slice())).collect();
+        let mut body = String::new();
+        self.write(&whole, p.block, &mut body)?;
+        Ok(format!("<w:p>{props}{body}</w:p>"))
     }
 
     fn marks_of(&self, u: Option<&Unit>) -> Vec<Mark> {
@@ -303,8 +527,40 @@ impl Patcher<'_> {
         seg.and_then(|s| s.text.last()).map(|c| c.1.clone()).unwrap_or_default()
     }
 
+    /// Дописывает выравнивание, если стиль и прежние свойства дают другое.
+    fn aligned(&self, props: &str, p: &Para) -> Result<String, String> {
+        if matches!(p.block, Block::Code | Block::Rule) {
+            return Ok(props.to_owned());
+        }
+        let node = if props.is_empty() { None } else { Some(parse(props)?) };
+        let id = node.as_ref().and_then(|n| n.val("pStyle")).or(self.im.normal.as_deref());
+        let styled = self.im.chain(id).find_map(|s| s.align);
+        if align_of(node.as_ref()).or(styled).unwrap_or_default() == p.align {
+            return Ok(props.to_owned());
+        }
+        let turned = node.as_ref().is_some_and(|n| n.flag("bidi") == Some(true));
+        let value = match p.align {
+            Align::Center => "center",
+            Align::Justify => "both",
+            Align::Start if !turned => "left",
+            Align::End if turned => "left",
+            _ => "right",
+        };
+        let kept = match node.as_ref().and_then(|n| n.child("jc")) {
+            Some(jc) => {
+                let mut e = Splices::default();
+                e.replace(jc.range.clone(), "");
+                e.apply(props)?
+            }
+            None => props.to_owned(),
+        };
+        let kept = if kept.is_empty() { "<w:pPr></w:pPr>".to_owned() } else { kept };
+        merge(&kept, &format!(r#"<w:pPr><w:jc w:val="{value}"/></w:pPr>"#))
+    }
+
     /// Абзац из старых кусков: нетронутые переносятся как есть, у остальных меняется только текст.
-    fn runs(&mut self, segs: &[Seg], now: &[Ch]) -> Result<String, String> {
+    fn runs(&mut self, segs: &[Seg], now: &[Ch], old_block: Block, block: Block) -> Result<String, String> {
+        let types = self.im.out.styles.clone();
         let was: Vec<&Ch> = segs.iter().flat_map(|s| &s.text).collect();
         let new: Vec<&Ch> = now.iter().collect();
         // Сначала ищем знаки, у которых не изменилось и начертание.
@@ -319,7 +575,7 @@ impl Patcher<'_> {
         let first = segs.iter().find(|s| s.plain);
         if let Some(s) = first {
             look = s.look.clone().map(|r| self.xml[r].to_owned()).unwrap_or_default();
-            base = s.text[0].1.clone();
+            base = s.base(old_block, block, &types);
         }
         for s in segs {
             let here = &pairs[from..from + s.text.len()];
@@ -329,12 +585,12 @@ impl Patcher<'_> {
             let kept: Vec<usize> = here.iter().flatten().copied().collect();
             let whole = kept.len() == here.len()
                 && kept.windows(2).all(|w| w[0] + 1 == w[1])
-                && kept.iter().zip(&s.text).all(|(j, c)| c.0 == '\n' || new[*j].1 == c.1);
+                && kept.iter().zip(&s.text).all(|(j, c)| c.0 == '\n' || new[*j].1 == s.as_in(&c.1, old_block, block, &types));
             if s.text.is_empty() || (whole && !s.text.is_empty()) {
                 if let Some(first) = kept.first() {
                     if *first > next {
                         close(&mut out, &mut open);
-                        self.write(&tagged(&new[next..*first], &look, &base), &mut out)?;
+                        self.write(&tagged(&new[next..*first], &look, &base), block, &mut out)?;
                     }
                     next = first + kept.len();
                 }
@@ -354,10 +610,10 @@ impl Patcher<'_> {
             } else {
                 close(&mut out, &mut open);
                 let own = s.look.clone().map(|r| self.xml[r].to_owned()).unwrap_or_default();
-                let own_base = s.text[0].1.clone();
+                let own_base = s.base(old_block, block, &types);
                 if let (Some(first), Some(last)) = (kept.first(), kept.last()) {
-                    self.write(&tagged(&new[next..*first], &look, &base), &mut out)?;
-                    self.write(&tagged(&new[*first..=*last], &own, &own_base), &mut out)?;
+                    self.write(&tagged(&new[next..*first], &look, &base), block, &mut out)?;
+                    self.write(&tagged(&new[*first..=*last], &own, &own_base), block, &mut out)?;
                     next = last + 1;
                 }
                 (look, base) = (own, own_base);
@@ -365,20 +621,20 @@ impl Patcher<'_> {
             }
             if s.plain {
                 look = s.look.clone().map(|r| self.xml[r].to_owned()).unwrap_or_default();
-                base = s.text[0].1.clone();
+                base = s.base(old_block, block, &types);
             }
         }
         close(&mut out, &mut open);
-        self.write(&tagged(&new[next..], &look, &base), &mut out)?;
+        self.write(&tagged(&new[next..], &look, &base), block, &mut out)?;
         Ok(out)
     }
 
     /// Пишет знаки, собирая соседние с одинаковым видом. У каждого есть свойства, от которых
     /// он отталкивается, и начертания, которые эти свойства уже дают.
-    fn write(&mut self, text: &[(&Ch, &str, &[Mark])], out: &mut String) -> Result<(), String> {
+    fn write(&mut self, text: &[(&Ch, &str, &[Mark])], block: Block, out: &mut String) -> Result<(), String> {
         for run in text.chunk_by(|a, b| a.0.1 == b.0.1 && a.1 == b.1 && a.2 == b.2) {
             let ((_, marks), look, base) = run[0];
-            let look = restyle(look, base, marks)?;
+            let look = restyle(look, base, marks, self.im.out.styles.of(block))?;
             let _ = write!(out, "{}", {
                 let mut body = String::new();
                 let mut plain = String::new();
@@ -426,18 +682,19 @@ impl Patcher<'_> {
     }
 
     /// Свойства абзаца, у которого остался прежний файл, но, возможно, сменился вид.
-    fn props(&mut self, u: &Unit, block: Block, was: &[Unit], at: usize) -> Result<String, String> {
-        let raw = u.props.clone();
-        if block == u.block {
-            return Ok(raw.map(|r| self.xml[r].to_owned()).unwrap_or_default());
+    fn props(&mut self, u: &Unit, p: &Para, was: &[Unit], at: usize) -> Result<String, String> {
+        let (raw, block) = (u.props.clone(), p.block);
+        if block == u.now.block {
+            let props = raw.map(|r| self.xml[r].to_owned()).unwrap_or_default();
+            return if u.now.align == p.align { Ok(props) } else { self.aligned(&props, p) };
         }
         let new = self.fresh(block, was, at)?;
-        let Some(raw) = raw else { return Ok(new) };
+        let Some(raw) = raw else { return self.aligned(&new, p) };
         // Списку стиль обычного абзаца не мешает, а начертание текста может держаться на нём.
-        let stays = u.block == Block::Paragraph && block.list_level().is_some();
+        let stays = u.now.block == Block::Paragraph && block.list_level().is_some();
         let drop = ["numPr", "outlineLvl", "ind", "pBdr", "shd", "pPrChange", "pStyle"];
         let kept = self.without(raw, &drop[..drop.len() - usize::from(stays)])?;
-        merge(&kept, &new)
+        self.aligned(&merge(&kept, &new)?, p)
     }
 
     fn without(&self, range: Range<usize>, names: &[&str]) -> Result<String, String> {
@@ -457,14 +714,13 @@ impl Patcher<'_> {
             Block::Heading(l) => self.styled(&format!("heading{l}"), &format!("Heading{l}"))?,
             Block::Quote => self.styled("quote", "Quote")?,
             Block::Code => self.styled("code", "Code")?,
-            Block::Rule => {
-                r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="D0D0D5"/></w:pBdr></w:pPr>"#.into()
-            }
+            Block::Rule => r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="D0D0D5"/></w:pBdr></w:pPr>"#.into(),
             Block::Bullet(level) | Block::Numbered(level) => {
                 // Ближайший список того же вида сверху, иначе новый.
-                let alike = |b: Block| matches!((b, block), (Block::Bullet(_), Block::Bullet(_)) | (Block::Numbered(_), Block::Numbered(_)));
-                let mut above = was[..at.min(was.len())].iter().rev().take_while(|u| u.block.list_level().is_some());
-                let near = above.find(|u| alike(u.block)).and_then(|u| u.props.clone());
+                let alike =
+                    |b: Block| matches!((b, block), (Block::Bullet(_), Block::Bullet(_)) | (Block::Numbered(_), Block::Numbered(_)));
+                let mut above = was[..at.min(was.len())].iter().rev().take_while(|u| u.now.block.list_level().is_some());
+                let near = above.find(|u| alike(u.now.block)).and_then(|u| u.props.clone());
                 let num = near.map(|r| parse(&self.xml[r])).transpose()?;
                 let num = num.as_ref().and_then(|p| p.child("numPr")?.val("numId")).map(ToOwned::to_owned);
                 let num = match num {
@@ -491,9 +747,9 @@ impl Patcher<'_> {
         let (path, xml) = self.part("styles")?.ok_or_else(unknown)?;
         let root = parse(&xml)?;
         let alike = |n: &str| n == name || (name == "code" && matches!(n, "sourcecode" | "htmlpreformatted"));
-        let found = root.all("style").find(|s| {
-            s.attr("type").is_none_or(|t| t == "paragraph") && s.val("name").is_some_and(|n| alike(&plain_name(n)))
-        });
+        let found = root
+            .all("style")
+            .find(|s| s.attr("type").is_none_or(|t| t == "paragraph") && s.val("name").is_some_and(|n| alike(&plain_name(n))));
         let id = match found.and_then(|s| s.attr("styleId")) {
             Some(id) => id.to_owned(),
             None => {
@@ -528,15 +784,16 @@ impl Patcher<'_> {
         }
         let (path, xml) = self.part("numbering")?.ok_or_else(unknown)?;
         let root = parse(&xml)?;
-        let free = |list: &str, attr: &str| {
-            root.all(list).filter_map(|n| n.attr_as::<u32>(attr)).max().map_or(0, |n| n + 1).max(1)
-        };
+        let free = |list: &str, attr: &str| root.all(list).filter_map(|n| n.attr_as::<u32>(attr)).max().map_or(0, |n| n + 1).max(1);
         let (kind, num) = (free("abstractNum", "abstractNumId"), free("num", "numId"));
         let ours = format!("<w:numbering xmlns:w=\"{MAIN}\">{}</w:numbering>", numbering_xml(&[]));
         let list = parse(&ours)?;
         let own = list.all("abstractNum").nth(usize::from(numbered)).ok_or_else(unknown)?;
-        let own = ours[own.range.clone()]
-            .replacen(&format!("w:abstractNumId=\"{}\"", u8::from(numbered)), &format!("w:abstractNumId=\"{kind}\""), 1);
+        let own = ours[own.range.clone()].replacen(
+            &format!("w:abstractNumId=\"{}\"", u8::from(numbered)),
+            &format!("w:abstractNumId=\"{kind}\""),
+            1,
+        );
         let mut e = Splices::default();
         // Схема требует сначала все описания, потом все списки.
         let first = root.nodes().find(|n| n.name == "num" || n.name == "numIdMacAtCleanup");
@@ -568,9 +825,10 @@ impl Patcher<'_> {
         let lists = lists.map(|r| (r.id.clone(), r.target.clone()));
         let (folder, file) = self.main.rsplit_once('/').unwrap_or(("", &self.main));
         let path = format!("{folder}/_rels/{file}.rels").trim_start_matches('/').to_owned();
-        let xml = self.pkg.text(&path)?.unwrap_or_else(|| {
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.into()
-        });
+        let xml = self
+            .pkg
+            .text(&path)?
+            .unwrap_or_else(|| r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#.into());
         // Часть со списками, заведённая в прошлый раз, в связях уже есть.
         if let Some((id, target)) = lists.filter(|(id, _)| !xml.contains(&format!("\"{id}\""))) {
             let _ = write!(rels, r#"<Relationship Id="{id}" Type="{RELS}/numbering" Target="/{target}"/>"#);
@@ -623,21 +881,27 @@ fn rank(name: &str) -> u8 {
         "dstrike" => 9,
         "outline" | "shadow" | "emboss" | "imprint" | "noProof" | "snapToGrid" | "vanish" | "webHidden" => 10,
         "color" => 11,
-        "spacing" | "w" | "kern" | "position" | "sz" | "szCs" | "highlight" => 12,
-        "u" => 13,
-        _ => 14,
+        "spacing" => 12,
+        "w" => 13,
+        "kern" => 14,
+        "position" => 15,
+        "sz" => 16,
+        "szCs" => 17,
+        "highlight" => 18,
+        "u" => 19,
+        _ => 20,
     }
 }
 
 /// Свойства `look`, которые давали начертания `base`, с начертаниями `now`. Меняется только разница.
-fn restyle(look: &str, base: &[Mark], now: &[Mark]) -> Result<String, String> {
+/// `usual` это шрифт и размер стиля: к ним возвращается текст, у которого своих больше нет.
+fn restyle(look: &str, base: &[Mark], now: &[Mark], usual: &Type) -> Result<String, String> {
     if base == now {
         return Ok(look.to_owned());
     }
     let wrapped = if look.is_empty() { "<w:rPr></w:rPr>" } else { look };
     let n = parse(wrapped)?;
-    let mut parts: Vec<(u8, String)> =
-        n.nodes().map(|c| (rank(&c.name), wrapped[c.range.clone()].to_owned())).collect();
+    let mut parts: Vec<(u8, String)> = n.nodes().map(|c| (rank(&c.name), wrapped[c.range.clone()].to_owned())).collect();
     let mut names: Vec<String> = n.nodes().map(|c| c.name.clone()).collect();
     let mut put = |drop: &[&str], name: &str, new: Option<String>| {
         for i in (0..names.len()).rev().filter(|i| drop.contains(&names[*i].as_str())).collect::<Vec<_>>() {
@@ -650,11 +914,8 @@ fn restyle(look: &str, base: &[Mark], now: &[Mark]) -> Result<String, String> {
         }
     };
     let has = |list: &[Mark], m: &Mark| list.contains(m);
-    for (mark, tag, drop) in [
-        (Mark::Bold, "b", &["b"][..]),
-        (Mark::Italic, "i", &["i"]),
-        (Mark::Strike, "strike", &["strike", "dstrike"]),
-    ] {
+    for (mark, tag, drop) in [(Mark::Bold, "b", &["b"][..]), (Mark::Italic, "i", &["i"]), (Mark::Strike, "strike", &["strike", "dstrike"])]
+    {
         if has(base, &mark) != has(now, &mark) {
             let new = if has(now, &mark) { format!("<w:{tag}/>") } else { format!(r#"<w:{tag} w:val="0"/>"#) };
             put(drop, tag, Some(new));
@@ -664,16 +925,24 @@ fn restyle(look: &str, base: &[Mark], now: &[Mark]) -> Result<String, String> {
         let kind = if has(now, &Mark::Underline) { "single" } else { "none" };
         put(&["u"], "u", Some(format!(r#"<w:u w:val="{kind}"/>"#)));
     }
-    if has(base, &Mark::Code) != has(now, &Mark::Code) {
-        let font = r#"<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/>"#;
-        // Обычный шрифт документа вернётся сам, когда своего у текста не останется.
-        put(&["rFonts"], "rFonts", has(now, &Mark::Code).then(|| font.to_owned()));
+    let (old, new) = (Face::of_marks(base), Face::of_marks(now));
+    let code = has(now, &Mark::Code);
+    if has(base, &Mark::Code) != code || old.font != new.font {
+        let font = new.font.as_deref().unwrap_or(if code { "Courier New" } else { &usual.font });
+        let font = esc(font);
+        put(&["rFonts"], "rFonts", Some(format!(r#"<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/>"#)));
+        if !code && has(base, &Mark::Code) {
+            put(&["rStyle"], "rStyle", None);
+        }
     }
-    let color = |list: &[Mark]| list.iter().find_map(|m| if let Mark::Color(c) = m { Some(c.to_string()) } else { None });
+    if old.size != new.size {
+        let size = new.size.unwrap_or(usual.size);
+        put(&["sz"], "sz", Some(format!(r#"<w:sz w:val="{size}"/>"#)));
+        put(&["szCs"], "szCs", Some(format!(r#"<w:szCs w:val="{size}"/>"#)));
+    }
     let link = |list: &[Mark]| list.iter().any(|m| matches!(m, Mark::Link(_)));
-    if color(base) != color(now) || link(base) != link(now) {
-        let hex = color(now).and_then(|c| hex_color(c.trim_start_matches('#')));
-        let new = match hex {
+    if old.color != new.color || link(base) != link(now) {
+        let new = match new.color {
             Some(c) => format!("{c:06X}"),
             None if link(now) => "2F7DE1".into(),
             None => "auto".into(),
@@ -700,6 +969,12 @@ fn merge(kept: &str, new: &str) -> Result<String, String> {
         "numPr" => 2,
         "suppressLineNumbers" => 3,
         "pBdr" => 4,
+        // Дальше по схеме идут отступы, строки и прочее, что само стоит по порядку.
+        "jc" => 6,
+        "textDirection" | "textAlignment" | "textboxTightWrap" | "outlineLvl" | "divId" | "cnfStyle" => 7,
+        "rPr" => 8,
+        "sectPr" => 9,
+        "pPrChange" => 10,
         _ => 5,
     };
     let mut parts = Vec::new();
@@ -709,6 +984,9 @@ fn merge(kept: &str, new: &str) -> Result<String, String> {
     parts.sort_by_key(|(p, _)| *p);
     Ok(format!("<w:pPr>{}</w:pPr>", parts.into_iter().map(|(_, x)| x).collect::<String>()))
 }
+
+#[path = "docx_grid.rs"]
+pub(super) mod grid;
 
 #[cfg(test)]
 #[path = "docx_patch_tests.rs"]

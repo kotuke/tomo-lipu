@@ -1,39 +1,85 @@
 //! Чтение и запись документов Word (`.docx`).
 //!
-//! Чтение переносит то, что умеет показать приложение: заголовки, списки, цитаты, код, ссылки и
-//! начертания. Текст таблиц и формул остаётся текстом, об остальном сообщают замечания.
+//! Чтение переносит то, что умеет показать приложение: заголовки, списки, цитаты, код, таблицы,
+//! ссылки, начертания, шрифты и выравнивание. Формулы остаются текстом, об остальном сообщают замечания.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use rune::{Block, Mark, MarkRange};
+use rune::{Block, Mark, MarkRange, TextEdit};
 use shelf::Imported;
 use shelf::ooxml::{self, Child, Losses, Node, Package, Part, RELS, RelMap, esc, hex_color};
 use shelf::tr;
 
-use crate::draft::{Draft, LEVELS, Look, Piece, field_link, is_monospaced, plain_name, safe_url, text_color};
-use crate::text::Text;
+use crate::draft::{Draft, LEVELS, Look, Piece, block_of_style, field_link, plain_name, safe_url, text_color};
+use crate::face::{self, Align, Face};
+use crate::table::{self, Cell, Table};
+use crate::text::{Styles, Text, Type};
 
 #[path = "docx_patch.rs"]
 mod patch;
 
+use patch::{Grid, Seg, Slot, Unit, is_plain_run};
 pub use patch::{is_same, patch};
-use patch::{Seg, Unit, is_plain_run};
 
 // ── Чтение: стили и списки ──────────────────────────────────────────────────────────────────────
 
-fn look_of(rpr: Option<&Node>) -> Look {
+/// Шрифты темы: заголовков и обычного текста.
+#[derive(Default)]
+struct Theme {
+    major: Option<String>,
+    minor: Option<String>,
+}
+
+impl Theme {
+    fn read(root: &Node) -> Self {
+        let face = |kind: &str| {
+            let font = root.find(&["themeElements", "fontScheme", kind, "latin"])?.attr("typeface")?;
+            Some(font.trim().to_owned()).filter(|f| !f.is_empty())
+        };
+        Self { major: face("majorFont"), minor: face("minorFont") }
+    }
+
+    fn font(&self, name: &str) -> Option<String> {
+        if name.starts_with("major") { self.major.clone() } else { self.minor.clone() }
+    }
+}
+
+fn look_of(rpr: Option<&Node>, theme: &Theme) -> Look {
     let Some(n) = rpr else { return Look::default() };
-    let font = n.child("rFonts").and_then(|f| f.attr("ascii").or_else(|| f.attr("hAnsi")));
+    // Кириллицу и прочие буквы вне латиницы Word берёт из `hAnsi`, но почти всегда шрифт один.
+    let font = n.child("rFonts").and_then(|f| {
+        let of = |theme_key: &str, key: &str| f.attr(theme_key).and_then(|t| theme.font(t)).or_else(|| f.attr(key).map(Into::into));
+        of("asciiTheme", "ascii").or_else(|| of("hAnsiTheme", "hAnsi"))
+    });
     Look {
         bold: n.flag("b"),
         italic: n.flag("i"),
         underline: n.flag("u"),
         strike: n.flag("strike").or_else(|| n.flag("dstrike")),
-        code: font.map(is_monospaced),
+        code: None,
         hidden: n.flag("vanish"),
         color: n.val("color").map(|c| hex_color(c).and_then(text_color)),
+        font,
+        size: n.val("sz").and_then(half_points),
     }
+}
+
+fn half_points(s: &str) -> Option<u16> {
+    s.parse::<f32>().ok().filter(|n| (1.0..=3276.0).contains(n)).map(|n| n.round() as u16)
+}
+
+/// Выравнивание абзаца. В тексте справа налево «left» значит начало строки, то есть правый край.
+fn align_of(ppr: Option<&Node>) -> Option<Align> {
+    let ppr = ppr?;
+    let turned = ppr.flag("bidi") == Some(true);
+    Some(match ppr.val("jc")? {
+        "center" => Align::Center,
+        "right" | "end" if !turned => Align::End,
+        "left" | "start" if turned => Align::End,
+        "both" | "distribute" | "lowKashida" | "mediumKashida" | "highKashida" | "thaiDistribute" => Align::Justify,
+        _ => Align::Start,
+    })
 }
 
 struct StyleDef {
@@ -43,7 +89,12 @@ struct StyleDef {
     num: Option<String>,
     level: Option<u8>,
     outline: Option<u8>,
+    align: Option<Align>,
     look: Look,
+    /// Базовый стиль абзаца: начертания обычного текста задаёт приложение, из него берём шрифт.
+    normal: bool,
+    /// У таблицы этого стиля нарисованы границы.
+    lined: bool,
 }
 
 /// Уровень списка: его вид и с какого числа он начинается.
@@ -94,10 +145,7 @@ impl Lists {
         }
         for n in root.all("num") {
             let (Some(id), Some(a)) = (n.attr("numId"), n.val("abstractNumId")) else { continue };
-            let restarts = n
-                .all("lvlOverride")
-                .filter_map(|o| Some((o.attr_as("ilvl")?, o.val("startOverride")?.parse().ok()?)))
-                .collect();
+            let restarts = n.all("lvlOverride").filter_map(|o| Some((o.attr_as("ilvl")?, o.val("startOverride")?.parse().ok()?))).collect();
             out.nums.insert(id.into(), (a.into(), restarts));
         }
         out
@@ -162,15 +210,25 @@ struct Field {
 
 struct Importer {
     styles: HashMap<String, StyleDef>,
+    theme: Theme,
+    /// Шрифт и размер, с которых начинаются все стили.
+    base: Look,
+    /// Стиль абзаца, у которого своего нет.
+    normal: Option<String>,
     lists: Lists,
     rels: RelMap,
     fields: Vec<Field>,
     counting: Counting,
     /// В текущем абзаце встретилась горизонтальная линия.
     line: bool,
+    /// Вид текущего абзаца: от него зависит, какой шрифт обычный.
+    kind: Block,
     out: Draft,
     /// Откуда взялся каждый абзац. Собираем, только когда файл собираются править.
     units: Option<Vec<Unit>>,
+    /// Сколько таблиц снаружи.
+    deep: usize,
+    too_large: bool,
 }
 
 fn deep_text(n: &Node, out: &mut String) {
@@ -191,10 +249,20 @@ impl Importer {
         std::iter::successors(first, |s| self.styles.get(s.based_on.as_deref()?)).take(20)
     }
 
+    /// Начертания, шрифт и размер стиля. `id` пуст у абзаца без стиля.
+    fn paragraph_look(&self, id: Option<&str>) -> Look {
+        let id = id.filter(|id| self.styles.contains_key(*id)).or(self.normal.as_deref());
+        let mut look = self.style_look(id);
+        look.font = look.font.or_else(|| self.base.font.clone());
+        look.size = look.size.or(self.base.size);
+        look
+    }
+
     fn style_look(&self, id: Option<&str>) -> Look {
         let mut look = Look::default();
         for s in self.chain(id) {
-            look = look.over(&s.look);
+            let own = if s.normal { Look { font: s.look.font.clone(), size: s.look.size, ..Look::default() } } else { s.look.clone() };
+            look = look.over(&own);
             let code = ["code", "inlinecode", "htmlcode", "verbatimchar", "sourcetext"];
             if look.code.is_none() && code.contains(&s.name.as_str()) {
                 look.code = Some(true);
@@ -225,14 +293,13 @@ impl Importer {
             return (Block::Heading(l + 1).normalize(), None);
         }
         let direct = ppr.and_then(|p| p.child("numPr"));
-        let num = direct
-            .and_then(|n| n.val("numId").map(ToOwned::to_owned))
-            .or_else(|| self.chain(id).find_map(|s| s.num.clone()));
+        let num = direct.and_then(|n| n.val("numId").map(ToOwned::to_owned)).or_else(|| self.chain(id).find_map(|s| s.num.clone()));
         // «List Bullet 2» это второй уровень, хотя в самом списке он записан первым.
         let named = names.iter().find_map(|n| {
-            let (kind, rest) = n.strip_prefix("listbullet").map(|r| (Block::Bullet(0), r)).or_else(|| {
-                n.strip_prefix("listnumber").map(|r| (Block::Numbered(0), r))
-            })?;
+            let (kind, rest) = n
+                .strip_prefix("listbullet")
+                .map(|r| (Block::Bullet(0), r))
+                .or_else(|| n.strip_prefix("listnumber").map(|r| (Block::Numbered(0), r)))?;
             let level = if rest.is_empty() { 1 } else { rest.parse::<u8>().ok()? };
             Some((kind, level.saturating_sub(1)))
         });
@@ -258,11 +325,18 @@ impl Importer {
             match c.name.as_str() {
                 "p" => self.paragraph(c),
                 "tbl" => {
-                    self.out.lost.add("table became lines of text.", "tables became lines of text.", 1);
-                    let first = self.units.as_ref().map_or(0, Vec::len);
-                    self.table(c);
-                    for u in self.units.iter_mut().flat_map(|u| &mut u[first..]) {
-                        u.outer = c.range.clone();
+                    let (t, grid) = self.table(c);
+                    self.counting.ours = [0; LEVELS];
+                    if self.deep > 0 {
+                        // Внутри ячейки таблица остаётся строками, и править её здесь нельзя.
+                        for line in self.out.nested(&t) {
+                            self.units.iter_mut().for_each(|u| u.push(Unit::locked(c, &line)));
+                        }
+                    } else {
+                        if let Some(units) = &mut self.units {
+                            units.push(Unit::table(c, t.clone(), grid));
+                        }
+                        self.out.table(t);
                     }
                 }
                 "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => self.body(c),
@@ -270,8 +344,8 @@ impl Importer {
                 "oMathPara" | "oMath" => {
                     let mut out = Vec::new();
                     self.equation(c, &mut out);
-                    self.note(Block::Paragraph, c, &out, None);
-                    self.out.push(Block::Paragraph, out);
+                    self.note(Block::Paragraph, Align::Start, c, &out, None);
+                    self.out.push(Block::Paragraph, Face::default(), out);
                 }
                 _ => {}
             }
@@ -281,89 +355,123 @@ impl Importer {
     fn paragraph(&mut self, p: &Node) {
         let ppr = p.child("pPr");
         let (mut block, source) = self.block(ppr);
+        let id = ppr.and_then(|p| p.val("pStyle"));
+        let align = align_of(ppr).or_else(|| self.chain(id.or(self.normal.as_deref())).find_map(|s| s.align)).unwrap_or_default();
+        let mut look = self.paragraph_look(id);
         // Начертание заголовков, цитат и кода приложение задаёт само.
-        let look = match block {
-            Block::Paragraph | Block::Bullet(_) | Block::Numbered(_) => {
-                self.style_look(ppr.and_then(|p| p.val("pStyle")))
-            }
-            _ => Look::default(),
-        };
+        if !matches!(block, Block::Paragraph | Block::Bullet(_) | Block::Numbered(_)) {
+            look = Look { font: look.font, size: look.size, ..Look::default() };
+        }
         let mut out = Vec::new();
         self.line = false;
         let mut segs = Vec::new();
+        self.kind = block;
         self.segments(p, &look, &mut out, &mut segs);
         let edge = ppr.and_then(|p| p.child("pBdr")).is_some_and(|b| {
-            b.nodes().any(|n| {
-                matches!(n.name.as_str(), "top" | "bottom" | "between") && !matches!(n.attr("val"), Some("nil" | "none"))
-            })
+            b.nodes().any(|n| matches!(n.name.as_str(), "top" | "bottom" | "between") && !matches!(n.attr("val"), Some("nil" | "none")))
         });
         if (edge || self.line) && out.iter().all(|(t, _)| t.trim().is_empty()) {
             block = Block::Rule;
             out.clear();
         }
-        self.note(block, p, &out, (block != Block::Rule).then_some(segs));
+        let align = if matches!(block, Block::Rule | Block::Code) { Align::Start } else { align };
+        self.note(block, align, p, &out, (block != Block::Rule).then_some(segs));
         let source = source.as_ref().map(|(n, l)| (n.as_str(), *l));
         if self.counting.differs(block, source, &self.lists) {
             self.out.lost.add("list number changed.", "list numbers changed.", 1);
         }
-        self.out.push(block, out);
+        let mark = look_of(ppr.and_then(|p| p.child("rPr")), &self.theme).over(&look);
+        let end = Face { align, ..mark.face(block, &self.out.styles) };
+        self.out.push(block, end, out);
     }
 
-    /// Строка таблицы становится абзацем, ячейки разделяет черта.
-    fn table(&mut self, t: &Node) {
-        for r in t.nodes() {
-            match r.name.as_str() {
-                "tr" => {
-                    let mut out: Vec<Piece> = Vec::new();
-                    self.cells(r, &mut out, &mut true);
-                    for (t, _) in &mut out {
-                        *t = t.replace('\n', " ");
-                    }
-                    self.counting.ours = [0; LEVELS];
-                    self.note(Block::Paragraph, r, &out, None);
-                    self.out.push(Block::Paragraph, out);
+    /// Таблица и места её ячеек в файле.
+    fn table(&mut self, t: &Node) -> (Table, Grid) {
+        let pr = t.child("tblPr");
+        let bordered = |n: &Node| n.nodes().any(|b| !matches!(b.attr("val"), None | Some("nil" | "none")));
+        let own = pr.and_then(|p| p.child("tblBorders"));
+        let styled = || self.chain(pr.and_then(|p| p.val("tblStyle"))).any(|s| s.lined);
+        let mut lined = own.map_or_else(styled, bordered);
+        let widths = t.child("tblGrid").into_iter().flat_map(|g| g.all("gridCol")).map(|c| c.attr_as::<f32>("w").unwrap_or(0.0) / 20.0);
+        let widths: Vec<f32> = widths.collect();
+        let mut rows = Vec::new();
+        fn collect<'a>(n: &'a Node, name: &str, out: &mut Vec<&'a Node>) {
+            for c in n.nodes() {
+                match c.name.as_str() {
+                    k if k == name => out.push(c),
+                    "sdt" | "sdtContent" | "customXml" | "ins" => collect(c, name, out),
+                    _ => {}
                 }
-                "sdt" | "sdtContent" | "customXml" | "ins" => self.table(r),
-                _ => {}
             }
         }
-    }
-
-    fn cells(&mut self, r: &Node, out: &mut Vec<Piece>, first: &mut bool) {
-        for c in r.nodes() {
-            match c.name.as_str() {
-                "tc" => {
-                    if !std::mem::take(first) {
-                        out.push((" | ".into(), Vec::new()));
-                    }
-                    let from = out.len();
-                    self.cell(c, out, from);
-                }
-                "sdt" | "sdtContent" | "customXml" => self.cells(c, out, first),
-                _ => {}
+        collect(t, "tr", &mut rows);
+        let mut grid = Grid::new(t, rows.len());
+        let mut lines: Vec<Vec<Cell>> = Vec::with_capacity(rows.len());
+        // Столбец → ячейка сверху, которая может тянуться вниз: строка, номер в ней, ширина.
+        let mut open: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+        for (r, row) in rows.iter().enumerate() {
+            let skip = row.find(&["trPr"]).and_then(|p| p.val("gridBefore")?.parse::<usize>().ok()).unwrap_or(0).min(100);
+            let mut at = skip;
+            let mut line = Vec::new();
+            if skip > 0 {
+                line.push(Cell { span: (1, skip), ..Cell::default() });
             }
-        }
-    }
-
-    fn cell(&mut self, n: &Node, out: &mut Vec<Piece>, from: usize) {
-        for c in n.nodes() {
-            match c.name.as_str() {
-                "p" => {
-                    if out.len() > from {
-                        out.push((" ".into(), Vec::new()));
+            let mut cells = Vec::new();
+            collect(row, "tc", &mut cells);
+            grid.rows[r].range = row.range.clone();
+            const USUAL: [&str; 5] = ["tc", "trPr", "tblPrEx", "bookmarkStart", "bookmarkEnd"];
+            grid.rows[r].precious = !row.nodes().all(|n| USUAL.contains(&n.name.as_str()));
+            let above = std::mem::take(&mut open);
+            for tc in cells {
+                let pr = tc.child("tcPr");
+                let right = pr.and_then(|p| p.val("gridSpan")?.parse::<usize>().ok()).unwrap_or(1).clamp(1, 1000);
+                let merge = pr.and_then(|p| p.child("vMerge")).map(|m| m.attr("val") == Some("restart"));
+                lined |= pr.and_then(|p| p.child("tcBorders")).is_some_and(bordered);
+                let owner = above.get(&at).filter(|o| merge == Some(false) && o.2 == right).copied();
+                let mut cell = self.cell(tc, &mut grid.rows[r].cells, at);
+                match owner {
+                    Some((up, i, _)) => {
+                        lines[up][i].span.0 += 1;
+                        open.insert(at, (up, i, right));
                     }
-                    let look = self.style_look(c.find(&["pPr"]).and_then(|p| p.val("pStyle")));
-                    self.inline(c, &look, None, out);
+                    None => {
+                        if merge.is_some() {
+                            open.insert(at, (r, line.len(), right));
+                        }
+                        cell.fill = pr.and_then(|p| p.child("shd")?.attr("fill")).and_then(hex_color).filter(|f| *f != 0xFF_FFFF);
+                        cell.span = (1, right);
+                        line.push(cell);
+                    }
                 }
-                "tbl" | "tr" | "tc" | "sdt" | "sdtContent" | "customXml" | "ins" => self.cell(c, out, from),
-                _ => {}
+                at += right;
             }
+            lines.push(line);
         }
+        let t = Table::checked(widths, lines, lined).unwrap_or_else(|| {
+            self.too_large = true;
+            Table::new(1, 1)
+        });
+        (t, grid)
     }
 
-    fn note(&mut self, block: Block, n: &Node, out: &[Piece], segs: Option<Vec<Seg>>) {
+    fn cell(&mut self, tc: &Node, slots: &mut Vec<Slot>, column: usize) -> Cell {
+        let units = self.units.as_mut().map(std::mem::take);
+        let outer = self.out.cell();
+        let fields = std::mem::take(&mut self.fields);
+        self.counting.ours = [0; LEVELS];
+        self.deep += 1;
+        self.body(tc);
+        self.deep -= 1;
+        self.fields = fields;
+        let cell = self.out.end_cell(outer);
+        let own = std::mem::replace(&mut self.units, units).unwrap_or_default();
+        slots.push(Slot { range: tc.range.clone(), column, units: own });
+        cell
+    }
+
+    fn note(&mut self, block: Block, align: Align, n: &Node, out: &[Piece], segs: Option<Vec<Seg>>) {
         if let Some(units) = &mut self.units {
-            units.push(Unit::new(block, n, out, segs));
+            units.push(Unit::new(block, align, n, out, segs));
         }
     }
 
@@ -378,14 +486,20 @@ impl Importer {
                 for r in c.nodes() {
                     let from = out.len();
                     self.run(r, look, url.as_deref(), out);
-                    segs.push(Seg::new(r, &out[from..], Some(c.range.start..c.inner.start)));
+                    segs.push(Seg::new(r, &out[from..], Some(c.range.start..c.inner.start), self.own_look(r)));
                 }
             } else {
                 let from = out.len();
                 self.inline_one(c, look, None, out);
-                segs.push(Seg::new(c, &out[from..], None));
+                segs.push(Seg::new(c, &out[from..], None, self.own_look(c)));
             }
         }
+    }
+
+    /// Шрифт и размер, которые задал сам кусок, а не стиль абзаца.
+    fn own_look(&self, r: &Node) -> Look {
+        let rpr = r.child("rPr");
+        look_of(rpr, &self.theme).over(&self.style_look(rpr.and_then(|p| p.val("rStyle"))))
     }
 
     /// Адрес ссылки. `None`, если открывать такой не стоит.
@@ -453,8 +567,7 @@ impl Importer {
     }
 
     fn run(&mut self, r: &Node, look: &Look, link: Option<&str>, out: &mut Vec<Piece>) {
-        let rpr = r.child("rPr");
-        let look = look_of(rpr).over(&self.style_look(rpr.and_then(|p| p.val("rStyle")))).over(look);
+        let look = self.own_look(r).over(look);
         let mut text = String::new();
         for c in r.nodes() {
             match c.name.as_str() {
@@ -515,9 +628,8 @@ impl Importer {
             return;
         }
         let link = link.or_else(|| self.fields.iter().rev().find_map(|f| f.link.as_deref()));
-        out.push((text, look.marks(link)));
+        out.push((text, look.marks(link, self.kind, &self.out.styles)));
     }
-
 }
 
 pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Text>>, String> {
@@ -533,7 +645,9 @@ fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {
         Some(r) => pkg.part(&r.target),
         None => Ok(None),
     };
-    let styles = part("styles")?.map(|s| read_styles(&s)).unwrap_or_default();
+    let theme = part("theme")?.map(|t| Theme::read(&t)).unwrap_or_default();
+    let sheet = part("styles")?;
+    let styles = sheet.as_ref().map(|s| read_styles(s, &theme)).unwrap_or_default();
     let lists = part("numbering")?.map(|n| Lists::read(&n)).unwrap_or_default();
     let mut lost = Losses::default();
     for r in rels.iter().filter(|r| matches!(r.kind.as_str(), "header" | "footer")) {
@@ -544,21 +658,67 @@ fn import(pkg: &mut Package, units: bool) -> Result<Importer, String> {
         let n = usize::from(!text.trim().is_empty());
         lost.add("header or footer was left out.", "headers or footers were left out.", n);
     }
+    let first = sheet
+        .as_ref()
+        .and_then(|s| s.all("style").find(|s| s.attr("default").is_some_and(|d| d != "0") && s.attr("type") == Some("paragraph")));
+    let defaults = sheet.as_ref().and_then(|s| s.find(&["docDefaults", "rPrDefault", "rPr"]));
+    // Чего в файле не сказано, Word берёт из своих умолчаний: Times New Roman, 10.
+    let base = look_of(defaults, &theme).over(&Look { font: Some("Times New Roman".into()), size: Some(20), ..Look::default() });
     let mut im = Importer {
         styles,
+        theme,
+        base,
+        normal: first.and_then(|s| s.attr("styleId")).map(Into::into),
         lists,
         rels: ooxml::by_id(rels),
         fields: Vec::new(),
         counting: Counting::default(),
         line: false,
+        kind: Block::Paragraph,
         out: Draft { lost, ..Draft::default() },
         units: units.then(Vec::new),
+        deep: 0,
+        too_large: false,
     };
+    im.out.styles = im.types();
     im.body(root.child("body").ok_or(tr!("The document has no text."))?);
+    if im.too_large {
+        return Err(tr!("The file is too large.").into());
+    }
     Ok(im)
 }
 
-fn read_styles(root: &Node) -> HashMap<String, StyleDef> {
+impl Importer {
+    /// Шрифт и размер абзацев каждого вида. Стиля, которого в файле нет, при записи добавит приложение.
+    fn types(&self) -> Styles {
+        let mut out = Styles::default();
+        let normal = self.paragraph_look(None);
+        let blocks = (1..=6).map(Block::Heading).chain([Block::Quote, Block::Code]);
+        out.set(Block::Paragraph, normal.font.clone(), normal.size);
+        for b in blocks {
+            // «Название» и «Заголовок 1» в приложении одно и то же, но обычный из них второй.
+            let named = |s: &&StyleDef| !s.lined && block_of_style(&s.name) == Some(b);
+            let all: Vec<(&String, &StyleDef)> = self.styles.iter().filter(|(_, s)| named(s)).collect();
+            let best = all.into_iter().min_by_key(|(id, s)| (s.name == "title", s.name == "intensequote", s.name.len(), (*id).clone()));
+            match best {
+                Some((id, _)) => {
+                    let look = self.paragraph_look(Some(id));
+                    out.set(b, look.font, look.size);
+                }
+                None if b != Block::Code => {
+                    let size = (b == Block::Quote).then_some(normal.size).flatten();
+                    out.set(b, normal.font.clone(), size);
+                }
+                None => {}
+            }
+        }
+        // Моноширинный шрифт в тексте узнаём по самому шрифту, и свой у него тот, что пишет приложение.
+        out.set(Block::Code, Some("Courier New".into()), None);
+        out
+    }
+}
+
+fn read_styles(root: &Node, theme: &Theme) -> HashMap<String, StyleDef> {
     let read = |s: &Node| {
         let ppr = s.child("pPr");
         let num = ppr.and_then(|p| p.child("numPr"));
@@ -568,8 +728,12 @@ fn read_styles(root: &Node) -> HashMap<String, StyleDef> {
             num: num.and_then(|n| n.val("numId")).map(Into::into),
             level: num.and_then(|n| n.val("ilvl")?.parse().ok()),
             outline: ppr.and_then(|p| p.val("outlineLvl")?.parse().ok()),
-            // Базовый стиль абзаца это и есть обычный текст, его вид задаёт приложение.
-            look: if s.attr("default").is_some() { Look::default() } else { look_of(s.child("rPr")) },
+            align: align_of(ppr),
+            look: look_of(s.child("rPr"), theme),
+            normal: s.attr("default").is_some(),
+            lined: s
+                .find(&["tblPr", "tblBorders"])
+                .is_some_and(|b| b.nodes().any(|b| !matches!(b.attr("val"), None | Some("nil" | "none")))),
         };
         Some((s.attr("styleId")?.to_owned(), def))
     };
@@ -606,7 +770,7 @@ impl Exporter {
         Some((level, BULLETS + n as i32))
     }
 
-    fn paragraph(&mut self, block: Block) {
+    fn paragraph(&mut self, block: Block, align: Align) {
         let list = self.list(block);
         if list.is_none() {
             self.running = [None; LEVELS];
@@ -620,42 +784,56 @@ impl Exporter {
             (Block::Heading(l), _) => write!(self.body, r#"<w:pPr><w:pStyle w:val="Heading{l}"/></w:pPr>"#),
             (Block::Quote, _) => write!(self.body, r#"<w:pPr><w:pStyle w:val="Quote"/></w:pPr>"#),
             (Block::Code, _) => write!(self.body, r#"<w:pPr><w:pStyle w:val="Code"/></w:pPr>"#),
-            (Block::Rule, _) => write!(
-                self.body,
-                r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="D0D0D5"/></w:pBdr></w:pPr>"#
-            ),
+            (Block::Rule, _) => {
+                write!(self.body, r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="D0D0D5"/></w:pBdr></w:pPr>"#)
+            }
             _ => Ok(()),
         };
+        if align != Align::Start {
+            if self.body.ends_with("</w:pPr>") {
+                self.body.truncate(self.body.len() - 8);
+            } else {
+                self.body += "<w:pPr>";
+            }
+            let name = if align == Align::Justify { "both" } else { align.name() };
+            let _ = write!(self.body, r#"<w:jc w:val="{name}"/></w:pPr>"#);
+        }
     }
 
     fn run(&mut self, text: &str, marks: &[&Mark]) {
         let mut link = None;
-        let mut color = None;
+        let face = marks.iter().find_map(|m| Face::of_mark(m)).unwrap_or_default();
         let has = |m: &Mark| marks.contains(&m);
         for m in marks {
-            match m {
-                Mark::Link(url) => link = Some(url.to_string()),
-                Mark::Color(hex) => color = hex_color(hex.trim_start_matches('#')),
-                _ => {}
+            if let Mark::Link(url) = m {
+                link = Some(url.to_string());
             }
         }
         // Порядок свойств задан схемой, другой Word считает повреждением.
         let mut look = String::new();
         match (link.is_some(), has(&Mark::Code)) {
             (true, false) => look += r#"<w:rStyle w:val="Hyperlink"/>"#,
+            (true, true) if face.font.is_some() => look += r#"<w:rStyle w:val="Hyperlink"/>"#,
             (true, true) => {
                 look += r#"<w:rStyle w:val="Hyperlink"/><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/>"#;
             }
             (false, true) => look += r#"<w:rStyle w:val="InlineCode"/>"#,
             (false, false) => {}
         }
+        if let Some(font) = face.font {
+            let font = esc(&font);
+            let _ = write!(look, r#"<w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/>"#);
+        }
         for (mark, tag) in [(Mark::Bold, "<w:b/>"), (Mark::Italic, "<w:i/>"), (Mark::Strike, "<w:strike/>")] {
             if has(&mark) {
                 look += tag;
             }
         }
-        if let Some(c) = color {
+        if let Some(c) = face.color {
             let _ = write!(look, r#"<w:color w:val="{c:06X}"/>"#);
+        }
+        if let Some(size) = face.size {
+            let _ = write!(look, r#"<w:sz w:val="{size}"/><w:szCs w:val="{size}"/>"#);
         }
         if has(&Mark::Underline) {
             look += r#"<w:u w:val="single"/>"#;
@@ -681,31 +859,57 @@ impl Exporter {
     }
 }
 
-pub fn write(text: &Text) -> Result<Vec<u8>, String> {
-    let edit = &text.edit;
-    let mut ex = Exporter::default();
-    for (i, p) in edit.paragraphs().into_iter().enumerate() {
-        if i > 0 && p.soft_break {
-            ex.body += "<w:r><w:br/></w:r>";
-        } else {
-            if i > 0 {
-                ex.body += "</w:p>";
+impl Exporter {
+    fn content(&mut self, edit: &TextEdit, tables: Option<&table::Tables>, empty: Align) -> Result<(), String> {
+        self.running = [None; LEVELS];
+        let mut open = false;
+        let all = face::paragraphs(edit);
+        let mut hard = 0;
+        let anchors = table::anchors(edit);
+        for (i, p) in edit.paragraphs().into_iter().enumerate() {
+            let ex = &mut *self;
+            if i > 0 && p.soft_break && open {
+                ex.body += "<w:r><w:br/></w:r>";
+            } else {
+                if open {
+                    ex.body += "</w:p>";
+                }
+                let align = if edit.text.is_empty() { empty } else { all[hard].align };
+                hard += 1;
+                if let Some(t) = anchors.iter().find(|(r, _)| *r == p.range).and_then(|(_, id)| tables?.get(*id)) {
+                    let xml = patch::grid::render(t, |c| {
+                        let outer = std::mem::take(&mut ex.body);
+                        ex.content(&c.edit, None, c.face.align)?;
+                        Ok(std::mem::replace(&mut ex.body, outer))
+                    })?;
+                    ex.body += &xml;
+                    ex.running = [None; LEVELS];
+                    open = false;
+                    continue;
+                }
+                ex.paragraph(p.block, align);
+                open = true;
             }
-            ex.paragraph(p.block);
+            let here: Vec<&MarkRange> = edit.marks().iter().filter(|m| m.start < p.range.end && m.end > p.range.start).collect();
+            let mut cuts = vec![p.range.start, p.range.end];
+            cuts.extend(here.iter().flat_map(|m| [m.start, m.end]).filter(|c| p.range.contains(c)));
+            cuts.sort_unstable();
+            cuts.dedup();
+            for w in cuts.windows(2) {
+                let marks: Vec<&Mark> = here.iter().filter(|m| m.start <= w[0] && m.end >= w[1]).map(|m| &m.mark).collect();
+                ex.run(&edit.text[w[0]..w[1]], &marks);
+            }
         }
-        let here: Vec<&MarkRange> =
-            edit.marks().iter().filter(|m| m.start < p.range.end && m.end > p.range.start).collect();
-        let mut cuts = vec![p.range.start, p.range.end];
-        cuts.extend(here.iter().flat_map(|m| [m.start, m.end]).filter(|c| p.range.contains(c)));
-        cuts.sort_unstable();
-        cuts.dedup();
-        for w in cuts.windows(2) {
-            let marks: Vec<&Mark> = here.iter().filter(|m| m.start <= w[0] && m.end >= w[1]).map(|m| &m.mark).collect();
-            ex.run(&edit.text[w[0]..w[1]], &marks);
+        if open {
+            self.body += "</w:p>";
         }
+        Ok(())
     }
-    ex.body += "</w:p>";
+}
 
+pub fn write(text: &Text) -> Result<Vec<u8>, String> {
+    let mut ex = Exporter::default();
+    ex.content(&text.edit, Some(&text.tables), Align::Start)?;
     const NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     let kind = |s: &str| format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{s}+xml");
     let kinds = [kind("document.main"), kind("styles"), kind("numbering")];
@@ -713,11 +917,7 @@ pub fn write(text: &Text) -> Result<Vec<u8>, String> {
         r#"<Relationship Id="rId1" Type="{RELS}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="{RELS}/numbering" Target="numbering.xml"/>"#
     );
     for (i, url) in ex.links.iter().enumerate() {
-        let _ = write!(
-            rels,
-            r#"<Relationship Id="link{i}" Type="{RELS}/hyperlink" Target="{}" TargetMode="External"/>"#,
-            esc(url)
-        );
+        let _ = write!(rels, r#"<Relationship Id="link{i}" Type="{RELS}/hyperlink" Target="{}" TargetMode="External"/>"#, esc(url));
     }
     let parts = [
         Part {
@@ -729,7 +929,11 @@ pub fn write(text: &Text) -> Result<Vec<u8>, String> {
                 ex.body
             ),
         },
-        Part { path: "word/styles.xml", content_type: &kinds[1], xml: format!(r#"<w:styles xmlns:w="{NS}">{}</w:styles>"#, styles_xml()) },
+        Part {
+            path: "word/styles.xml",
+            content_type: &kinds[1],
+            xml: format!(r#"<w:styles xmlns:w="{NS}">{}</w:styles>"#, styles_for(&text.styles)?),
+        },
         Part {
             path: "word/numbering.xml",
             content_type: &kinds[2],
@@ -737,6 +941,32 @@ pub fn write(text: &Text) -> Result<Vec<u8>, String> {
         },
     ];
     ooxml::build(&parts, &rels)
+}
+
+/// При экспорте копии переносим шрифты исходного документа, а не только отличия от них.
+fn styles_for(styles: &Styles) -> Result<String, String> {
+    let raw = styles_xml();
+    if *styles == Styles::default() {
+        return Ok(raw);
+    }
+    let xml = format!("<root>{raw}</root>");
+    let root = ooxml::parse(&xml)?;
+    let mut edits = ooxml::Splices::default();
+    for n in root.all("style").filter(|n| n.attr("type") == Some("paragraph")) {
+        let Some(pr) = n.child("rPr") else { continue };
+        let block = n.val("name").and_then(block_of_style).unwrap_or(Block::Paragraph);
+        let t = styles.of(block);
+        let font = esc(&t.font);
+        let size = t.size;
+        let mut look = format!(r#"<w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}" w:cs="{font}"/>"#);
+        for part in pr.nodes().filter(|p| !matches!(p.name.as_str(), "rFonts" | "sz" | "szCs")) {
+            look += &xml[part.range.clone()];
+        }
+        let _ = write!(look, r#"<w:sz w:val="{size}"/><w:szCs w:val="{size}"/></w:rPr>"#);
+        edits.replace(pr.range.clone(), look);
+    }
+    let out = edits.apply(&xml)?;
+    Ok(out[6..out.len() - 7].to_string())
 }
 
 fn styles_xml() -> String {

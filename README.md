@@ -85,8 +85,22 @@ a sheet back as `.csv`.
 
 ## <img src="docs/images/icon-nimi.png" alt="" width="32" height="32" align="top"> Nimi
 
-Documents with headings, lists, quotes, links, text styles and colors.
+Documents with headings, lists, quotes, links, colors and tables. Pick a font and
+size for a selection or the current paragraph. Type a size in points or choose one
+from the list. A missing font keeps its name and uses a substitute on screen.
+Align paragraphs left, center, right or justified (`⌘⇧L`, `⌘⇧E`, `⌘⇧R`, `⌘⇧J`).
 A word count and the reading time are always in view.
+
+The table button inserts a 3 × 3 table. Inside a cell, the same button lets you add,
+select or remove rows and columns, select the whole table for copying, or delete it.
+Use Tab and Shift+Tab to move between cells, Return for another paragraph and Esc
+to continue below the table. Find and Replace includes text in cells.
+
+Word files keep unedited parts, including content Nimi cannot display. Merged
+cells can be read and edited; change the structure of a merged table in the
+original app. Nested Word tables appear as text inside the outer cell. Google Docs
+shows a placeholder for tables with nested or unsupported content. A newly
+inserted Google table syncs in two steps: the grid first, then its contents.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/nimi-dark.png">
@@ -212,6 +226,16 @@ program knows in advance can ask people to sign in with a browser instead of a p
 (`shelf::browser::Service`). Each editor also has commands for scripts and assistants, such as
 `read`, `replace` and `write`, with JSON schemas and one undo step per answer; see
 [commands.rs](shelf/src/commands.rs).
+
+In [Nimi commands](nimi/src/commands.rs), `table` is the paragraph number returned
+by `read`. Use `read` with `table` for cells, or add `row` and `column` (both
+one-based) to address paragraphs in a cell. `insert` with `after` and a rectangular
+`rows` array of strings creates a table, or inserts rows if `table` is given.
+`remove` with `table` and `from`/`to` removes rows. `style` takes `align` (`left`,
+`center`, `right`, `justify`), `font`, and `size` in points or `halfPoints` for
+half-point sizes. Use `text` for a unique fragment of a paragraph when setting
+font or size. Hosts that wrap `shelf::Body` should forward `mend` as well as
+`is_outdated` to the active editor.
 
 The code also builds for Windows from a Mac with `cargo xwin build --target
 x86_64-pc-windows-msvc`, given LLVM and lld from Homebrew. There are no Windows releases.

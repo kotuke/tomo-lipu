@@ -3,13 +3,15 @@
 //! Файл это поток команд `\b`, `\par` и вложенных групп `{…}`: группа запоминает оформление и
 //! возвращает его на выходе. Незнакомую группу, помеченную `\*`, по правилам пропускают целиком.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rune::Block;
 use shelf::cfb::decode;
 use shelf::tr;
 
-use crate::draft::{Draft, Look, Numbers, Piece, block_of_style, field_link, is_monospaced, text_color};
+use crate::draft::{Draft, Look, Numbers, block_of_style, field_link, text_color};
+use crate::face::{Align, Face};
+use crate::old::{Column, Grid, Row};
 use crate::text::Text;
 
 /// Глубже группы не вкладывают, а испорченный файл мог бы занять всю память.
@@ -59,6 +61,7 @@ struct Para {
     level: u8,
     outline: Option<u8>,
     in_table: bool,
+    align: Option<Align>,
     border: bool,
     point: Option<Block>,
     start: u32,
@@ -75,6 +78,9 @@ struct Style {
     name: String,
     outline: Option<u8>,
     base: Option<i32>,
+    align: Option<Align>,
+    font: Option<i32>,
+    size: Option<u16>,
 }
 
 /// Уровень списка: `None` без знака, `Some(None)` точка, `Some(Some(n))` счёт с `n`.
@@ -90,7 +96,7 @@ struct Reader {
     fonts: HashMap<i32, Font>,
     colors: Vec<Option<u32>>,
     channels: [Option<u8>; 3],
-    styles: HashMap<i32, Style>,
+    styles: BTreeMap<i32, Style>,
     lists: HashMap<i32, Vec<Level>>,
     list: Vec<Level>,
     list_id: i32,
@@ -103,10 +109,11 @@ struct Reader {
     /// Первая половина пары `\u`.
     high: Option<u16>,
     command: String,
-    pieces: Vec<Piece>,
-    cells: Vec<Vec<Piece>>,
-    /// Идёт ли таблица: соседние строки это одна таблица.
-    table: bool,
+    pieces: Vec<(String, Look, Option<String>)>,
+    grid: Grid,
+    row: Row,
+    column: Column,
+    left_edge: i32,
     edge: bool,
     draft: Draft,
 }
@@ -124,7 +131,7 @@ pub fn read(bytes: &[u8]) -> Result<Vec<shelf::Imported<Text>>, String> {
         fonts: HashMap::new(),
         colors: Vec::new(),
         channels: [None; 3],
-        styles: HashMap::new(),
+        styles: BTreeMap::new(),
         lists: HashMap::new(),
         list: Vec::new(),
         list_id: 0,
@@ -135,26 +142,46 @@ pub fn read(bytes: &[u8]) -> Result<Vec<shelf::Imported<Text>>, String> {
         high: None,
         command: String::new(),
         pieces: Vec::new(),
-        cells: Vec::new(),
-        table: false,
+        grid: Grid::default(),
+        row: Row::default(),
+        column: Column::default(),
+        left_edge: 0,
         edge: false,
         draft: Draft::default(),
     };
     r.run(bytes.trim_ascii_start());
     r.flush();
-    if !r.cells.is_empty() {
-        r.row();
-    }
     if !r.pieces.is_empty() {
         r.end_paragraph();
     }
+    r.grid.finish(&mut r.draft);
+    if r.grid.too_large {
+        return Err(tr!("The file is too large.").into());
+    }
     Ok(r.draft.trimmed().finish())
+}
+
+fn alignment(word: &str) -> Option<Align> {
+    match word {
+        "ql" => Some(Align::Start),
+        "qr" => Some(Align::End),
+        "qc" => Some(Align::Center),
+        "qj" | "qd" => Some(Align::Justify),
+        _ => None,
+    }
+}
+
+fn size(n: i32) -> Option<u16> {
+    u16::try_from(n).ok().filter(|n| (1..=3276).contains(n))
 }
 
 impl Reader {
     fn run(&mut self, src: &[u8]) {
         let mut i = 0;
         while let Some(b) = src.get(i) {
+            if self.grid.too_large {
+                return;
+            }
             i += 1;
             match b {
                 b'{' => {
@@ -204,7 +231,14 @@ impl Reader {
                 b'*' => {
                     // Незнакомое имя за звёздочкой значит, что группу пропускают.
                     const KNOWN: [&[u8]; 9] = [
-                        b"\\fldinst", b"\\listtable", b"\\listoverridetable", b"\\pn", b"\\shppict", b"\\annotation", b"\\cs", b"\\ts",
+                        b"\\fldinst",
+                        b"\\listtable",
+                        b"\\listoverridetable",
+                        b"\\pn",
+                        b"\\shppict",
+                        b"\\annotation",
+                        b"\\cs",
+                        b"\\ts",
                         b"\\tx",
                     ];
                     let rest = src[i + 1..].trim_ascii_start();
@@ -224,7 +258,10 @@ impl Reader {
         let mut value = None;
         if digits > 0 {
             to = end + sign + digits;
-            value = std::str::from_utf8(&src[end..to]).ok().and_then(|n| n.parse::<i64>().ok()).map(|n| n.clamp(-(1 << 31), (1 << 31) - 1) as i32);
+            value = std::str::from_utf8(&src[end..to])
+                .ok()
+                .and_then(|n| n.parse::<i64>().ok())
+                .map(|n| n.clamp(-(1 << 31), (1 << 31) - 1) as i32);
         }
         if src.get(to) == Some(&b' ') {
             to += 1;
@@ -280,12 +317,10 @@ impl Reader {
                     return;
                 }
                 let mut look = self.at.look.clone();
-                look.color = Some(self.colors.get(self.at.color).copied().flatten());
-                look.code = Some(self.fonts.get(&self.at.font).is_some_and(|f| is_monospaced(&f.name)));
-                let marks = look.marks(self.at.link.as_deref());
+                look.color = Some(self.color(self.at.color).and_then(text_color));
                 match self.pieces.last_mut() {
-                    Some((t, m)) if *m == marks => t.push_str(s),
-                    _ => self.pieces.push((s.to_owned(), marks)),
+                    Some((t, l, link)) if *l == look && *link == self.at.link => t.push_str(s),
+                    _ => self.pieces.push((s.to_owned(), look, self.at.link.clone())),
                 }
             }
             To::Fonts => {
@@ -295,7 +330,7 @@ impl Reader {
             To::Colors => {
                 for _ in s.matches(';') {
                     let rgb = self.channels.iter().fold(0, |n, c| n << 8 | u32::from(c.unwrap_or(0)));
-                    self.colors.push(self.channels.iter().any(Option::is_some).then_some(rgb).and_then(text_color));
+                    self.colors.push(self.channels.iter().any(Option::is_some).then_some(rgb));
                     self.channels = [None; 3];
                 }
             }
@@ -313,6 +348,24 @@ impl Reader {
     fn close(&mut self) {
         let outer = self.stack.last().map(|s| s.to);
         match self.at.to {
+            To::Fonts if outer != Some(To::Fonts) => {
+                self.draft.styles.set(Block::Paragraph, self.font_name(self.font), None);
+            }
+            To::Styles if outer != Some(To::Styles) => {
+                for (&id, style) in &self.styles {
+                    let block = if id == 0 {
+                        Block::Paragraph
+                    } else if id > 0
+                        && let Some(b) = block_of_style(&style.name)
+                    {
+                        b
+                    } else {
+                        continue;
+                    };
+                    let (look, _) = self.style(id);
+                    self.draft.styles.set(block, look.font, look.size);
+                }
+            }
             To::Edge if outer != Some(To::Edge) && std::mem::take(&mut self.edge) => {
                 self.draft.lost.add("header or footer was left out.", "headers or footers were left out.", 1);
             }
@@ -353,6 +406,9 @@ impl Reader {
                 // Стили букв и таблиц нумеруются отдельно.
                 "cs" | "ds" | "ts" => self.at.entry = -1 - n,
                 "outlinelevel" => self.styles.entry(self.at.entry).or_default().outline = u8::try_from(n).ok(),
+                "f" => self.styles.entry(self.at.entry).or_default().font = Some(n),
+                "fs" => self.styles.entry(self.at.entry).or_default().size = size(n),
+                "ql" | "qr" | "qc" | "qj" | "qd" => self.styles.entry(self.at.entry).or_default().align = alignment(word),
                 "sbasedon" => self.styles.entry(self.at.entry).or_default().base = Some(n),
                 _ => {}
             },
@@ -466,7 +522,15 @@ impl Reader {
             "ul" | "uld" | "uldash" | "uldashd" | "uldashdd" | "uldb" | "ulth" | "ulw" | "ulwave" | "ulhwave" | "ululdbwave"
             | "ulldash" | "ulthd" | "ulthdash" => look.underline = Some(on),
             "cf" => self.at.color = n.max(0) as usize,
-            "f" => self.at.font = n,
+            "fs" => look.size = size(n),
+            "cs" => {
+                let (style, _) = self.style(-1 - n);
+                self.at.look = style.over(&self.at.look);
+            }
+            "f" => {
+                self.at.font = n;
+                self.at.look.font = self.font_name(n);
+            }
             "plain" => {
                 (self.at.look, self.at.color, self.at.font) = (Look::default(), 0, self.font);
             }
@@ -490,61 +554,86 @@ impl Reader {
             "ilvl" => p.level = n.clamp(0, 8) as u8,
             "outlinelevel" => p.outline = u8::try_from(n).ok(),
             "intbl" => p.in_table = on,
+            "ql" | "qr" | "qc" | "qj" | "qd" => p.align = alignment(word),
             "brdrb" | "brdrt" | "brdrbtw" => p.border = true,
             "par" | "sect" => self.end_paragraph(),
             "line" => self.put("\n"),
             // Разрыв посреди абзаца начинает новую строку, а сам по себе ничего не значит.
             "page" | "column" if !self.pieces.is_empty() => self.put("\n"),
             "tab" => self.put("\t"),
-            "cell" | "nestcell" => {
-                self.space();
-                if word == "cell" {
-                    self.cells.push(std::mem::take(&mut self.pieces));
-                }
+            "trowd" => {
+                self.row = Row::default();
+                self.column = Column::default();
+                self.left_edge = 0;
             }
-            "row" => self.row(),
+            "trleft" => self.left_edge = n,
+            "clcbpat" | "clcbpatraw" => self.column.fill = self.color(n.max(0) as usize),
+            "clmrg" => self.column.from_left = true,
+            "clvmgf" => self.column.down = true,
+            "clvmrg" => self.column.from_above = true,
+            "clbrdrt" | "clbrdrl" | "clbrdrb" | "clbrdrr" | "trbrdrh" | "trbrdrv" => self.row.lined = true,
+            "cellx" => {
+                if self.row.columns.len() >= crate::table::MOST {
+                    self.grid.too_large = true;
+                    return;
+                }
+                self.column.end = n.saturating_sub(self.left_edge);
+                self.row.columns.push(std::mem::take(&mut self.column));
+            }
+            "nestcell" => self.put(" | "),
+            "cell" => {
+                self.para.in_table = true;
+                self.end_paragraph();
+                self.grid.end(&mut self.draft);
+            }
+            "row" => {
+                self.grid.row(&mut self.draft, std::mem::take(&mut self.row));
+                self.para.in_table = false;
+            }
             "chftn" if value.is_none() => {}
             _ => {}
         }
     }
 
-    /// Абзацы одной ячейки разделяет пробел. В конце ячейки он лишний и уходит вместе с ней.
-    fn space(&mut self) {
-        while let Some((t, _)) = self.pieces.last_mut() {
-            t.truncate(t.trim_end().len());
-            if !t.is_empty() {
-                break;
-            }
-            self.pieces.pop();
-        }
+    fn color(&self, index: usize) -> Option<u32> {
+        self.colors.get(index).copied().flatten()
     }
 
-    fn row(&mut self) {
-        if !std::mem::replace(&mut self.table, true) {
-            self.draft.table();
+    fn font_name(&self, id: i32) -> Option<String> {
+        let name = self.fonts.get(&id)?.name.trim();
+        (!name.is_empty() && name.len() <= 256).then(|| name.to_owned())
+    }
+
+    fn style(&self, id: i32) -> (Look, Option<Align>) {
+        let mut look = Look::default();
+        let mut align = None;
+        for s in std::iter::successors(self.styles.get(&id), |s| self.styles.get(&s.base?)).take(20) {
+            look.font = look.font.or_else(|| self.font_name(s.font?));
+            look.size = look.size.or(s.size);
+            align = align.or(s.align);
         }
-        let cells = std::mem::take(&mut self.cells);
-        self.draft.row(cells);
+        (look, align)
     }
 
     fn end_paragraph(&mut self) {
         if self.para.in_table {
-            self.space();
-            if !self.pieces.is_empty() {
-                self.pieces.push((" ".into(), Vec::new()));
-            }
-            return;
+            self.grid.start(&mut self.draft);
+        } else {
+            self.grid.finish(&mut self.draft);
         }
-        if !self.cells.is_empty() {
-            self.row();
-        }
-        self.table = false;
         let pieces = std::mem::take(&mut self.pieces);
-        if self.para.border && pieces.iter().all(|(t, _)| t.trim().is_empty()) {
-            return self.draft.paragraph(Block::Rule, None, Vec::new());
+        if self.para.border && pieces.iter().all(|(t, _, _)| t.trim().is_empty()) {
+            return self.draft.paragraph(Block::Rule, None, Face::default(), Vec::new());
         }
         let (block, number) = self.block();
-        self.draft.paragraph(block, number, pieces);
+        let (base, align) = self.style(self.para.style);
+        let mut end = self.at.look.clone().over(&base).face(block, &self.draft.styles);
+        end.align = self.para.align.or(align).unwrap_or_default();
+        let pieces = pieces
+            .into_iter()
+            .map(|(text, look, link)| (text, look.over(&base).marks(link.as_deref(), block, &self.draft.styles)))
+            .collect();
+        self.draft.paragraph(block, number, end, pieces);
     }
 
     fn block(&mut self) -> (Block, Option<u32>) {
