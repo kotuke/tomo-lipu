@@ -53,6 +53,12 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
         lost.say(tr!("The file isn’t Unicode, so its text was read as {}. Check that it looks right.", name));
     }
     let mut body = Book::new(Sheet::from_cells(cells));
+    fit(&mut body);
+    Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])
+}
+
+/// Ширина столбцов по самому длинному содержимому: в самом файле о ней ничего нет.
+pub(crate) fn fit(body: &mut Book) {
     let mut longest = [0; COLS];
     for (p, ..) in body.sheet.cells() {
         longest[p.col] = longest[p.col].max(body.sheet.display(p).chars().count());
@@ -60,7 +66,6 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Imported<Book>>, String> {
     for (w, n) in body.widths_mut().iter_mut().zip(longest).filter(|(_, n)| *n > 0) {
         *w = (n as f32 * LETTER + PADDING).round().clamp(WIDTH.0, WIDTH.1);
     }
-    Ok(vec![Imported { name: None, place: String::new(), body, notes: lost }])
 }
 
 /// Значения листа без оформления: числа без округления, даты в виде `2027-04-10`.
@@ -167,7 +172,7 @@ pub fn records(text: &str, delimiter: char, limit: usize) -> Vec<Vec<String>> {
 }
 
 /// Ввод и формат, которые дают ровно то, что стоит в поле.
-fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
+pub(crate) fn typed(field: &str, decimal_comma: bool) -> (String, Format) {
     let text = || (format::literal(field), Format::General);
     let s = field.trim();
     let bare = s.trim_start_matches(|c: char| !c.is_ascii_digit() && c != '.');

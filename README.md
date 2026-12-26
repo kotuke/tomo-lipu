@@ -30,8 +30,8 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 
 | App | Opens and saves | Opens as a copy | Works with |
 | --- | --- | --- | --- |
-| **Nimi** | `.docx` | `.pages` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Docs |
-| **Leko** | `.xlsx`, `.numbers` | `.csv` | iCloud Drive, WebDAV, Google Sheets |
+| **Nimi** | `.docx` | `.doc`, `.rtf`, `.odt`; `.pages` from iCloud Drive or a server | iCloud Drive, WebDAV, Google Docs |
+| **Leko** | `.xlsx`, `.numbers` | `.csv`, `.xls`, `.ods` | iCloud Drive, WebDAV, Google Sheets |
 | **Pona** | `.md`, `.markdown`, `.mdown`; `.txt`, `.log`, `.json`, `.xml` and other plain text | – | iCloud Drive, WebDAV |
 
 Leko reads and edits Numbers files by itself, Apple's app isn't needed. Every table
@@ -39,9 +39,14 @@ becomes a sheet. Some things can only be changed in Numbers: formulas that use o
 tables or whole columns, the list of sheets, and the size of tables with totals,
 filters or categories. Leko says so instead of saving a damaged file.
 
-Pages files are converted by Pages, so it must be installed. A CSV file can't hold formatting or formulas, so Leko opens it
-as a copy, and File → **Export…** saves a sheet back as `.csv`. `.xls` and `.doc`
-files aren't supported.
+Files from Word and Excel 97–2003, RTF and OpenDocument open without any other
+program. Edits stay in the copy on your Mac, the original file doesn't change, and
+Export… saves the copy as `.docx` or `.xlsx`. From Word 95 and older only the text is
+read. Files with a password aren't supported.
+
+Pages files are converted by Pages, so it must be installed. A CSV file can't hold
+formatting or formulas, so Leko opens it as a copy too, and File → **Export…** saves
+a sheet back as `.csv`.
 
 ## Highlights
 

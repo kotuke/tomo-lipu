@@ -1,3 +1,4 @@
+use rune::TextEdit;
 use super::*;
 use shelf::Body;
 

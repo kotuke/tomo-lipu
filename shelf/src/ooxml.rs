@@ -25,7 +25,7 @@ const MAX_PART: u64 = 128 << 20;
 /// Файлы Word вкладывают таблицы друг в друга, но не настолько: обход дерева рекурсивный.
 const MAX_DEPTH: usize = 200;
 
-fn damaged() -> String {
+pub(crate) fn damaged() -> String {
     tr!("The file is damaged or isn’t in the right format.").to_owned()
 }
 
@@ -300,6 +300,16 @@ impl Package {
     }
 
     /// Правка подписанного файла сделала бы подпись недействительной.
+    /// Закрыт ли файл OpenDocument паролем: оглавление у него открыто, а остальное нет.
+    pub fn is_locked(&mut self) -> bool {
+        self.text("META-INF/manifest.xml").is_ok_and(|m| m.is_some_and(|m| m.contains("encryption-data")))
+    }
+
+    /// Есть ли внутри файл с таким путём.
+    pub fn has(&self, path: &str) -> bool {
+        self.zip.index_for_name(path).is_some()
+    }
+
     pub fn is_signed(&mut self) -> bool {
         self.rels("").is_ok_and(|r| r.iter().any(|r| r.kind.contains("signature")))
     }

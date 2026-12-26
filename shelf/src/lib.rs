@@ -1,6 +1,7 @@
 //! Общий каркас Leko, Nimi и Pona: полка документов с автосохранением и детали окна.
 
 pub mod browser;
+pub mod cfb;
 pub mod commands;
 pub mod dates;
 pub mod diff;

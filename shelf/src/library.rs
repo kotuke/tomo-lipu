@@ -43,6 +43,7 @@ pub struct Kind {
     pub also: &'static [&'static str],
     pub format: &'static str,
     pub copies: &'static [(&'static str, &'static str)],
+    pub old: &'static [(&'static str, &'static str)],
     pub foreign: Option<Foreign>,
     /// Пункт меню, который создаёт такой документ. Пусто, если такие файлы только открываем.
     pub new_doc: &'static str,
@@ -52,7 +53,7 @@ pub struct Kind {
 
 impl Kind {
     fn takes(&self, ext: &str) -> bool {
-        self.is_native(ext) || self.copies.iter().any(|(e, _)| e.eq_ignore_ascii_case(ext))
+        self.is_native(ext) || self.copies.iter().chain(self.old).any(|(e, _)| e.eq_ignore_ascii_case(ext))
     }
 
     /// Файл с таким расширением правится на месте.
@@ -83,6 +84,8 @@ pub trait Body: Default + 'static {
     /// Форматы, где помещается не всё, что умеет документ: расширение и название. Такой файл открывается
     /// копией, а сохранить в него можно через Export.
     const COPIES: &'static [(&'static str, &'static str)] = &[];
+    /// Форматы прежних программ: такой файл открывается копией, а сохранять в него незачем.
+    const OLD: &'static [(&'static str, &'static str)] = &[];
     fn import_copy(_ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
         Self::import(bytes)
     }
@@ -116,6 +119,7 @@ pub trait Body: Default + 'static {
         also: Self::ALSO,
         format: Self::FORMAT,
         copies: Self::COPIES,
+        old: Self::OLD,
         foreign: Self::FOREIGN,
         new_doc: "New Document",
         icon: None,
@@ -139,7 +143,7 @@ pub trait Body: Default + 'static {
     }
     /// Всё, что приложение открывает само.
     fn extensions() -> Vec<&'static str> {
-        let all = |k: &Kind| [k.ext].into_iter().chain(k.also.iter().copied()).chain(k.copies.iter().map(|(ext, _)| *ext)).collect::<Vec<_>>();
+        let all = |k: &Kind| [k.ext].into_iter().chain(k.also.iter().copied()).chain(k.copies.iter().chain(k.old).map(|(ext, _)| *ext)).collect::<Vec<_>>();
         Self::KINDS.iter().flat_map(all).collect()
     }
     /// Формат iWork и расширение, в которое его переводят. Переводят его программы Apple.
@@ -149,7 +153,7 @@ pub trait Body: Default + 'static {
     }
     /// Название формата, если файл с таким расширением открывается копией.
     fn copy_format(ext: &str) -> Option<&'static str> {
-        Self::KINDS.iter().flat_map(|k| k.copies).find(|(e, _)| e.eq_ignore_ascii_case(ext)).map(|(_, name)| *name)
+        Self::KINDS.iter().flat_map(|k| k.copies.iter().chain(k.old)).find(|(e, _)| e.eq_ignore_ascii_case(ext)).map(|(_, name)| *name)
     }
     /// Документы из файла с расширением `ext`.
     fn import_file(ext: &str, bytes: Vec<u8>) -> Result<Vec<Imported<Self>>, String> {
