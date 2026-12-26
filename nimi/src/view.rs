@@ -36,27 +36,17 @@ const COLORS: [(&str, Option<u32>); 6] = [
 
 pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
     // Ключ отличает редакторы друг от друга, когда в одном окне открывают документы разных видов.
-    let w = cx.window_size().0;
-    let sidebar = s.library().sidebar && (!s.has_aside() || w >= 1100.);
-    let room = w - if sidebar { ui::SIDEBAR } else { 0. };
+    let room = ui::editor_width(s, cx);
+    let corner = s.corner();
+    let tools = ui::toolbar_width(s, cx) - if corner.is_some() { 30. } else { 0. };
+    let slim = tools < 470.;
     let main = col()
         .key("text-editor")
-        .child(toolbar(
-            s,
-            cx,
-            room - cx.chrome_insets().trailing
-                - if s.has_aside() {
-                    260.
-                } else if !sidebar {
-                    80.
-                } else {
-                    0.
-                },
-        ))
+        .child(toolbar(s, cx, tools, slim, corner))
         .children(find::bar(s))
         .child(page(s, room))
         .on_key_preview(|s: &mut H, ev, tx| s.desk().preview(ev, tx));
-    ui::frame(s, cx, main, menu(s))
+    ui::frame(s, cx, main, menu(s, slim, cx.window_size().1))
 }
 
 /// Кнопка панели не забирает фокус: выделение в тексте остаётся на месте.
@@ -153,9 +143,8 @@ fn selector<H: Host>(key: &'static str, label: &'static str, value: String, widt
         })
 }
 
-fn toolbar<H: Host>(s: &H, cx: &Cx<H>, room: f32) -> El {
+fn toolbar<H: Host>(s: &H, cx: &Cx<H>, room: f32, slim: bool, corner: Option<El>) -> El {
     let mut bar = ui::toolbar(s, cx);
-    let corner = s.corner();
     let s = s.sight();
     let e = s.edit();
     let (font, size, align) = values(s);
@@ -164,56 +153,68 @@ fn toolbar<H: Host>(s: &H, cx: &Cx<H>, room: f32) -> El {
     let color = face::typing(e).color.map(Color::srgb).unwrap_or(ink());
     let wide = room >= 860.;
     let normal = room >= 615.;
-    let compact = room < 485.;
+    let compact = room < 560.;
     if !compact {
         bar = bar.child(
-            dropdown("menu-style", "Paragraph Style", s.style_name(), open_menu::<H>(Menu::Style))
-                .max_w(112.)
-                .preserve_focus_on_press(true),
+            dropdown("menu-style", "Paragraph Style", s.style_name(), open_menu::<H>(Menu::Style)).max_w(112.).preserve_focus_on_press(true),
         );
     } else {
         bar = bar.child(tool("menu-style", "Paragraph Style", &ic::LETTER_CASE, false, |s: &mut H, _| s.desk().menu = Some(Menu::Style)));
     }
     bar = bar
-        .child(selector::<H>("menu-font", tr!("Font"), font, if wide { 122. } else { 88. }, Menu::Font))
+        .child(selector::<H>(
+            "menu-font",
+            tr!("Font"),
+            font,
+            if wide {
+                122.
+            } else if slim {
+                74.
+            } else {
+                88.
+            },
+            Menu::Font,
+        ))
         .child(selector::<H>("menu-size", tr!("Font Size"), size, 55., Menu::Size))
-        .child(gap());
-    bar = bar.child(tool("bold", "Bold", &ic::BOLD, has(Mark::Bold), |s: &mut H, tx| s.desk().mark(Mark::Bold, tx))).child(tool(
-        "italic",
-        "Italic",
-        &ic::ITALIC,
-        has(Mark::Italic),
-        |s: &mut H, tx| s.desk().mark(Mark::Italic, tx),
-    ));
-    if !compact {
-        bar = bar.child(tool("underline", "Underline", &ic::UNDERLINE, has(Mark::Underline), |s: &mut H, tx| {
-            s.desk().mark(Mark::Underline, tx)
-        }));
-    }
-    if wide {
-        bar = bar
-            .child(tool("strike", "Strikethrough", &ic::STRIKETHROUGH, has(Mark::Strike), |s: &mut H, tx| s.desk().mark(Mark::Strike, tx)));
-    }
-    bar = bar
-        .child(swatch_button("menu-color", "Text Color", &ic::LETTER_A, color, open_menu::<H>(Menu::Color)).preserve_focus_on_press(true))
-        .child(gap());
-    if wide {
-        let actions: [Action<H>; 4] = [
-            |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::Start)),
-            |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::Center)),
-            |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::End)),
-            |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::Justify)),
-        ];
-        for ((a, key, name, icon), f) in ALIGNS.into_iter().zip(actions) {
-            bar = bar.child(tool(key, name, icon, align == Some(a), f));
+        .children((!slim).then(|| gap().key("type-gap")));
+    if !slim {
+        bar = bar.child(tool("bold", "Bold", &ic::BOLD, has(Mark::Bold), |s: &mut H, tx| s.desk().mark(Mark::Bold, tx))).child(tool(
+            "italic",
+            "Italic",
+            &ic::ITALIC,
+            has(Mark::Italic),
+            |s: &mut H, tx| s.desk().mark(Mark::Italic, tx),
+        ));
+        if !compact {
+            bar = bar.child(tool("underline", "Underline", &ic::UNDERLINE, has(Mark::Underline), |s: &mut H, tx| {
+                s.desk().mark(Mark::Underline, tx)
+            }));
         }
-    } else {
-        let icon = ALIGNS.iter().find(|(a, ..)| Some(*a) == align).map_or(&ic::ALIGN_LEFT, |i| i.3);
-        bar = bar.child(tool("menu-align", "Alignment", icon, false, |s: &mut H, _| s.desk().menu = Some(Menu::Align)));
+        if wide {
+            bar = bar
+                .child(tool("strike", "Strikethrough", &ic::STRIKETHROUGH, has(Mark::Strike), |s: &mut H, tx| s.desk().mark(Mark::Strike, tx)));
+        }
+        bar = bar
+            .child(swatch_button("menu-color", "Text Color", &ic::LETTER_A, color, open_menu::<H>(Menu::Color)).preserve_focus_on_press(true))
+            .child(gap().key("color-gap"));
+        if wide {
+            let actions: [Action<H>; 4] = [
+                |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::Start)),
+                |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::Center)),
+                |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::End)),
+                |s, tx| s.desk().change(tx, |e| face::set_align(e, Align::Justify)),
+            ];
+            for ((a, key, name, icon), f) in ALIGNS.into_iter().zip(actions) {
+                bar = bar.child(tool(key, name, icon, align == Some(a), f));
+            }
+        } else {
+            let icon = ALIGNS.iter().find(|(a, ..)| Some(*a) == align).map_or(&ic::ALIGN_LEFT, |i| i.3);
+            bar = bar.child(tool("menu-align", "Alignment", icon, false, |s: &mut H, _| s.desk().menu = Some(Menu::Align)));
+        }
     }
     if normal {
         bar = bar
-            .child(gap())
+            .child(gap().key("list-gap"))
             .child(tool("bullets", "Bulleted List", &ic::LIST, matches!(block, Block::Bullet(_)), |s: &mut H, tx| {
                 s.desk().block(Block::Bullet(0), tx)
             }))
@@ -278,7 +279,7 @@ fn stats(s: Sight) -> El {
     ui::pill([("Words", grouped(words)), ("Characters", grouped(chars)), ("Reading", read)])
 }
 
-fn menu<H: Host>(s: &H) -> Option<El> {
+fn menu<H: Host>(s: &H, slim: bool, height: f32) -> Option<El> {
     let sight = s.sight();
     let theme = H::theme();
     let mut list = col();
@@ -355,8 +356,8 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             let mut scroll = col().w_full().h(280.).scroll(rune::ScrollSpec::default());
             for n in [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 32, 36, 48, 60, 72] {
                 let label = n.to_string();
-                scroll = scroll
-                    .child(choice(&label, label == now).on_press(move |s: &mut H, tx: &mut Tx| s.desk().typeface(None, Some(n * 2), tx)));
+                scroll =
+                    scroll.child(choice(&label, label == now).on_press(move |s: &mut H, tx: &mut Tx| s.desk().typeface(None, Some(n * 2), tx)));
             }
             list = list.child(scroll);
             "menu-size"
@@ -379,7 +380,7 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                     s.desk().change(tx, |e| face::change(e, |f| f.color = c));
                 }));
             }
-            "menu-color"
+            if slim { "menu-more" } else { "menu-color" }
         }
         Menu::Link => {
             return Some(ui::link_popover(
@@ -393,6 +394,24 @@ fn menu<H: Host>(s: &H) -> Option<El> {
             ));
         }
         Menu::More => {
+            if slim {
+                let e = sight.edit();
+                let color = face::typing(e).color.map(Color::srgb).unwrap_or(ink());
+                list = list.child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .gap(4.)
+                        .child(tool("bold", "Bold", &ic::BOLD, e.has_mark(&Mark::Bold), |s: &mut H, tx| s.desk().mark(Mark::Bold, tx)))
+                        .child(tool("italic", "Italic", &ic::ITALIC, e.has_mark(&Mark::Italic), |s: &mut H, tx| {
+                            s.desk().mark(Mark::Italic, tx)
+                        }))
+                        .child(
+                            swatch_button("menu-color", "Text Color", &ic::LETTER_A, color, open_menu::<H>(Menu::Color))
+                                .preserve_focus_on_press(true),
+                        ),
+                );
+            }
             let mut alignment = row().w_full().justify_center().gap(4.);
             let now = values(sight).2;
             for (a, key, label, i) in ALIGNS {
@@ -433,6 +452,7 @@ fn menu<H: Host>(s: &H) -> Option<El> {
                 }
                 list = list.child(ui::menu_item(theme, name, false, None, f));
             }
+            list = list.max_h(height - ui::TITLEBAR - 16.).scroll(rune::ScrollSpec::default());
             "menu-more"
         }
     };
