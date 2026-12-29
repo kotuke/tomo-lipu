@@ -145,6 +145,8 @@ reach across them: `=SUM(Budget!B2:B9)`. Type `=` and click a cell on any sheet 
 put its address in. Rename a sheet, and the formulas follow.
 `⌃Page Up` and `⌃Page Down` move between sheets.
 
+When you insert a row or column in an Excel file, blank cells keep the neighboring
+formatting, including alignment stored in the first style of a Calc workbook.
 Leko reads indexed colors from the workbook palette in Excel files. Older local
 copies linked to files refresh on opening. If an old copy has several pending row
 or column shifts including an insertion, and the affected sheet uses custom indexed
