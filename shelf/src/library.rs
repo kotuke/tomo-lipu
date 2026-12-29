@@ -222,6 +222,8 @@ pub struct Doc<B: Body> {
     pub modified: i64,
     /// Файл Google, с которым документ связан.
     pub link: Option<Link<B::Cloud>>,
+    /// Копия из каталога Google, даже после отключения синхронизации.
+    pub from_catalog: bool,
     /// Файл в iCloud Drive, который документ правит на месте.
     pub file: Option<FileLink>,
     /// Первая отправка: до ответа сервера нельзя ни считать файл своим, ни забывать путь.
@@ -237,7 +239,7 @@ pub struct Doc<B: Body> {
 impl<B: Body> Doc<B> {
     pub fn new(id: impl Into<String>, title: impl Into<String>, modified: i64, body: B) -> Self {
         let seen = body.revision();
-        Self { id: id.into(), title: title.into(), modified, link: None, file: None, upload: None, body, seen, dirty: true, leaving: false }
+        Self { id: id.into(), title: title.into(), modified, link: None, from_catalog: false, file: None, upload: None, body, seen, dirty: true, leaving: false }
     }
 
     fn to_text(&self) -> String {
@@ -245,6 +247,7 @@ impl<B: Body> Doc<B> {
             "version": VERSION,
             "title": self.title.clone(),
             "modified": self.modified,
+            "fromCatalog": self.from_catalog,
             "body": self.body.save(),
         });
         if let (Some(link), Some(fields)) = (&self.link, v.as_object_mut()) {
@@ -282,6 +285,7 @@ impl<B: Body> Doc<B> {
         }
         let mut doc = Self::new(id, v.get("title")?.as_str()?, v.get("modified")?.as_i64()?, body);
         doc.dirty = false;
+        doc.from_catalog = v.get("fromCatalog").and_then(Value::as_bool).unwrap_or(false);
         doc.link = link;
         let seen = doc.seen;
         doc.file = v.get("file").map(|f| FileLink::load(f, seen).ok_or(())).transpose().ok()?;
@@ -312,6 +316,7 @@ pub struct Library<B: Body> {
     /// Никогда не пуст.
     pub docs: Vec<Doc<B>>,
     pub current: usize,
+    pub(crate) more_results: usize,
     pub search: TextEdit,
     pub sidebar: bool,
     hidden_offers: Vec<Offer>,
@@ -418,6 +423,7 @@ impl<B: Body> Library<B> {
         let mut lib = Self {
             docs,
             current: 0,
+            more_results: 0,
             search: TextEdit::default(),
             sidebar: true,
             hidden_offers: Vec::new(),
@@ -474,6 +480,15 @@ impl<B: Body> Library<B> {
         self
     }
 
+    /// Разрешает предложить отдельный вход с доступом к метаданным и к Документам и Таблицам.
+    /// Сам по себе этот вызов не меняет ни режим, ни разрешения текущего входа.
+    pub fn with_drive_catalog(mut self) -> Self {
+        if let Some(g) = &mut self.google {
+            g.allow_catalog = true;
+        }
+        self
+    }
+
     /// Подключает поддельный Google на этом компьютере, для тестов.
     #[doc(hidden)]
     pub fn with_local_google(mut self, app: &'static str, port: u16) -> Self {
@@ -511,6 +526,13 @@ impl<B: Body> Library<B> {
         let mut lib = Self::new(docs);
         let _ = fs::remove_file(folder.join(OLD_DRIVE_FILE));
         lib.drive = fs::read_to_string(folder.join(DRIVE_FILE)).ok().and_then(|t| Drive::from_text(&t));
+        // Файл связи и кэш списка могли сохраниться по разные стороны аварийного выхода.
+        if lib.catalog() {
+            for doc in lib.docs.iter_mut().filter(|d| d.link.is_some() && !d.from_catalog) {
+                doc.from_catalog = true;
+                doc.dirty = true;
+            }
+        }
         let hidden = fs::read_to_string(folder.join(OFFERS_FILE)).unwrap_or_default();
         lib.hidden_offers = [Offer::Google, Offer::Icloud].into_iter().filter(|o| hidden.lines().any(|l| l == o.name())).collect();
         lib.folder = Some(folder);
@@ -664,7 +686,7 @@ impl<B: Body> Library<B> {
 
     /// Записывает название из поля. Без начатого переименования ничего не делает.
     pub fn rename(&mut self, now: i64) {
-        if !std::mem::take(&mut self.renaming) {
+        if !std::mem::take(&mut self.renaming) || !self.can_rename_google(self.current) {
             return;
         }
         let title = self.title.text.trim().to_owned();
@@ -735,6 +757,15 @@ impl<B: Body> Library<B> {
                 d.modified = now;
                 d.dirty = true;
                 changed = true;
+                // При первом изменении файла без права записи оставляем отдельную копию.
+                // Даже если права потом вернутся, эти правки не уйдут в оригинал сами.
+                if d.link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|drive| drive.catalog && !drive.can_edit(&l.file))) {
+                    d.link = None;
+                    self.notice = Some(Notice {
+                        title: tr!("Editing a local copy").into(),
+                        lines: vec![tr!("You can only view this file in Google. Your changes stay on this computer.").into()],
+                    });
+                }
                 if let Some(l) = &mut d.link {
                     l.first_edit.get_or_insert(t);
                     l.last_edit = t;
@@ -771,11 +802,18 @@ impl<B: Body> Library<B> {
         }
         if std::mem::take(&mut self.drive_dirty) {
             let path = folder.join(DRIVE_FILE);
-            // Неудача не страшна: список придёт снова, а вход хранится в «Связке ключей».
-            let _ = match &self.drive {
-                Some(d) => fs::write(path, d.to_text()),
-                None => fs::remove_file(path),
+            // Теперь здесь ещё и режим разрешений: прерывание записи не должно обнулить его.
+            let result = match &self.drive {
+                Some(d) => write_as(folder, DRIVE_FILE, &d.to_text()),
+                None => match fs::remove_file(path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
             };
+            if let Err(e) = result {
+                self.drive_dirty = true;
+                failed = Some(e);
+            }
         }
         for c in [&mut self.icloud, &mut self.server].into_iter().flatten() {
             c.keep();
@@ -823,14 +861,19 @@ fn write_state(folder: &Path, names: &str) -> io::Result<()> {
 }
 
 fn write(folder: &Path, id: &str, text: &str) -> io::Result<()> {
+    write_as(folder, &format!("{id}.json"), text)
+}
+
+fn write_as(folder: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::create_dir_all(folder)?;
-    let temp = folder.join(format!(".{id}.tmp"));
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    let temp = folder.join(format!(".{stem}.tmp"));
     let mut f = fs::File::create(&temp)?;
     f.write_all(text.as_bytes())?;
     // Без этого переименование может попасть на диск раньше содержимого.
     f.sync_all()?;
     drop(f);
-    fs::rename(&temp, folder.join(format!("{id}.json")))
+    fs::rename(&temp, folder.join(name))
 }
 
 #[cfg(test)]

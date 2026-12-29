@@ -228,6 +228,23 @@ The [privacy policy](https://kotuke.ru/tomo-lipu/en/privacy/) says what happens 
 
 Google hasn't verified the apps yet, so only accounts on the test user list can sign in.
 
+### Optional catalog for apps using `shelf`
+
+Nimi and Leko keep using the picker. A host that edits both formats can opt into a
+separate **Connect Catalog…** choice with `with_google(…).with_drive_catalog()`.
+The user must explicitly approve a new desktop sign-in, without the picker:
+`drive.metadata.readonly` (restricted), `documents` and `spreadsheets` (sensitive).
+Configure and verify these permissions with Google before distribution. The picker
+continues to request only `drive.file`; sign out to return to it.
+
+The catalog lists Google Docs and Sheets in **My Drive** and **Shared with me**,
+not every shared drive or binary office file. Search matches names, including files
+in collapsed folders. The initial scan reads metadata, not document content. While
+the app is running, Refresh and periodic checks use the Drive change log. A restart
+loads the cached tree and starts a new scan. The list and opened files are stored
+locally; tokens stay in the system credential store. Rename files in Google Drive.
+Editing a view-only file makes a local copy and never writes to the original.
+
 ## Build
 
 You need Rust and Xcode 27 or later.

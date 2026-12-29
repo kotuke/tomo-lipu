@@ -1,8 +1,7 @@
 //! Вход в Google через браузер. Как приходит ответ, описано в `browser`.
 //!
-//! Просим доступ только к тем файлам, которые человек выбрал в окне Google или создал из приложения.
-//! Остального Диска, даже названий файлов, приложение не видит. Окно выбора открывается той же
-//! страницей входа: <https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker>.
+//! Выбор файлов и каталог — два отдельных запроса. Совмещать их Google запрещает:
+//! <https://developers.google.com/workspace/drive/picker/guides/desktop-mobile-picker>.
 
 use rune::credentials::Credentials;
 use rune::rune_json::{self, Value};
@@ -13,6 +12,17 @@ use crate::tr;
 
 /// Вместе с окном выбора Google не даёт просить ничего другого.
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+
+const CATALOG: &str = concat!(
+    "https://www.googleapis.com/auth/drive.metadata.readonly ",
+    "https://www.googleapis.com/auth/documents ",
+    "https://www.googleapis.com/auth/spreadsheets",
+);
+
+fn granted(scope: &str, catalog: bool) -> bool {
+    let required = if catalog { CATALOG } else { SCOPE };
+    required.split_whitespace().all(|need| scope.split_whitespace().any(|s| s == need))
+}
 
 /// Приложение, зарегистрированное пользователем в Google Cloud.
 #[derive(Clone, PartialEq, Eq)]
@@ -49,12 +59,25 @@ impl Keys {
     }
 
     pub(super) fn read(&self) -> Option<String> {
+        self.for_login(None)
+    }
+
+    // Список и системный ключ записываются не одной транзакцией. Если копия google.state
+    // устарела, нельзя синхронизироваться с другим аккаунтом или подменять режим доступа.
+    pub(super) fn for_login(&self, expected: Option<&str>) -> Option<String> {
         let found = self.store.read(&self.service).ok()??;
+        if found.account() != "google" && expected.is_some_and(|label| !found.account().eq_ignore_ascii_case(label)) {
+            return None;
+        }
         String::from_utf8(found.secret().to_vec()).ok()
     }
 
+    pub(super) fn save(&self, label: &str, refresh: &str) -> Result<(), String> {
+        self.store.write(&self.service, label, refresh.as_bytes()).map_err(|e| tr!("Can’t save the sign-in to the Keychain: {}", e))
+    }
+
     pub(super) fn write(&self, refresh: &str) -> Result<(), String> {
-        self.store.write(&self.service, "google", refresh.as_bytes()).map_err(|e| e.to_string())
+        self.save("google", refresh)
     }
 
     pub(super) fn delete(&self) {
@@ -66,7 +89,7 @@ impl Keys {
 pub(super) struct Ask {
     pub hosts: Hosts,
     pub client: Client,
-    pub keys: Keys,
+    pub catalog: bool,
     pub app: &'static str,
     /// Подключённый аккаунт, если он уже есть. Файлы из другого не подошли бы к документам на полке.
     pub account: String,
@@ -81,9 +104,16 @@ pub(super) struct Pick {
     pub files: Vec<String>,
 }
 
+/// Ключ меняет только окно, принявшее ответ. Отменённая попытка не перезапишет новый вход.
+pub(crate) struct Grant {
+    pub refresh: String,
+    pub account: String,
+    pub files: Vec<String>,
+}
+
 /// Открывает страницу входа через `browse` и ждёт ответа. Отдаёт выбранные файлы.
 /// `None`, если вход отменили из приложения.
-pub(super) fn sign_in(ask: &Ask, stop: &Stop, browse: impl FnOnce(String)) -> Option<Result<Vec<String>, String>> {
+pub(super) fn sign_in(ask: &Ask, stop: &Stop, browse: impl FnOnce(String)) -> Option<Result<Grant, String>> {
     let door = match Loopback::open() {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
@@ -91,7 +121,13 @@ pub(super) fn sign_in(ask: &Ask, stop: &Stop, browse: impl FnOnce(String)) -> Op
     let back = format!("http://127.0.0.1:{}", door.port);
     browse(address(ask, &back, &door));
     let answer = door.wait(stop, ask.app, "Google")?;
-    Some(answer.and_then(|q| exchange(ask, &back, &door.verifier, &q.get("code").unwrap_or_default()).map(|()| picked(&q))))
+    Some(answer.and_then(|q| {
+        let mut grant = exchange(ask, &back, &door.verifier, &q.get("code").unwrap_or_default())?;
+        if ask.pick.is_some() && !ask.catalog {
+            grant.files = picked(&q);
+        }
+        Ok(grant)
+    }))
 }
 
 /// Файлы, выбранные в окне Google.
@@ -106,7 +142,7 @@ fn address(ask: &Ask, back: &str, door: &Loopback) -> String {
         ("client_id", ask.client.id.as_str()),
         ("redirect_uri", back),
         ("response_type", "code"),
-        ("scope", SCOPE),
+        ("scope", if ask.catalog { CATALOG } else { SCOPE }),
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
         ("state", &door.state),
@@ -116,7 +152,7 @@ fn address(ask: &Ask, back: &str, door: &Loopback) -> String {
     if !ask.account.is_empty() {
         query.push(("login_hint", &ask.account));
     }
-    if let Some(p) = &ask.pick {
+    if let Some(p) = ask.pick.as_ref().filter(|_| !ask.catalog) {
         query.extend([("trigger_onepick", "true"), ("allow_multiple", "true"), ("mimetypes", &p.mime)]);
         if !files.is_empty() {
             query.push(("file_ids", &files));
@@ -126,7 +162,7 @@ fn address(ask: &Ask, back: &str, door: &Loopback) -> String {
     format!("{}?{}", ask.hosts.consent, query.join("&"))
 }
 
-fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<(), String> {
+fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<Grant, String> {
     let form = [
         ("client_id", ask.client.id.as_str()),
         ("client_secret", ask.client.secret.as_str()),
@@ -135,27 +171,31 @@ fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<(), Str
         ("grant_type", "authorization_code"),
         ("redirect_uri", back),
     ];
-    let (_, answer) = finish(agent().post(&ask.hosts.token).send_form(form)).map_err(|e| match e {
+    let (status, answer) = finish(agent().post(&ask.hosts.token).send_form(form)).map_err(|e| match e {
         ApiError::Offline => tr!("Can’t reach Google.").to_owned(),
         _ => tr!("Google didn’t finish the sign-in.").to_owned(),
     })?;
     let text = |key: &str| answer.get(key).and_then(Value::as_str);
-    // Человек мог снять галочку с доступом, а без него вход бесполезен.
-    if text("scope").is_some_and(|s| !s.split(' ').any(|s| s == SCOPE)) {
-        return Err(tr!("Access to files wasn’t allowed.").into());
+    let failed = || tr!("Google didn’t finish the sign-in.").to_owned();
+    if status != 200 {
+        return Err(failed());
     }
-    if !ask.account.is_empty()
-        && let Some(other) = text("access_token").and_then(|t| account(ask, t)).filter(|a| !a.eq_ignore_ascii_case(&ask.account))
-    {
+    if !granted(text("scope").unwrap_or_default(), ask.catalog) {
+        return Err(if ask.catalog {
+            tr!("Allow all three permissions to connect the catalog, or choose individual files instead.").into()
+        } else {
+            tr!("Access to files wasn’t allowed.").into()
+        });
+    }
+    let other = text("access_token").and_then(|t| account(ask, t)).filter(|a| !a.is_empty()).ok_or_else(failed)?;
+    if !ask.account.is_empty() && !other.eq_ignore_ascii_case(&ask.account) {
         return Err(tr!("You signed in as {}, but {} is connected to {}. To change the account, sign out of Google first.", other, ask.app, ask.account));
     }
-    match text("refresh_token") {
-        Some(refresh) => ask.keys.write(refresh).map_err(|e| tr!("Can’t save the sign-in to the Keychain: {}", e)),
-        None => Err(text("error_description").unwrap_or(tr!("Google didn’t finish the sign-in.")).to_owned()),
-    }
+    let refresh = text("refresh_token").filter(|s| !s.is_empty()).ok_or_else(failed)?;
+    Ok(Grant { refresh: refresh.into(), account: other, files: Vec::new() })
 }
 
-/// Чей это вход. `None`, если узнать не вышло: из-за этого вход не отменяем.
+/// Подсказка login_hint не гарантирует выбор прежнего аккаунта.
 fn account(ask: &Ask, token: &str) -> Option<String> {
     let url = format!("{}/drive/v3/about?fields=user", ask.hosts.drive);
     let (status, answer) = finish(agent().get(url).header("Authorization", format!("Bearer {token}")).call()).ok()?;
@@ -168,6 +208,17 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn a_stale_cache_cannot_select_another_mode_or_account() {
+        let keys = Keys::new(Credentials::memory(), "Test");
+        keys.write("legacy").unwrap();
+        assert!(keys.for_login(Some("picker:alex@example.com")).is_some());
+        keys.save("catalog:alex@example.com", "new").unwrap();
+        assert!(keys.for_login(Some("picker:alex@example.com")).is_none());
+        assert!(keys.for_login(Some("catalog:sam@example.com")).is_none());
+        assert!(keys.for_login(Some("catalog:Alex@example.com")).is_some());
+    }
 
     #[test]
     fn only_a_desktop_client_is_accepted() {
@@ -187,7 +238,7 @@ mod tests {
         let mut ask = Ask {
             hosts: Hosts::local(google.port),
             client: Client { id: "id".into(), secret: "secret".into() },
-            keys: keys.clone(),
+            catalog: false,
             app: "Test",
             account: String::new(),
             pick: Some(Pick { mime: "application/vnd.google-apps.document".into(), files: Vec::new() }),
@@ -204,6 +255,12 @@ mod tests {
             });
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let sign_in = |ask: &Ask, stop: &Stop, browse: fn(String)| {
+            super::sign_in(ask, stop, browse).map(|result| result.and_then(|grant| {
+                keys.write(&grant.refresh)?;
+                Ok(grant.files)
+            }))
+        };
         assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(vec!["brief".into()])), "таблиц в окне документов нет");
         assert_eq!(keys.read().as_deref(), Some("refresh"));
         ask.pick.as_mut().unwrap().files = vec!["other".into()];
@@ -218,6 +275,19 @@ mod tests {
         assert!(sign_in(&ask, &stop, browse).unwrap().is_ok());
         google.lock(|g| g.withheld = true);
         assert_eq!(sign_in(&ask, &stop, browse), Some(Err(tr!("Access to files wasn’t allowed.").into())));
+        ask.catalog = true;
+        keys.write("previous").unwrap();
+        assert!(sign_in(&ask, &stop, browse).unwrap().is_err());
+        assert_eq!(keys.read().as_deref(), Some("previous"));
+        google.lock(|g| g.withheld = false);
+        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())));
+        assert_eq!(keys.read().as_deref(), Some("refresh"));
+        for permission in CATALOG.split_whitespace() {
+            assert!(!granted(&CATALOG.replace(permission, ""), true));
+        }
+        assert!(!granted("", true));
+        assert!(!granted(SCOPE, true));
+        assert!(!granted(CATALOG, false));
         ask.client.secret = "wrong".into();
         assert!(matches!(sign_in(&ask, &stop, browse), Some(Err(_))));
         stop.store(true, Ordering::Relaxed);

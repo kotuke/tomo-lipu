@@ -182,6 +182,7 @@ pub enum Trouble {
 }
 
 pub struct Link<C> {
+    pub(crate) account: String,
     pub file: String,
     pub tab: String,
     /// Название документа в Google, каким его видели в последний раз.
@@ -214,6 +215,7 @@ pub struct Link<C> {
 impl<C> Link<C> {
     pub(crate) fn new(file: String, tab: String, name: String, sole: bool, base: C) -> Self {
         Self {
+            account: String::new(),
             file,
             tab,
             name,
@@ -240,6 +242,7 @@ impl<C> Link<C> {
         C: Cloud<B>,
     {
         json!({
+            "account": self.account.clone(),
             "file": self.file.clone(),
             "tab": self.tab.clone(),
             "name": self.name.clone(),
@@ -254,7 +257,9 @@ impl<C> Link<C> {
     {
         let text = |key: &str| Some(v.get(key)?.as_str()?.to_owned());
         let base = C::load(v.get("base")?)?;
-        Some(Self::new(text("file")?, text("tab")?, text("name")?, v.get("sole")?.as_bool()?, base))
+        let mut link = Self::new(text("file")?, text("tab")?, text("name")?, v.get("sole")?.as_bool()?, base);
+        link.account = text("account").unwrap_or_default();
+        Some(link)
     }
 
     pub(crate) fn pause(&self, t: f64) -> f64 {
@@ -287,10 +292,10 @@ pub struct Status {
 }
 
 pub(crate) enum Job<C> {
-    SignedIn,
+    SaveLogin { grant: auth::Grant, catalog: bool },
     SignOut,
     /// Файлы этих типов, см. [`Body::mimes`].
-    List(Vec<(&'static str, usize)>),
+    List { mimes: Vec<(&'static str, usize)>, catalog: bool, account: String },
     Open { file: String },
     Create { doc: String, title: String, kind: usize },
     Pull { doc: String, file: String, tab: String, have: C },
@@ -300,8 +305,10 @@ pub(crate) enum Job<C> {
 
 pub(crate) enum Event<C> {
     Browse(String),
+    Authorized(auth::Grant),
     /// Вход удался. Здесь же файлы, которые человек выбрал.
-    SignedIn(Vec<String>),
+    SignedIn(Vec<String>, String),
+    SignedOut,
     SignInFailed(String),
     Listed(Result<Listing, ApiError>),
     Opened { file: String, found: Result<Opened<C>, ApiError> },
@@ -315,6 +322,8 @@ pub(crate) enum Event<C> {
 /// Зачем нужен вход.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Wish {
+    /// Подключить дерево файлов без окна выбора.
+    Catalog,
     /// Выбрать файлы.
     Pick,
     /// Выбрать заново этот файл: Google больше не даёт его открыть.
@@ -323,6 +332,16 @@ pub(crate) enum Wish {
     Upload(String),
     /// Прежний вход больше не действует.
     SignIn,
+}
+
+enum Login {
+    Browse(String),
+    Done(Result<auth::Grant, String>),
+}
+
+struct Attempt {
+    stop: Arc<AtomicBool>,
+    replies: Receiver<Login>,
 }
 
 /// Вход и фоновый поток. Поток запускается, когда впервые понадобится.
@@ -337,7 +356,11 @@ pub(crate) struct Google<C> {
     /// Сколько ответов ещё придёт.
     pending: usize,
     /// Флаг, который прерывает начатый вход.
-    signing: Option<Arc<AtomicBool>>,
+    signing: Option<Attempt>,
+    pub signing_out: bool,
+    pub committing: bool,
+    pub allow_catalog: bool,
+    pub verified: bool,
     /// Ради чего сейчас входят.
     pub wish: Option<Wish>,
 }
@@ -407,6 +430,10 @@ impl<C> Google<C> {
             events,
             pending: 0,
             signing: None,
+            signing_out: false,
+            committing: false,
+            allow_catalog: false,
+            verified: false,
             wish: None,
         }
     }
@@ -421,11 +448,23 @@ impl<C> Google<C> {
     }
 
     pub fn next_event(&mut self) -> Option<Event<C>> {
-        let e = self.events.try_recv().ok()?;
-        if !matches!(e, Event::Browse(_) | Event::SignedIn(_) | Event::SignInFailed(_)) {
+        if let Ok(e) = self.events.try_recv() {
             self.pending = self.pending.saturating_sub(1);
+            return Some(e);
         }
-        Some(e)
+        // При смене разрешений прежние задания должны закончиться со старым ключом.
+        if self.pending > 0 {
+            return None;
+        }
+        match self.signing.as_ref()?.replies.try_recv().ok()? {
+            Login::Browse(url) => Some(Event::Browse(url)),
+            Login::Done(Err(why)) => Some(Event::SignInFailed(why)),
+            Login::Done(Ok(grant)) => Some(Event::Authorized(grant)),
+        }
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.pending > 0
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -444,43 +483,41 @@ impl<C> Google<C> {
 impl<C: Send + 'static> Google<C> {
     /// Показывает страницу входа в браузере, а если нужно, и окно выбора файлов. Прежняя
     /// незаконченная попытка отменяется.
-    pub fn sign_in(&mut self, wish: Wish, account: &str, mimes: &[(&'static str, usize)]) {
+    pub fn sign_in(&mut self, wish: Wish, account: &str, catalog: bool, mimes: &[(&'static str, usize)]) {
         let Some(client) = self.client.clone() else { return };
         let stop = Arc::new(AtomicBool::new(false));
-        if let Some(old) = self.signing.replace(stop.clone()) {
-            old.store(true, Ordering::Relaxed);
-        }
+        self.cancel_sign_in();
+        let (to, replies) = channel();
+        self.signing = Some(Attempt { stop: stop.clone(), replies });
         let mime = mimes.iter().map(|(m, _)| *m).collect::<Vec<_>>().join(",");
         let ask = Ask {
             hosts: self.hosts.clone(),
             client,
-            keys: self.keys.clone(),
+            catalog,
             app: self.app,
             account: account.to_owned(),
             pick: match &wish {
                 Wish::Pick => Some(Pick { mime, files: Vec::new() }),
                 Wish::Again(file) => Some(Pick { mime, files: vec![file.clone()] }),
-                Wish::Upload(_) | Wish::SignIn => None,
+                Wish::Upload(_) | Wish::SignIn | Wish::Catalog => None,
             },
         };
         self.wish = Some(wish);
-        let to = self.sender.clone();
         std::thread::spawn(move || {
-            let browse = to.clone();
-            let done = auth::sign_in(&ask, &stop, move |url| {
-                tell(&browse, Event::Browse(url));
+            let done = auth::sign_in(&ask, &stop, |url| {
+                let _ = to.send(Login::Browse(url));
+                wake();
             });
-            match done {
-                Some(Ok(files)) => tell(&to, Event::SignedIn(files)),
-                Some(Err(why)) => tell(&to, Event::SignInFailed(why)),
-                None => false,
-            };
+            if let Some(result) = done {
+                let _ = to.send(Login::Done(result));
+                wake();
+            }
         });
     }
 
     pub fn cancel_sign_in(&mut self) {
         if let Some(stop) = self.signing.take() {
-            stop.store(true, Ordering::Relaxed);
+            stop.stop.store(true, Ordering::Relaxed);
         }
         self.wish = None;
     }
@@ -498,34 +535,46 @@ impl<C: Send + 'static> Google<C> {
             let to = self.sender.clone();
             std::thread::spawn(move || {
                 // Поток заканчивается вместе с полкой: у канала не остаётся отправителя.
+                let mut catalog = drive::Catalog::default();
                 while let Ok(job) = work.recv() {
-                    if let Some(e) = run::<B, C>(&mut api, job)
-                        && !tell(&to, e)
-                    {
+                    if !tell(&to, run::<B, C>(&mut api, &mut catalog, job)) {
                         break;
                     }
                 }
             });
             jobs
         });
-        let answers = !matches!(job, Job::SignedIn | Job::SignOut);
-        if jobs.send(job).is_ok() && answers {
+        if jobs.send(job).is_ok() {
             self.pending += 1;
         }
     }
 }
 
-fn run<B, C: Cloud<B>>(api: &mut Api, job: Job<C>) -> Option<Event<C>> {
-    Some(match job {
-        Job::SignedIn => {
-            api.forget_access();
-            return None;
-        }
+fn run<B, C: Cloud<B>>(api: &mut Api, index: &mut drive::Catalog, job: Job<C>) -> Event<C> {
+    match job {
+        Job::SaveLogin { grant, catalog } => match api.accept(catalog, &grant) {
+            Ok(()) => {
+                *index = drive::Catalog::default();
+                Event::SignedIn(grant.files, grant.account)
+            }
+            Err(why) => Event::SignInFailed(why),
+        },
         Job::SignOut => {
+            *index = drive::Catalog::default();
             api.sign_out();
-            return None;
+            Event::SignedOut
         }
-        Job::List(mimes) => Event::Listed(drive::list(api, &mimes)),
+        Job::List { mimes, catalog, account } => {
+            api.select(catalog, &account);
+            let result = if catalog { index.list(api, &mimes) } else { drive::list(api, &mimes) };
+            Event::Listed(result.and_then(|listing| {
+                if !account.is_empty() && !listing.account.eq_ignore_ascii_case(&account) {
+                    *index = drive::Catalog::default();
+                    return Err(ApiError::SignIn);
+                }
+                Ok(listing)
+            }))
+        }
         Job::Open { file } => {
             let found = C::open(api, &file);
             Event::Opened { file, found }
@@ -545,7 +594,7 @@ fn run<B, C: Cloud<B>>(api: &mut Api, job: Job<C>) -> Option<Event<C>> {
             let done = api.patch(&url, &json!({ "name": title.clone() })).map(|_| ());
             Event::Renamed { doc, title, done }
         }
-    })
+    }
 }
 
 #[cfg(test)]

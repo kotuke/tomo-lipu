@@ -1,6 +1,6 @@
 //! Папки и документы для дерева в боковой панели: файлов iCloud Drive или Google Диска.
 //!
-//! У Google здесь только то, что человек сам открыл приложению: о папках оно ничего не знает.
+//! У Google это либо плоский список выбранных файлов, либо дерево из метаданных Диска (`catalog`).
 //!
 //! Список приходит целиком и хранится рядом с документами: дерево видно сразу после запуска и без сети.
 
@@ -9,6 +9,9 @@ use std::collections::{BTreeSet, HashMap};
 use rune::rune_json::{self, Value, json};
 
 use super::net::{Api, ApiError, escape};
+
+mod catalog;
+pub(super) use catalog::Catalog;
 
 /// Верхний уровень.
 pub const ROOT: &str = "";
@@ -30,16 +33,18 @@ pub struct Item {
     pub folder: bool,
     /// Вид документа, если место его называет. У файла на диске вид виден по расширению.
     pub kind: Option<usize>,
+    /// Ограничения Google известны только при доступе к метаданным Диска.
+    can_edit: bool,
 }
 
 impl Item {
     pub(crate) fn new(id: String, name: String, parent: String, folder: bool) -> Self {
-        Self { id, name, parent, folder, kind: None }
+        Self { id, name, parent, folder, kind: None, can_edit: true }
     }
 }
 
 pub(crate) struct Listing {
-    account: String,
+    pub(crate) account: String,
     items: Vec<Item>,
 }
 
@@ -49,17 +54,18 @@ impl Listing {
     }
 }
 
+fn ask(api: &Api, url: &str) -> Result<Value, ApiError> {
+    api.get(url).map_err(|e| match e {
+        ApiError::Denied(why) if why.contains("insufficient authentication scopes") => ApiError::SignIn,
+        e => e,
+    })
+}
+
 /// `mimes` это типы файлов, которые умеет приложение, и номера их видов.
 pub(super) fn list(api: &Api, mimes: &[(&'static str, usize)]) -> Result<Listing, ApiError> {
-    let ask = |url: &str| {
-        api.get(url).map_err(|e| match e {
-            ApiError::Denied(why) if why.contains("insufficient authentication scopes") => ApiError::SignIn,
-            e => e,
-        })
-    };
     let drive = format!("{}/drive/v3", api.hosts.drive);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-    let about = ask(&format!("{drive}/about?fields=user"))?;
+    let about = ask(api, &format!("{drive}/about?fields=user"))?;
     let account = about.get("user").map(|u| text(u, "emailAddress")).unwrap_or_default();
     let types: Vec<_> = mimes.iter().map(|(m, _)| format!("mimeType = '{m}'")).collect();
     let query = escape(&format!("trashed = false and ({})", types.join(" or ")));
@@ -67,7 +73,7 @@ pub(super) fn list(api: &Api, mimes: &[(&'static str, usize)]) -> Result<Listing
     let mut items = Vec::new();
     let mut page = String::new();
     loop {
-        let found = ask(&format!("{drive}/files?pageSize=1000&q={query}&fields={fields}{page}"))?;
+        let found = ask(api, &format!("{drive}/files?pageSize=1000&q={query}&fields={fields}{page}"))?;
         for f in found.get("files").and_then(Value::as_array).into_iter().flatten() {
             let mime = text(f, "mimeType");
             let kind = mimes.iter().find(|(m, _)| *m == mime).map(|(_, kind)| *kind);
@@ -83,6 +89,7 @@ pub(super) fn list(api: &Api, mimes: &[(&'static str, usize)]) -> Result<Listing
 /// Подключённый Диск. Пока его нет, приложение предлагает подключить Google.
 #[derive(Default)]
 pub struct Drive {
+    pub(crate) catalog: bool,
     pub account: String,
     items: Vec<Item>,
     /// Номер в `items` по идентификатору.
@@ -108,9 +115,21 @@ impl Drive {
         self.items = l.items;
         self.loaded = true;
         self.arrange();
+        self.localize();
         // Папка могла исчезнуть, а помнить о ней вечно незачем.
         let known = &self.places;
         self.open.retain(|id| known.contains_key(id));
+    }
+
+    /// Язык мог поменяться после чтения каталога. Реальные папки не переводим.
+    pub(crate) fn localize(&mut self) {
+        if self.catalog {
+            for (id, name) in catalog::sections() {
+                if let Some(i) = self.places.get(id) {
+                    self.items[*i].name = name.into();
+                }
+            }
+        }
     }
 
     pub(crate) fn await_files(&mut self, files: Vec<String>) {
@@ -143,7 +162,11 @@ impl Drive {
             let home = self.folder_of(i).map_or(ROOT.to_owned(), |p| self.items[p].id.clone());
             self.kids.entry(home).or_default().push(i);
         }
-        for list in self.kids.values_mut() {
+        for (parent, list) in &mut self.kids {
+            // «Мой диск» идёт первым на любом языке.
+            if self.catalog && parent == ROOT {
+                continue;
+            }
             list.sort_by_cached_key(|i| {
                 let f = &self.items[*i];
                 (!f.folder, f.name.to_lowercase(), f.id.clone())
@@ -162,7 +185,8 @@ impl Drive {
     /// Папки над файлом, начиная с ближайшей.
     fn above(&self, id: &str) -> impl Iterator<Item = &Item> {
         let first = self.places.get(id).and_then(|i| self.folder_of(*i));
-        std::iter::successors(first, |i| self.folder_of(*i)).take(DEEPEST).map(|i| &self.items[i])
+        let depth = DEEPEST + usize::from(self.catalog);
+        std::iter::successors(first, |i| self.folder_of(*i)).take(depth).map(|i| &self.items[i])
     }
 
     pub fn kids(&self, folder: &str) -> impl Iterator<Item = &Item> {
@@ -171,6 +195,14 @@ impl Drive {
 
     pub fn has(&self, id: &str) -> bool {
         self.places.contains_key(id)
+    }
+
+    pub(crate) fn item(&self, id: &str) -> Option<&Item> {
+        self.places.get(id).map(|i| &self.items[*i])
+    }
+
+    pub(crate) fn can_edit(&self, id: &str) -> bool {
+        self.item(id).is_none_or(|item| item.can_edit)
     }
 
     /// Документы, в названии которых есть `lower`.
@@ -210,10 +242,13 @@ impl Drive {
     }
 
     pub(crate) fn to_text(&self) -> String {
-        let item = |f: &Item| json!([f.id.clone(), f.name.clone(), f.parent.clone(), f.folder, f.kind.map(|k| k as i64)]);
+        let item = |f: &Item| {
+            json!([f.id.clone(), f.name.clone(), f.parent.clone(), f.folder, f.kind.map(|k| k as i64), f.can_edit])
+        };
         let open = self.open.iter().map(|id| id.clone().into()).collect();
         json!({
             "version": VERSION,
+            "catalog": self.catalog,
             "account": self.account.clone(),
             "loaded": self.loaded,
             "whole": self.whole,
@@ -239,9 +274,11 @@ impl Drive {
                 folder: v.get(3)?.as_bool()?,
                 // Прежние версии вид не записывали. Он придёт со следующим списком.
                 kind: v.get(4).and_then(Value::as_u64).map(|k| k as usize),
+                can_edit: v.get(5).and_then(Value::as_bool).unwrap_or(true),
             })
         };
         let mut drive = Self {
+            catalog: v.get("catalog").and_then(Value::as_bool).unwrap_or(false),
             account: v.get("account")?.as_str()?.to_owned(),
             loaded: v.get("loaded")?.as_bool()?,
             whole: v.get("whole").and_then(Value::as_bool).unwrap_or(false),
@@ -250,16 +287,20 @@ impl Drive {
             ..Default::default()
         };
         drive.arrange();
+        drive.localize();
         Some(drive)
     }
 }
 
 #[cfg(test)]
+mod catalog_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
-    const DOC: &[(&str, usize)] = &[("application/vnd.google-apps.document", 2)];
-    const BOTH: &[(&str, usize)] = &[DOC[0], ("application/vnd.google-apps.spreadsheet", 5)];
+    pub(super) const DOC: &[(&str, usize)] = &[("application/vnd.google-apps.document", 2)];
+    pub(super) const BOTH: &[(&str, usize)] = &[DOC[0], ("application/vnd.google-apps.spreadsheet", 5)];
 
     pub(crate) fn listing(items: &[(&str, &str, bool)]) -> Listing {
         let item = |(id, parent, folder): &(&str, &str, bool)| {

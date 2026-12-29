@@ -73,10 +73,14 @@ impl<B: Body> Library<B> {
         // Окно, закрытое другими, может проспать сигнал фонового потока, а вход всегда идёт в браузере
         // поверх окна. Поэтому пока ждём ответ, заглядываем сами.
         let mut next = if g.is_waiting() { t + 1.0 } else { f64::INFINITY };
+        if g.signing_out || g.committing || g.is_signing() && g.is_draining() {
+            self.google = Some(g);
+            return (changed, next);
+        }
         if let Some(d) = self.drive.as_mut().filter(|d| !d.busy) {
             if t >= d.next {
                 d.busy = true;
-                g.send::<B>(Job::List(B::mimes()));
+                g.send::<B>(Job::List { mimes: B::mimes(), catalog: d.catalog, account: d.account.clone() });
             } else {
                 next = next.min(d.next);
             }
@@ -94,6 +98,10 @@ impl<B: Body> Library<B> {
         let current = i == self.current;
         let d = &mut self.docs[i];
         let Some(l) = &mut d.link else { return NEVER };
+        if !l.account.is_empty() && self.drive.as_ref().is_none_or(|drive| !drive.account.eq_ignore_ascii_case(&l.account)) {
+            l.trouble = Some(Trouble::SignIn);
+            return NEVER;
+        }
         if l.busy || l.held.is_some() || l.trouble == Some(Trouble::SignIn) {
             return NEVER;
         }
@@ -102,7 +110,9 @@ impl<B: Body> Library<B> {
             return t + 1.0;
         }
         let quiet = (l.last_edit + IDLE).min(l.first_edit.unwrap_or(l.last_edit) + LONGEST);
-        let ours = l.clean != Some(d.seen) && l.refused != Some(d.seen);
+        let catalog = self.drive.as_ref().filter(|drive| drive.catalog);
+        let writable = catalog.is_none_or(|drive| g.verified && drive.has(&l.file) && drive.can_edit(&l.file));
+        let ours = l.clean != Some(d.seen) && l.refused != Some(d.seen) && writable;
         let looked = l.pulled.is_some_and(|p| t - p <= FRESH);
         // Сразу после запуска ещё не знаем, остались ли правки с прошлого раза: сверяемся без сети.
         if ours && (l.clean.is_none() && l.pulled.is_none() || looked && t >= quiet) {
@@ -161,34 +171,60 @@ impl<B: Body> Library<B> {
 
     fn on_event(&mut self, g: &mut Google<Cl<B>>, e: Event<Cl<B>>, t: f64, now: i64, browse: Browse) {
         let cant_connect = tr!("Can’t connect to Google");
+        if g.signing_out && !matches!(e, Event::SignedOut) {
+            return;
+        }
         match e {
+            Event::SignedOut => g.signing_out = false,
             Event::Browse(url) => {
                 if let Err(e) = browse(&url) {
                     g.cancel_sign_in();
                     self.notice = notice(cant_connect, tr!("The browser didn’t open: {}", e));
                 }
             }
+            Event::Authorized(grant) => {
+                let catalog = g.wish == Some(Wish::Catalog) || self.catalog();
+                g.signed();
+                g.committing = true;
+                g.send::<B>(Job::SaveLogin { grant, catalog });
+            }
             Event::SignInFailed(why) => {
+                g.committing = false;
                 g.signed();
                 g.wish = None;
                 self.notice = notice(cant_connect, why);
             }
-            Event::SignedIn(files) => {
+            Event::SignedIn(files, account) => {
                 g.signed();
-                g.send::<B>(Job::SignedIn);
-                for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
+                g.verified = false;
+                g.committing = false;
+                let catalog = g.wish == Some(Wish::Catalog) || self.catalog();
+                let reconnect = self.drive.is_none();
+                for doc in &mut self.docs {
+                    let Some(l) = &mut doc.link else { continue };
+                    // После смены аккаунта прежние правки остаются отдельной местной копией.
+                    if (!l.account.is_empty() && !l.account.eq_ignore_ascii_case(&account)) || (reconnect && l.account.is_empty()) {
+                        doc.link = None;
+                        doc.dirty = true;
+                        continue;
+                    }
+                    l.account.clone_from(&account);
+                    doc.from_catalog |= catalog;
+                    doc.dirty = true;
+                    l.pulled = None;
                     if l.trouble.is_some() || l.refused.is_some() {
                         // Доступ мог вернуться без новой локальной правки. Перед повторной
                         // отправкой сверяемся с облаком: за время входа файл мог измениться.
                         l.trouble = None;
                         l.refused = None;
                         l.refusals = 0;
-                        l.pulled = None;
                         l.fails = 0;
                         l.next = t;
                     }
                 }
                 let d = self.drive.get_or_insert_with(Drive::default);
+                d.catalog = catalog;
+                d.account = account;
                 d.trouble = None;
                 d.next = t;
                 d.await_files(files.clone());
@@ -206,7 +242,24 @@ impl<B: Body> Library<B> {
                 d.busy = false;
                 match got {
                     Ok(l) => {
+                        g.verified = true;
                         d.fill(l);
+                        if d.catalog {
+                            // Заголовки уже открытых файлов участвуют в поиске наравне с новыми.
+                            // При переименовании не скачиваем документы ради одного названия.
+                            for doc in &mut self.docs {
+                                let Some(link) = &mut doc.link else { continue };
+                                let Some(item) = d.item(&link.file) else { continue };
+                                if link.sole && doc.title == link.name && link.name != item.name {
+                                    doc.title.clone_from(&item.name);
+                                    link.name.clone_from(&item.name);
+                                    doc.dirty = true;
+                                }
+                                if !d.can_edit(&link.file) {
+                                    link.pulled = None;
+                                }
+                            }
+                        }
                         d.trouble = None;
                         d.next = t + if d.is_short() { SOON } else { EVERY };
                         self.keep_drive();
@@ -343,7 +396,7 @@ impl<B: Body> Library<B> {
             d.dirty = true;
             self.due.get_or_insert(t);
         }
-        if d.title != l.name && l.sole {
+        if d.title != l.name && l.sole && !self.drive.as_ref().is_some_and(|drive| drive.catalog) {
             l.busy = true;
             g.send::<B>(Job::Rename { doc: d.id.clone(), file: l.file.clone(), title: d.title.clone() });
         }
@@ -393,11 +446,16 @@ impl<B: Body> Library<B> {
                 let Some(tab) = o.tabs.into_iter().next() else { return };
                 let mut link = Link::new(file, tab.id, o.title, true, tab.state);
                 link.active = t;
+                if let Some(d) = &mut self.drive {
+                    if d.catalog {
+                        d.await_files(vec![link.file.clone()]);
+                    }
+                    d.next = t;
+                    link.account.clone_from(&d.account);
+                    self.docs[i].from_catalog |= d.catalog;
+                }
                 self.docs[i].link = Some(link);
                 self.keep_soon(i, t);
-                if let Some(d) = &mut self.drive {
-                    d.next = t;
-                }
             }
             Err(ApiError::SignIn) => {
                 self.asking = Some(Wish::Upload(doc.to_owned()));
@@ -434,6 +492,10 @@ impl<B: Body> Library<B> {
             self.insert(name.clone(), tab.state.body(), now);
             let d = &mut self.docs[0];
             let mut link = Link::new(file.clone(), tab.id, name, sole, tab.state);
+            if let Some(drive) = &self.drive {
+                link.account.clone_from(&drive.account);
+                d.from_catalog = drive.catalog;
+            }
             link.clean = Some(d.seen);
             d.link = Some(link);
         }
@@ -454,9 +516,27 @@ impl<B: Body> Library<B> {
         self.drive.as_ref()
     }
 
+    pub(crate) fn catalog(&self) -> bool {
+        self.drive.as_ref().is_some_and(|d| d.catalog)
+    }
+
+    pub(crate) fn offer_catalog(&self) -> bool {
+        !self.catalog() && self.google.as_ref().is_some_and(|g| g.allow_catalog && g.has_client())
+    }
+
+    pub(crate) fn can_rename_google(&self, i: usize) -> bool {
+        !self.catalog() || self.docs[i].link.is_none()
+    }
+
+    pub(crate) fn google_read_only(&self, i: usize) -> bool {
+        self.docs[i].link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|d| {
+            d.catalog && (!d.can_edit(&l.file) || d.loaded && !d.has(&l.file))
+        }))
+    }
+
     /// Предлагать ли подключить Google. Пока вход открыт в браузере, об этом говорит строка внизу.
     pub(crate) fn can_connect(&self) -> bool {
-        self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing())
+        self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing() && !g.committing && !g.signing_out)
     }
 
     fn keep_drive(&mut self) {
@@ -520,8 +600,13 @@ impl<B: Body> Library<B> {
     /// покажет `asking`, а продолжит [`Self::proceed`].
     pub(crate) fn wish(&mut self, wish: Wish) {
         let Some(mut g) = self.google.take() else { return };
+        if g.signing_out || g.committing || wish == Wish::Catalog && !g.allow_catalog {
+            self.google = Some(g);
+            return;
+        }
         if g.has_client() {
             match wish {
+                Wish::Pick if self.catalog() => self.refresh_drive(),
                 // Возможно, вход уже есть. Если нет, о нём спросит `created`.
                 Wish::Upload(id) => self.create(&mut g, &id),
                 Wish::Pick if self.is_connected() => self.sign_in(&mut g, Wish::Pick),
@@ -543,18 +628,34 @@ impl<B: Body> Library<B> {
     }
 
     fn sign_in(&self, g: &mut Google<Cl<B>>, wish: Wish) {
-        g.sign_in(wish, self.drive.as_ref().map_or("", |d| &d.account), &B::mimes());
+        let catalog = wish == Wish::Catalog || self.catalog();
+        g.sign_in(wish, self.drive.as_ref().map_or("", |d| &d.account), catalog, &B::mimes());
     }
 
     pub(crate) fn sign_out(&mut self) {
         let Some(g) = &mut self.google else { return };
+        if g.signing_out { return; }
         g.cancel_sign_in();
+        g.signing_out = true;
+        g.committing = false;
+        g.verified = false;
         g.send::<B>(Job::SignOut);
-        self.drive = None;
-        self.keep_drive();
-        for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
+        self.opening.clear();
+        self.creating.clear();
+        self.arrived.clear();
+        self.asking = None;
+        for doc in &mut self.docs {
+            let Some(l) = doc.link.as_mut() else { continue };
+            if let Some(drive) = &self.drive {
+                l.account.clone_from(&drive.account);
+                doc.from_catalog |= drive.catalog;
+                doc.dirty = true;
+            }
+            l.busy = false;
             l.trouble = Some(Trouble::SignIn);
         }
+        self.drive = None;
+        self.keep_drive();
     }
 
     /// Документ остаётся на этом компьютере, файл в Google, iCloud или на сервере больше не меняется.
@@ -604,7 +705,7 @@ impl<B: Body> Library<B> {
     pub(crate) fn is_unsent(&self) -> bool {
         self.is_file_unsent() || (0..self.docs.len()).any(|i| {
             let l = self.docs[i].link.as_ref();
-            self.is_ahead(i) && l.is_some_and(|l| l.trouble.is_none() && l.fails == 0 && l.held.is_none())
+            self.is_ahead(i) && !self.google_read_only(i) && l.is_some_and(|l| l.trouble.is_none() && l.fails == 0 && l.held.is_none())
         })
     }
 
@@ -644,6 +745,7 @@ impl<B: Body> Library<B> {
             Some(Trouble::Missing) => act(tr!("Not found in Google"), true),
             Some(Trouble::Denied(_)) => act(tr!("Google denied access"), true),
             Some(Trouble::Refused(_)) => act(tr!("Changes weren’t accepted"), true),
+            None if self.google_read_only(self.current) => calm(tr!("Google: read only").into()),
             None if ahead => calm(tr!("Saving to Google…").into()),
             None => calm(tr!("Saved in {}", d.product().unwrap_or(Cl::<B>::PRODUCT))),
         }
@@ -654,6 +756,7 @@ impl<B: Body> Library<B> {
             return g.cancel_sign_in();
         }
         let i = self.current;
+        let catalog = self.catalog();
         let Some(l) = &mut self.docs[i].link else { return self.file_status_press() };
         if l.held.is_some() {
             l.asking = true;
@@ -662,6 +765,7 @@ impl<B: Body> Library<B> {
         let said = |e: ApiError| explain::<B, Cl<B>>(&e);
         let (title, line) = match l.trouble.clone() {
             Some(Trouble::SignIn) => return self.wish(Wish::SignIn),
+            Some(Trouble::Missing) if catalog => (tr!("Not found in Google"), said(ApiError::Missing)),
             Some(Trouble::Missing) => {
                 let file = l.file.clone();
                 return self.wish(Wish::Again(file));
@@ -773,6 +877,7 @@ pub(crate) mod tests {
     fn linked(dir: &Temp, file: &str, text: &str) -> Library<Note> {
         server(|s| s.files.insert(file.into(), ("Plan".into(), text.into())));
         let mut lib = dir.open();
+        lib.drive = Some(Drive::default());
         lib.docs.clear();
         lib.docs.push(Doc::new("other", "Other", 0, Note("local".into())));
         lib.current = 0;
@@ -865,7 +970,7 @@ pub(crate) mod tests {
         run(&mut lib, &mut t, |l| says(l, "Google denied access"));
         assert_eq!(text(file), "one");
         let mut g = lib.google.take().unwrap();
-        lib.on_event(&mut g, Event::SignedIn(Vec::new()), t, 0, &mut |_| Ok(()));
+        lib.on_event(&mut g, Event::SignedIn(Vec::new(), "alex@example.com".into()), t, 0, &mut |_| Ok(()));
         lib.google = Some(g);
         run(&mut lib, &mut t, |l| says(l, "Saved"));
         assert_eq!(text(file), "one two");
@@ -927,6 +1032,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn switching_accounts_keeps_unsent_changes_on_this_computer() {
+        let dir = Temp::new("different-account");
+        let file = "formerly-shared";
+        let mut lib = linked(&dir, file, "one");
+        let mut g = lib.google.take().unwrap();
+        g.wish = Some(Wish::Catalog);
+        lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
+        lib.google = Some(g);
+        lib.doc_mut().0.push_str(" pending");
+        lib.sign_out();
+        lib.save_now(1);
+        drop(lib);
+        let mut lib = dir.open();
+        lib.current = lib.docs.iter().position(|d| d.link.is_some()).unwrap();
+        connect(&mut lib);
+        let mut g = lib.google.take().unwrap();
+        lib.on_event(&mut g, Event::SignedIn(vec![], "sam@example.com".into()), 2.0, 0, &mut |_| Ok(()));
+        assert!(lib.doc().link.is_none() && lib.doc().from_catalog);
+        assert_eq!(lib.doc().0, "one pending");
+        assert_eq!(text(file), "one");
+    }
+
+    #[test]
+    fn the_catalog_tracks_names_and_never_renames_originals() {
+        let dir = Temp::new("catalog-rename");
+        let mut lib = linked(&dir, "catalog-rename", "one");
+        let mut g = lib.google.take().unwrap();
+        g.wish = Some(Wish::Catalog);
+        lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
+        let list = Event::Listed(Ok(listing(&[("catalog-rename", "", false)])));
+        lib.on_event(&mut g, list, 0.0, 0, &mut |_| Ok(()));
+        assert_eq!(lib.doc().title, "CATALOG-RENAME");
+        lib.renaming = true;
+        lib.title.replace_text("Local");
+        lib.rename(1);
+        assert_eq!(lib.doc().title, "CATALOG-RENAME");
+        lib.save_now(1);
+        let mut lib = dir.open();
+        assert!(lib.catalog());
+        connect(&mut lib);
+        lib.wish(Wish::Pick);
+        assert!(lib.asking.is_none() && !lib.google.as_ref().unwrap().is_signing());
+    }
+
+    #[test]
     fn a_build_without_google_says_so() {
         let dir = Temp::new("sync-none");
         let mut lib = dir.open();
@@ -944,7 +1094,7 @@ pub(crate) mod tests {
         lib.save_now(1);
         server(|s| s.files.insert("tree-b".into(), ("Second".into(), "two".into())));
         let mut g = lib.google.take().unwrap();
-        lib.on_event(&mut g, Event::SignedIn(Vec::new()), 0.0, 0, &mut |_| Ok(()));
+        lib.on_event(&mut g, Event::SignedIn(Vec::new(), "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
         let list = listing(&[("tree-a", "", false), ("tree-b", "", false)]);
         lib.on_event(&mut g, Event::Listed(Ok(list)), 0.0, 0, &mut |_| Ok(()));
         lib.google = Some(g);
@@ -962,7 +1112,8 @@ pub(crate) mod tests {
         assert_eq!(dir.open().drive().unwrap().account, "alex@example.com");
         lib.sign_out();
         lib.save_now(3);
-        assert!(lib.can_connect() && dir.open().drive().is_none());
+        run(&mut lib, &mut t, |l| l.can_connect());
+        assert!(dir.open().drive().is_none());
     }
 
     #[test]
@@ -990,7 +1141,7 @@ pub(crate) mod tests {
         server(|s| s.files.insert("picked-b".into(), ("Second".into(), "two".into())));
         let mut g = lib.google.take().unwrap();
         g.wish = Some(Wish::Pick);
-        lib.on_event(&mut g, Event::SignedIn(vec!["picked-b".into(), "picked-c".into()]), 0.0, 0, &mut |_| Ok(()));
+        lib.on_event(&mut g, Event::SignedIn(vec!["picked-b".into(), "picked-c".into()], "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
         assert_eq!(lib.opening, ["picked-b"]);
         assert!(lib.is_wanted("picked-b"));
         let list = |ids: &[(&str, &str, bool)]| Event::Listed(Ok(listing(ids)));
@@ -1000,12 +1151,13 @@ pub(crate) mod tests {
         assert_eq!(lib.drive.as_ref().unwrap().next, 4.0 + EVERY);
         // Повторный выбор возвращает доступ к документу, который уже на полке: открывать его незачем.
         g.wish = Some(Wish::Again("picked-a".into()));
-        lib.on_event(&mut g, Event::SignedIn(vec!["picked-a".into()]), 5.0, 0, &mut |_| Ok(()));
+        lib.on_event(&mut g, Event::SignedIn(vec!["picked-a".into()], "alex@example.com".into()), 5.0, 0, &mut |_| Ok(()));
         assert_eq!(lib.opening, ["picked-b"]);
         lib.google = Some(g);
         lib.wish(Wish::Pick);
         assert!(lib.asking.is_none() && lib.google.as_ref().unwrap().is_signing(), "вход уже есть, объяснять нечего");
         lib.sign_out();
+        run(&mut lib, &mut 5.0, |l| l.can_connect());
         lib.wish(Wish::Pick);
         assert_eq!(lib.asking, Some(Wish::Pick));
     }

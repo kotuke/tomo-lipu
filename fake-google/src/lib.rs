@@ -4,6 +4,7 @@
 //! документация ничего не обещает (стиль слитых абзацев), нарочно отвечает по-разному.
 
 pub mod docs;
+pub mod drive;
 pub mod sheets;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +74,7 @@ pub(crate) fn apply(to: &mut BTreeMap<String, Value>, from: &Value, mask: &[&str
 pub struct Google {
     pub sheets: BTreeMap<String, sheets::Book>,
     pub docs: BTreeMap<String, docs::File>,
+    pub drive: drive::Drive,
     /// Ответ на все запросы вместо настоящего: сбой, запрет, перегрузка.
     pub fail: Option<Refusal>,
     /// Сколько запросов каждого вида пришло.
@@ -98,6 +100,7 @@ impl Google {
     /// Несколько файлов для боковой панели.
     pub fn fill_drive(&mut self) {
         self.fill_with_samples();
+        self.drive.samples();
         for (id, name) in [
             ("night", "Library Night"),
             ("schedule", "Volunteer Schedule"),
@@ -132,6 +135,9 @@ impl Google {
         const PAGE: usize = 3;
         self.count("list");
         let q = parse_query(query);
+        if q.contains_key("corpora") {
+            return self.catalog(&q);
+        }
         let get = |key: &str| q.get(key).map_or("", String::as_str);
         if get("fields") != "nextPageToken,files(id,name,mimeType)" {
             return bad("Invalid field selection");
@@ -169,10 +175,19 @@ impl Google {
         if get("code_challenge_method") != "S256" || get("prompt") != "consent" {
             return bad("invalid_request");
         }
-        if get("scope") != "https://www.googleapis.com/auth/drive.file" {
-            return bad("invalid_scope");
+        let scope = get("scope");
+        let catalog = scope != "https://www.googleapis.com/auth/drive.file";
+        if catalog {
+            let allowed = ["drive.metadata.readonly", "documents", "spreadsheets"];
+            if q.contains_key("trigger_onepick") || scope.split_whitespace().count() != 3
+                || !allowed.iter().all(|name| scope.split_whitespace().any(|s| s == format!("https://www.googleapis.com/auth/{name}"))) {
+                return bad("invalid_scope");
+            }
+            if !self.withheld {
+                self.picked = None;
+            }
         }
-        self.scope = if self.withheld { String::new() } else { get("scope") };
+        self.scope = if self.withheld { scope.split_once(' ').map_or("", |(_, rest)| rest).into() } else { scope };
         self.challenges.push(get("code_challenge"));
         let mut back = format!("{}/?state={}&code=the%2Fcode", get("redirect_uri"), get("state"));
         if get("trigger_onepick") == "true" {
@@ -220,6 +235,9 @@ impl Google {
         }
         let missing = || (404, "Requested entity was not found.".to_owned());
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+        if method == "GET" && parts == ["drive", "v3", "files", "root"] && query == "fields=id" {
+            return Ok(json!({ "id": drive::ROOT }));
+        }
         // Файл, который приложению не открывали, для него всё равно что не существует.
         if let ["drive", "v3", "files", id] | ["v4", "spreadsheets", id] | ["v1", "documents", id] = parts[..]
             && !self.is_allowed(id.split(':').next().unwrap_or(id))
@@ -231,6 +249,8 @@ impl Google {
                 Ok(json!({ "user": { "emailAddress": "alex@example.com" } }))
             }
             ("GET", ["drive", "v3", "files"]) => self.list(query),
+            ("GET", ["drive", "v3", "changes", "startPageToken"]) => self.start_page_token(query),
+            ("GET", ["drive", "v3", "changes"]) => self.changes(query),
             ("GET", ["drive", "v3", "files", id]) if self.docs.contains_key(*id) || self.sheets.contains_key(*id) => {
                 Ok(json!({ "mimeType": self.mime(id) }))
             }

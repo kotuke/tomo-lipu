@@ -283,6 +283,13 @@ pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
                     }
                 }),
         )
+    } else if !lib.can_rename_google(lib.current) {
+        let title = text(lib.doc().title.clone()).font(font(14.0, 600.0)).min_w(0.0).truncate();
+        let mut line = row().key("title").px(7.0).gap(8.0).shrink().items_center().help(tr!("Rename this file in Google Drive."));
+        if lib.google_read_only(lib.current) {
+            line = line.child(text(tr!("Google: read only")).font(font(12.0, 500.0)).color(muted()));
+        }
+        line.child(title)
     } else {
         row()
             .key("title")
@@ -339,7 +346,11 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
                 .label(tr!("Search"))
                 .placeholder(tr!("Search"), muted())
                 .caret(theme.accent, theme.accent.alpha(0.25))
-                .on_edit(|s: &mut S| &mut s.library_mut().search),
+                .on_edit(|s: &mut S| {
+                    let lib = s.library_mut();
+                    lib.more_results = 0;
+                    &mut lib.search
+                }),
         );
     let connected = lib.drive().is_some() || lib.icloud_tree().is_some() || lib.server_tree().is_some();
     let list = if connected && lib.search.text.trim().is_empty() { tree(s) } else { found_list(s, now) };
@@ -486,11 +497,17 @@ fn found_list<S: Shell>(s: &S, now: i64) -> El {
         list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), marked, now));
     }
     let q = lib.search.text.trim().to_lowercase();
+    let mut more = false;
     for source in sources.into_iter().flatten() {
-        for f in source.drive.found(&q).filter(|f| !source.shelved.contains_key(f.id.as_str())).take(SHOWN) {
+        let mut hits = source.drive.found(&q).filter(|f| !source.shelved.contains_key(f.id.as_str()));
+        for f in hits.by_ref().take(SHOWN + lib.more_results) {
             none = false;
             list = list.child(remote_item(&source, f));
         }
+        more |= hits.next().is_some();
+    }
+    if more {
+        list = list.child(small_button::<S>("more-results", tr!("Show More"), |s, _| s.library_mut().more_results += SHOWN));
     }
     if none {
         let none = tr!("No {}s found", S::NOUN.to_lowercase());
@@ -564,11 +581,16 @@ fn tree<S: Shell>(s: &S) -> El {
     if let Some(source) = google(s) {
         rows.push(section(source.name));
         roots(s, &source, source.drive.trouble.is_some(), &mut rows);
-        // В списке только выбранные файлы, поэтому путь к остальным должен быть на виду.
-        let pick = tree_row("pick-google".into(), tr!("Choose Files…"), 0, None, &ic::PLUS, muted(), false)
-            .help(tr!("Choose files in Google Drive"))
-            .role("button");
-        rows.push(pick.on_press(S::pick_google));
+        if !source.drive.catalog {
+            let pick = tree_row("pick-google".into(), tr!("Choose Files…"), 0, None, &ic::PLUS, muted(), false)
+                .help(tr!("Choose files in Google Drive"))
+                .role("button");
+            rows.push(pick.on_press(S::pick_google));
+        }
+        if lib.offer_catalog() {
+            let connect = tree_row("connect-catalog".into(), tr!("Connect Catalog…"), 0, None, &ic::FOLDER, muted(), false);
+            rows.push(connect.role("button").on_press(S::connect_catalog));
+        }
     }
     col().key("tree").role("tree").label(tr!("Documents")).w_full().gap(2.0).px(8.0).pb(8.0).children(rows)
 }
@@ -1076,8 +1098,21 @@ fn google_dialog<S: Shell>(s: &S) -> Option<El> {
     let (app, noun) = (S::title(), S::NOUN.to_lowercase());
     let title_of = |id: &str| lib.position(id).map_or("", |i| &lib.docs[i].title);
     let access = tr!("{} can open, change and rename only the files you choose and the ones it creates. It can’t see the rest of your Drive.", app);
-    let copies = S::google_copies().to_owned();
-    let (title, lines) = match lib.asking.as_ref()? {
+    let wish = lib.asking.as_ref()?;
+    let catalog = lib.catalog() || *wish == Wish::Catalog;
+    let (access, copies) = if catalog {
+        (
+            tr!("Google will let {} see the names and metadata of all files in your Drive and read and edit all your Google Docs and Sheets.", app),
+            S::catalog_copies().to_owned(),
+        )
+    } else {
+        (access, S::google_copies().to_owned())
+    };
+    let (title, lines) = match wish {
+        Wish::Catalog => (
+            tr!("Connect Google Drive Catalog").to_owned(),
+            vec![access, copies, tr!("Sign out of Google to return to choosing individual files.").to_owned()],
+        ),
         Wish::Pick => (
             tr!("Connect Google Drive").to_owned(),
             vec![tr!("Your browser will open. Sign in to Google, allow access and choose the {}s to edit here.", noun), access, copies],
@@ -1102,11 +1137,17 @@ fn google_dialog<S: Shell>(s: &S) -> Option<El> {
             )
         }
     };
+    let mut extra = col().w_full().gap(8.0).child(privacy_link::<S>());
+    if *wish == Wish::Pick && lib.offer_catalog() {
+        extra = extra.child(small_button::<S>("catalog-instead", tr!("Connect Catalog…"), S::connect_catalog));
+    } else if *wish == Wish::Catalog && lib.drive().is_none() {
+        extra = extra.child(small_button::<S>("picker-instead", tr!("Choose Files…"), S::pick_google));
+    }
     Some(dialog_with(
         "google-dialog",
         title,
         lines,
-        Some(privacy_link::<S>()),
+        Some(extra),
         |s: &mut S| s.library_mut().asking = None,
         vec![
             dialog_button::<S>("cancel-google", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().asking = None),
@@ -1217,7 +1258,7 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
         });
         let row = settings_row(Some(&ic::GOOGLE), tr!("Google Drive"), about);
         // Дальше Google спросит о своём в отдельном окошке, поэтому это закрывается.
-        let first = if again { tr!("Sign In") } else if lib.drive().is_some() { tr!("Choose Files…") } else { tr!("Connect") };
+        let first = if again { tr!("Sign In") } else if lib.catalog() { tr!("Refresh") } else if lib.drive().is_some() { tr!("Choose Files…") } else { tr!("Connect") };
         let row = row.child(small_button::<S>("settings-google", first, |s, tx| {
             s.library_mut().settings = false;
             if s.library().drive().is_some_and(|d| d.trouble == Some(ApiError::SignIn)) { s.sign_in_google(tx) } else { s.pick_google(tx) }
