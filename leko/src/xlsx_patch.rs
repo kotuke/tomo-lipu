@@ -1055,9 +1055,8 @@ fn cells(
                     retag(tag, &[("s", Some(&id))]) + &xml[c.inner.start..f.range.start] + &source + after
                 }
             }
-        } else if style == 0 {
-            continue;
         } else {
+            // У новой пустой ячейки изменилось оформление. Даже s="0" может отличаться от отсутствия ячейки.
             cell_xml(p, style, "", "")
         };
         if node.is_none() {

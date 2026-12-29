@@ -43,6 +43,8 @@ struct Shift<'a> {
     op: Op,
     /// Ссылка без имени листа относится к нему же.
     here: bool,
+    /// В книгах Calc даже первый xf может задавать выравнивание, рамки или шрифт.
+    styled_zero: bool,
 }
 
 impl Shift<'_> {
@@ -204,7 +206,10 @@ impl Shift<'_> {
     /// Новые строки и столбцы: пустые ячейки с рамками и шрифтом соседа `like`.
     fn blanks(&self, root: &Node, rows: &[Row], like: usize, e: &mut Splices) -> Result<(), String> {
         let Op { axis, at, count, .. } = self.op;
-        let blank = |p: Pos, c: &Node| c.attr("s").filter(|s| *s != "0").map_or(String::new(), |s| format!(r#"<c r="{}" s="{s}"/>"#, cell_name(p)));
+        let blank = |p: Pos, c: &Node| {
+            let style = c.attr("s").filter(|s| *s != "0" || self.styled_zero);
+            style.map_or(String::new(), |s| format!(r#"<c r="{}" s="{s}"/>"#, cell_name(p)))
+        };
         if axis == Axis::Cols {
             for r in rows {
                 let line = r.number.saturating_sub(1);
@@ -330,7 +335,8 @@ fn neighbour(now: &Page, was: &Page, op: Op, old_palette: bool) -> usize {
 fn one(file: &mut Opened, was: &Page, op: Op, like: usize) -> Result<Changes, String> {
     let at = file.sheets(&mut Losses::default()).into_iter().find(|s| s.id == was.id).ok_or_else(unknown)?;
     let name = at.name.to_lowercase();
-    let shift = |here: bool| Shift { sheet: &name, op, here };
+    let styled_zero = file.cx.styles.cells.first().is_some_and(|(style, _)| *style != Style::default());
+    let shift = |here: bool| Shift { sheet: &name, op, here, styled_zero };
     let mut changes = Changes::new();
     let rels = file.pkg.rels(&at.path)?;
     let own = |kind: &str| rels.iter().filter(|r| r.kind == kind && !r.external).map(|r| r.target.clone()).collect::<Vec<_>>();

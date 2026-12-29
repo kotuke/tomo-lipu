@@ -182,6 +182,54 @@ fn values_and_styles_are_read() {
     );
 }
 
+fn zero_style_book(styles: &'static str) -> File {
+    File {
+        styles,
+        ..File::sheet(r#"<sheetData><row r="2"><c r="B2" s="0"><v>7</v></c></row></sheetData>"#)
+    }
+}
+
+#[test]
+fn inserted_blanks_keep_the_workbooks_zero_style_after_restart() {
+    use crate::lines::Axis;
+    use shelf::Body;
+
+    let file = zero_style_book(r#"<cellXfs><xf><alignment vertical="bottom"/></xf></cellXfs>"#);
+    for (axis, index, blank, value) in [(Axis::Rows, 2, "B3", "B2"), (Axis::Cols, 1, "B2", "C2")] {
+        let mut book = file.open().remove(0).body;
+        book.sheet.insert(axis, index, 1, Some(Sheet::like(index))).unwrap();
+        // Локальная правка могла остаться неотправленной после отказа прежней версии.
+        let pending = Book::load(&book.save()).unwrap();
+        let edited = patch(&pending, file.bytes(), "").unwrap();
+        let back = read(edited).unwrap().remove(0).body;
+        assert_eq!(back.sheet.input(at(value)), "7");
+        assert_eq!(back.sheet.input(at(blank)), "");
+        assert_eq!(back.sheet.style(at(blank)).valign, Some(VAlign::Bottom));
+        assert!(is_same(&pending, &back));
+    }
+}
+
+#[test]
+fn an_unstyled_zero_does_not_fill_inserted_rows_with_empty_cells() {
+    let file = zero_style_book("<cellXfs><xf/></cellXfs>");
+    let mut book = file.open().remove(0).body;
+    book.sheet.insert(crate::lines::Axis::Rows, 2, 2, Some(1)).unwrap();
+    let edited = patch(&book, file.bytes(), "").unwrap();
+    let xml = Package::open(edited).unwrap().text("xl/worksheets/s1.xml").unwrap().unwrap();
+    assert_eq!(xml.matches("<c ").count(), 1, "{xml}");
+}
+
+#[test]
+fn formatting_an_empty_cell_can_reuse_style_zero() {
+    let file = zero_style_book(r#"<cellXfs><xf><alignment vertical="top"/></xf></cellXfs>"#);
+    let mut book = file.open().remove(0).body;
+    book.sheet.restyle(Range::new(at("C4"), at("C4")), |s| s.valign = Some(VAlign::Top));
+    let edited = patch(&book, file.bytes(), "").unwrap();
+    let back = read(edited).unwrap().remove(0).body;
+    assert_eq!(back.sheet.style(at("C4")).valign, Some(VAlign::Top));
+    assert!(is_same(&book, &back));
+}
+
 fn indexed_book() -> File {
     File {
         styles: concat!(
