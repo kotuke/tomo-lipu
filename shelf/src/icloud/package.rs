@@ -163,7 +163,7 @@ pub(super) fn read(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn replace(_: &Path, _: &Path, _: &[u8], _: &[u8], _: bool) -> Result<Stamp, Fail> {
+pub(super) fn replace(_: &Path, _: &Home, _: &[u8], _: &[u8], _: bool) -> Result<Stamp, Fail> {
     Err(Fail::Refused(tr!("This computer can’t safely replace a Numbers package. Export a copy instead.").into()))
 }
 

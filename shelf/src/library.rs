@@ -5,9 +5,10 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::rune_json::{self, Value, json};
@@ -17,6 +18,7 @@ use crate::find::Find;
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
 use crate::icloud::{FileLink, Icloud, Joining, Putting, Upload, extension};
 use crate::ooxml::Losses;
+use crate::storage::{Home, LibraryStorage, optional};
 use crate::tr;
 use crate::updates::{Feed, Updates};
 
@@ -72,6 +74,11 @@ pub trait Body: Default + 'static {
 
     /// Меняется вместе с тем, что попадёт в файл.
     fn revision(&self) -> u64;
+    /// Прежде чем записать документ, сохраняет данные, на которые он ссылается.
+    /// При ошибке документ не сериализуем, предыдущая версия остаётся на диске.
+    fn prepare_save(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn save(&self) -> Value;
     /// `None`, если данные повреждены: такой файл остаётся на диске нетронутым.
     fn load(v: &Value) -> Option<Self>;
@@ -323,11 +330,12 @@ impl<B: Body> Doc<B> {
         v.to_string()
     }
 
-    pub(crate) fn store(&mut self, folder: &Path) -> io::Result<()> {
+    pub(crate) fn store(&mut self, folder: &Home) -> io::Result<()> {
         if self.leaving {
             return Err(io::ErrorKind::NotFound.into());
         }
-        write(folder, &self.id, &self.to_text())?;
+        self.body.prepare_save()?;
+        folder.write(&format!("{}.json", self.id), &self.to_text())?;
         self.dirty = false;
         if matches!(self.hold, Some(Hold::Committing)) {
             self.hold = None;
@@ -406,7 +414,8 @@ pub struct Library<B: Body> {
     /// Над окном держат файл, который можно открыть.
     pub dropping: bool,
     /// `None` в тестах и снимках: тогда на диск ничего не пишется.
-    pub(crate) folder: Option<PathBuf>,
+    pub(crate) folder: Option<Home>,
+    pub(crate) connections: crate::icloud::Connections,
     /// `None` там же, где нет папки: без неё негде хранить и связь с Google.
     pub(crate) google: Option<Google<B::Cloud>>,
     pub(crate) icloud: Option<Icloud>,
@@ -506,6 +515,7 @@ impl<B: Body> Library<B> {
             settings: false,
             dropping: false,
             folder: None,
+            connections: Default::default(),
             google: None,
             icloud: None,
             server: None,
@@ -531,13 +541,13 @@ impl<B: Body> Library<B> {
 
     /// Включает обновление самого приложения.
     pub fn with_updates(mut self, app: &'static str) -> Self {
-        self.updates = self.folder.clone().map(|f| Updates::new(app, f));
+        self.updates = self.folder.clone().map(|f| Updates::new(app, f.path));
         self
     }
 
     /// То же, но выпуски лежат на своём сервере.
     pub fn with_feed(mut self, app: &'static str, feed: Feed) -> Self {
-        self.updates = self.folder.clone().map(|f| Updates::from_feed(app, f, feed));
+        self.updates = self.folder.clone().map(|f| Updates::from_feed(app, f.path, feed));
         self
     }
 
@@ -589,10 +599,46 @@ impl<B: Body> Library<B> {
         if unreadable > 0 {
             problem = Some(if unreadable == 1 { tr!("Can’t read 1 file").into() } else { tr!("Can’t read {} files", unreadable) });
         }
+        let _ = fs::remove_file(folder.join(OLD_DRIVE_FILE));
+        let drive = fs::read_to_string(folder.join(DRIVE_FILE)).ok().and_then(|t| Drive::from_text(&t));
+        Self::from_folder(Home::plain(folder), docs, drive, problem)
+    }
+
+    /// Открывает полку с хранилищем приложения. До возврата проверяет и те подключения,
+    /// которые окно включит позже. При ошибке не создаёт файлы и не переключается на обычную запись.
+    pub fn open_with_storage(
+        folder: PathBuf, samples: impl FnOnce() -> Vec<Doc<B>>, storage: Arc<dyn LibraryStorage>,
+    ) -> io::Result<Self> {
+        let folder = std::path::absolute(folder)?;
+        let drive = optional(storage.as_ref(), &folder.join(DRIVE_FILE), Drive::from_text)?;
+        let connections = crate::icloud::Connections::read(storage.as_ref(), &folder)?;
+        let mut docs = Vec::new();
+        match fs::read_dir(&folder) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension() != Some(OsStr::new("json")) {
+                        continue;
+                    }
+                    let bytes = storage.read(&path)?;
+                    let id = path.file_stem().and_then(OsStr::to_str).ok_or(io::ErrorKind::InvalidData)?;
+                    let text = std::str::from_utf8(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+                    docs.push(Doc::from_text(id, text).ok_or(io::ErrorKind::InvalidData)?);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => docs = samples(),
+            Err(e) => return Err(e),
+        }
+        let home = Home { path: folder, storage: Some(storage) };
+        let mut lib = Self::from_folder(home, docs, drive, None);
+        lib.connections = connections;
+        Ok(lib)
+    }
+
+    fn from_folder(folder: Home, mut docs: Vec<Doc<B>>, drive: Option<Drive>, problem: Option<String>) -> Self {
         docs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
         let mut lib = Self::new(docs);
-        let _ = fs::remove_file(folder.join(OLD_DRIVE_FILE));
-        lib.drive = fs::read_to_string(folder.join(DRIVE_FILE)).ok().and_then(|t| Drive::from_text(&t));
+        lib.drive = drive;
         // Файл связи и кэш списка могли сохраниться по разные стороны аварийного выхода.
         if lib.catalog() {
             for doc in lib.docs.iter_mut().filter(|d| d.link.is_some() && !d.from_catalog) {
@@ -949,7 +995,7 @@ impl<B: Body> Library<B> {
             let path = folder.join(DRIVE_FILE);
             // Теперь здесь ещё и режим разрешений: прерывание записи не должно обнулить его.
             let result = match &self.drive {
-                Some(d) => write_as(folder, DRIVE_FILE, &d.to_text()),
+                Some(d) => folder.write(DRIVE_FILE, &d.to_text()),
                 None => match fs::remove_file(path) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                     other => other,
@@ -961,7 +1007,9 @@ impl<B: Body> Library<B> {
             }
         }
         for c in [&mut self.icloud, &mut self.server].into_iter().flatten() {
-            c.keep();
+            if let Err(e) = c.keep() {
+                failed = Some(e);
+            }
         }
         let failure = tr!("Can’t save");
         let ours = self.problem.as_ref().is_some_and(|p| p.starts_with(failure));
@@ -1009,22 +1057,6 @@ fn write_state(folder: &Path, names: &str) -> io::Result<()> {
     fs::write(folder.join(OFFERS_FILE), names)
 }
 
-fn write(folder: &Path, id: &str, text: &str) -> io::Result<()> {
-    write_as(folder, &format!("{id}.json"), text)
-}
-
-fn write_as(folder: &Path, name: &str, text: &str) -> io::Result<()> {
-    fs::create_dir_all(folder)?;
-    let stem = name.strip_suffix(".json").unwrap_or(name);
-    let temp = folder.join(format!(".{stem}.tmp"));
-    let mut f = fs::File::create(&temp)?;
-    f.write_all(text.as_bytes())?;
-    // Без этого переименование может попасть на диск раньше содержимого.
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&temp, folder.join(name))
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1038,7 +1070,11 @@ pub(crate) mod tests {
         fn revision(&self) -> u64 {
             self.0.len() as u64
         }
+        fn prepare_save(&self) -> io::Result<()> {
+            if self.0 == "missing sidecar" { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+        }
         fn save(&self) -> Value {
+            assert_ne!(self.0, "missing sidecar");
             self.0.clone().into()
         }
         fn load(v: &Value) -> Option<Self> {
@@ -1243,7 +1279,7 @@ pub(crate) mod tests {
         // На месте папки лежит файл, поэтому создать её нельзя.
         fs::write(&dir.0, "").unwrap();
         let mut lib = Library::new(vec![Doc::new("a", "First", 5, Note("one".into()))]);
-        lib.folder = Some(dir.0.clone());
+        lib.folder = Some(Home::plain(dir.0.clone()));
         assert!(lib.flush(1.0));
         assert!(lib.problem.as_ref().unwrap().starts_with("Can’t save"));
         assert_eq!(lib.due, Some(1.0 + RETRY));

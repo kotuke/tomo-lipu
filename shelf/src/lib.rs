@@ -15,11 +15,14 @@ mod library;
 pub mod ooxml;
 mod server;
 mod shell;
+mod storage;
 mod sync;
 pub mod ui;
 mod updates;
 pub mod words;
 
+pub use icloud::read_numbers_package;
+pub use storage::LibraryStorage;
 pub use library::{Body, Doc, Foreign, Imported, Kind, Library, Notice, library_folder};
 pub use shell::{OPEN_FILE, Shell, restore, window};
 pub use updates::Feed;
