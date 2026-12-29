@@ -887,3 +887,74 @@ fn insert_drag_resize_delete_and_undo_a_chart() {
     ui.cmd('z');
     assert_eq!(rect(&ui), old);
 }
+
+/// В книге по две таблицы на каждой странице. Проверяем весь путь:
+/// с полки в редактор и обратно, а затем локальный импорт с диска.
+#[cfg(target_os = "macos")]
+#[test]
+fn numbers_package_keeps_every_sheet_and_table() {
+    use shelf::Shell;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("leko-package-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let home = dir.join("home");
+    let path = "com~apple~CloudDocs/Plan.numbers";
+    let source = dir.join(path);
+    let mut doc = iwork::Document::new_spreadsheet("Page 1", "Data 1", 4, 3).unwrap();
+    for i in 1..=12 {
+        let page = format!("Page {i}");
+        if i > 1 {
+            doc.add_sheet(&page, &format!("Data {i}"), 4, 3).unwrap();
+        }
+        doc.sheet_mut(&page).unwrap().add(iwork::Table::new(format!("Total {i}"), 4, 3).at(500.0, 0.0)).unwrap();
+        doc.table_mut(format!("Data {i}").as_str()).unwrap().set("B2", iwork::table::Decimal::from_f64(i as f64)).unwrap();
+    }
+    let single = dir.join("Plan.numbers");
+    doc.save(&single).unwrap();
+    iwork::Package::read(&single).unwrap().write_as(&source, iwork::Form::Directory).unwrap();
+
+    let mut ui = Ui::new();
+    ui.0.state.library = shelf::Library::open(home.clone(), || samples::all(0)).with_icloud(Some(dir.clone()));
+    ui.0.update(|s: &mut App, tx| {
+        s.connect_icloud(tx);
+        s.open_placed_file(path, tx);
+    });
+    for _ in 0..100 {
+        ui.settle();
+        if ui.0.state.library.doc().file.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let pages = ui.0.state.library.doc().sheet.pages();
+    assert_eq!(pages.len(), 24);
+    assert_eq!(pages[23].name, "Page 12 – Total 12");
+    let pos = Pos::parse("B2").unwrap();
+    ui.0.update(move |s: &mut App, _| {
+        for i in 0..12 {
+            s.desk().sheet_mut().on(2 * i + 1, |sheet| sheet.set(pos, format!("{}", i + 101)));
+        }
+    });
+    for _ in 0..100 {
+        ui.settle();
+        if ui.0.state.library.status_text() == "Saved in iCloud" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(source.is_dir());
+    let mut local = shelf::Library::<leko::Book>::new(Vec::new());
+    assert!(local.import(&[source], 5));
+    assert!(local.doc().file.is_none());
+    for i in 0..12 {
+        let pages = local.doc().sheet.pages();
+        assert_eq!(pages[2 * i].display(pos), (i + 1).to_string());
+        assert_eq!(pages[2 * i + 1].display(pos), (i + 101).to_string());
+    }
+    let original = fs::read_dir(home.join("Originals")).unwrap().next().unwrap().unwrap().path();
+    assert!(local.import(&[original], 6));
+    assert!(local.doc().sheet.pages()[23].display(pos).is_empty());
+    drop(ui);
+    fs::remove_dir_all(dir).unwrap();
+}

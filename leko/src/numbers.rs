@@ -50,15 +50,26 @@ impl Opened {
         if doc.kind() != iwork::Kind::Numbers {
             return Err(tr!("The file isn’t a Numbers spreadsheet.").into());
         }
-        let mut found = doc.tables();
+        // Ярлыков .icloud может уже не быть, а часть таблиц и вложений всё ещё
+        // только в облаке. Иначе при сохранении неполная книга стала бы основной.
+        let parts: BTreeSet<_> = doc.package().names().collect();
+        let props = iwork::metadata::Properties::read(doc.package()).map_err(broken)?;
+        if props.is_some_and(|p| p.has_unmaterialized_remote_data == Some(true))
+            || doc.components().iter().any(|c| !parts.contains(c.stream_name().as_str()))
+            || doc.data_files().iter().filter_map(|f| f.entry_name()).any(|n| !parts.contains(n.as_str()))
+        {
+            return Err(tr!("This Numbers package is incomplete or contains unsupported files. Download the whole document and try again.").into());
+        }
+        // Названия таблиц повторяются на разных листах. Порядок задают сами
+        // листы, а не порядок файлов в Index/Tables или номера объектов.
+        let mut found: HashMap<_, _> = doc.tables().into_iter().map(|t| (t.identifier.get(), t)).collect();
         let mut tables = Vec::new();
         let mut names = Vec::new();
         for s in doc.sheets() {
-            let on: Vec<u64> = s.drawables.iter().copied().filter(|id| found.iter().any(|t| t.identifier.get() == *id)).collect();
-            for id in &on {
-                let Some(at) = found.iter().position(|t| t.identifier.get() == *id) else { continue };
-                let t = found.swap_remove(at);
-                names.push(if on.len() == 1 { s.name.clone() } else { format!("{} – {}", s.name, t.name) });
+            let on: Vec<_> = s.drawables.iter().filter_map(|id| found.remove(id)).collect();
+            let sole = on.len() == 1;
+            for t in on {
+                names.push(if sole { s.name.clone() } else { format!("{} – {}", s.name, t.name) });
                 tables.push(t);
             }
         }
@@ -388,6 +399,9 @@ pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
 
 pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut file = Opened::new(&original)?;
+    if iwork::metadata::Properties::read(file.doc.package()).map_err(broken)?.is_some_and(|p| p.has_external_reference_or_missing_data == Some(true)) {
+        return Err(unsafe_edit());
+    }
     let mut was = file.read(&mut Losses::default());
     let same = |(a, b): (&Page, &Page)| a.id == b.id && a.name == b.name;
     if !now.whole && now.grade < 2 {
@@ -563,9 +577,17 @@ fn problems(doc: &Document) -> BTreeSet<String> {
 fn saved(doc: &Document) -> Result<Vec<u8>, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!("leko-{}-{}.numbers", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    // Не открываем на запись существующий путь в общей временной папке:
+    // на его месте может оказаться и ссылка, и чужой документ.
+    let dir = std::env::temp_dir().join(format!("leko-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir).map_err(broken)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir).map_err(broken)?;
+    let path = dir.join("book.numbers");
     let done = doc.save(&path).map_err(broken).and_then(|()| std::fs::read(&path).map_err(broken));
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(dir);
     done
 }
 

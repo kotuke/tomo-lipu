@@ -87,13 +87,14 @@ pub struct Api {
     pub hosts: Hosts,
     agent: ureq::Agent,
     keys: Keys,
+    login: String,
     client: Option<Client>,
     access: RefCell<Option<Access>>,
 }
 
 impl Api {
     pub(crate) fn new(hosts: Hosts, keys: Keys) -> Self {
-        Self { hosts, agent: agent(), keys, client: None, access: RefCell::new(None) }
+        Self { hosts, agent: agent(), keys, login: String::new(), client: None, access: RefCell::new(None) }
     }
 
     /// Доступ к поддельному Google на этом компьютере, для тестов.
@@ -111,6 +112,25 @@ impl Api {
     }
 
     /// После входа прежний ключ доступа мог принадлежать другому аккаунту.
+    pub(super) fn select(&mut self, catalog: bool, account: &str) {
+        let login = format!("{}:{account}", if catalog { "catalog" } else { "picker" });
+        if self.login != login {
+            self.forget_access();
+            self.login = login;
+        }
+    }
+
+    pub(super) fn accept(&mut self, catalog: bool, grant: &super::auth::Grant) -> Result<(), String> {
+        let previous = self.login.clone();
+        self.select(catalog, &grant.account);
+        if let Err(e) = self.keys.save(&self.login, &grant.refresh) {
+            self.login = previous;
+            return Err(e);
+        }
+        self.forget_access();
+        Ok(())
+    }
+
     pub(super) fn forget_access(&self) {
         self.access.replace(None);
     }
@@ -119,9 +139,9 @@ impl Api {
         self.forget_access();
         if let Some(refresh) = self.keys.read() {
             // Без сети отозвать доступ не выйдет, но на этом компьютере ключа всё равно не останется.
+            self.keys.delete();
             let _ = self.agent.post(&self.hosts.revoke).send_form([("token", refresh.as_str())]);
         }
-        self.keys.delete();
     }
 
     fn access(&self) -> Result<String, ApiError> {
@@ -129,7 +149,7 @@ impl Api {
             return Ok(a.token.clone());
         }
         let client = self.client.as_ref().ok_or(ApiError::SignIn)?;
-        let refresh = self.keys.read().ok_or(ApiError::SignIn)?;
+        let refresh = self.keys.for_login(Some(&self.login)).ok_or(ApiError::SignIn)?;
         let form = [
             ("client_id", client.id.as_str()),
             ("client_secret", client.secret.as_str()),

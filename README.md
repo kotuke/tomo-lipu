@@ -34,8 +34,21 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 | **Leko** | `.xlsx`, `.numbers` | `.csv`, `.xls`, `.ods` | iCloud Drive, WebDAV, Google Sheets |
 | **Pona** | `.md`, `.markdown`, `.mdown`; `.txt`, `.log`, `.json`, `.xml` and other plain text | – | iCloud Drive, WebDAV |
 
-Leko reads and edits Numbers files by itself, Apple's app isn't needed. Every table
-becomes a sheet. Some things can only be changed in Numbers: formulas that use other
+Leko reads and edits Numbers files by itself, Apple's app isn't needed. Both single
+files and **Numbers packages** (folders ending in `.numbers`) open as one workbook.
+Each table gets its own tab, in the order of the original sheets. When a sheet has
+several tables, the tab shows both names.
+
+Import opens a local copy. From the iCloud sidebar, Leko keeps the package format
+and puts the original package in `Originals` on the first save. Download the whole
+package first. It can contain up to 100 MiB of data, 20,000 items and eight levels
+of subfolders, without links. Saving in place requires a Mac and a volume that
+supports cloning and atomically swapping folders. If the package can't be safely
+replaced, edits stay on this computer. Use **Export…** to save an Excel copy.
+On Windows, downloaded iCloud packages open as local copies; downloaded single
+files can still be edited in place.
+
+Some things can only be changed in Numbers: formulas that use other
 tables or whole columns, the list of sheets, and the rows and columns of tables with
 filters, conditional highlighting or categories, or of tables that formulas elsewhere
 use. In a Numbers file, only header rows and columns can be frozen. Change borders
@@ -227,6 +240,23 @@ and the ones they create ([`drive.file`](https://developers.google.com/workspace
 The [privacy policy](https://kotuke.ru/tomo-lipu/en/privacy/) says what happens to them.
 
 Google hasn't verified the apps yet, so only accounts on the test user list can sign in.
+
+### Optional catalog for apps using `shelf`
+
+Nimi and Leko keep using the picker. A host that edits both formats can opt into a
+separate **Connect Catalog…** choice with `with_google(…).with_drive_catalog()`.
+The user must explicitly approve a new desktop sign-in, without the picker:
+`drive.metadata.readonly` (restricted), `documents` and `spreadsheets` (sensitive).
+Configure and verify these permissions with Google before distribution. The picker
+continues to request only `drive.file`; sign out to return to it.
+
+The catalog lists Google Docs and Sheets in **My Drive** and **Shared with me**,
+not every shared drive or binary office file. Search matches names, including files
+in collapsed folders. The initial scan reads metadata, not document content. While
+the app is running, Refresh and periodic checks use the Drive change log. A restart
+loads the cached tree and starts a new scan. The list and opened files are stored
+locally; tokens stay in the system credential store. Rename files in Google Drive.
+Editing a view-only file makes a local copy and never writes to the original.
 
 ## Build
 

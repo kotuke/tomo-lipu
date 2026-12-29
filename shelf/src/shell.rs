@@ -58,6 +58,10 @@ pub trait Shell: Sized + 'static {
         tr!("Copies of these files stay on this Mac so you can work offline. They are sent only to Google.")
     }
 
+    fn catalog_copies() -> &'static str {
+        tr!("Only documents and sheets appear in the catalog. This computer stores the list and copies of files you open. Changes sync with Google.")
+    }
+
     fn theme() -> Theme;
     fn library(&self) -> &Library<Self::Body>;
     fn library_mut(&mut self) -> &mut Library<Self::Body>;
@@ -185,6 +189,10 @@ pub trait Shell: Sized + 'static {
     fn start_rename(&mut self, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
+        if !lib.can_rename_google(lib.current) {
+            lib.notice = Some(failure(tr!("Can’t rename the file"), tr!("Rename this file in Google Drive.")));
+            return;
+        }
         let title = lib.doc().title.clone();
         let len = title.len();
         lib.title.replace_text(title);
@@ -212,10 +220,12 @@ pub trait Shell: Sized + 'static {
     /// Контекстное меню документа в списке. Сам документ открывает только переименование:
     /// поле с названием есть лишь у открытого.
     fn doc_menu(&mut self, id: &str, at: PointerPress, tx: &mut Tx) {
-        let mut menu = PopupMenu::new()
-            .item(PopupItem::new("rename", tr!("Rename…")))
-            .item(PopupItem::new("export", tr!("Export…")));
         let lib = self.library();
+        let mut menu = PopupMenu::new();
+        if lib.position(id).is_some_and(|i| lib.can_rename_google(i)) {
+            menu = menu.item(PopupItem::new("rename", tr!("Rename…")));
+        }
+        menu = menu.item(PopupItem::new("export", tr!("Export…")));
         let spot = lib.position(id).and_then(|i| lib.docs[i].file.as_ref()).map(|l| l.spot());
         if spot == Some(Spot::Server) {
             let name = lib.place_name(Spot::Server).words("Disconnect from {}", "Disconnect from the Server");
@@ -370,6 +380,14 @@ pub trait Shell: Sized + 'static {
         tx.request_poll();
     }
 
+    fn connect_catalog(&mut self, tx: &mut Tx) {
+        self.settle(tx);
+        let lib = self.library_mut();
+        lib.sidebar = true;
+        lib.wish(Wish::Catalog);
+        tx.request_poll();
+    }
+
     fn sign_in_google(&mut self, tx: &mut Tx) {
         self.settle(tx);
         self.library_mut().wish(Wish::SignIn);
@@ -509,13 +527,19 @@ pub trait Shell: Sized + 'static {
 
     /// Меню под строкой с аккаунтом.
     fn account_menu(&mut self, tx: &mut Tx) {
-        let menu = PopupMenu::new()
-            .item(PopupItem::new("pick", tr!("Choose Files…")))
-            .item(PopupItem::new("refresh", tr!("Refresh")))
+        let mut menu = PopupMenu::new();
+        if !self.library().catalog() {
+            menu = menu.item(PopupItem::new("pick", tr!("Choose Files…")));
+        }
+        if self.library().offer_catalog() {
+            menu = menu.item(PopupItem::new("catalog", tr!("Connect Catalog…")));
+        }
+        let menu = menu.item(PopupItem::new("refresh", tr!("Refresh")))
             .separator()
             .item(PopupItem::new("sign-out", tr!("Sign Out of Google")));
         tx.popup_menu(menu, "account", |s: &mut Self, picked, tx| match picked {
             Some("pick") => s.pick_google(tx),
+            Some("catalog") => s.connect_catalog(tx),
             Some("refresh") => {
                 s.library_mut().refresh_drive();
                 tx.request_poll();
@@ -757,6 +781,9 @@ pub trait Shell: Sized + 'static {
     fn switch_language(&mut self, tx: &mut Tx) {
         self.settle(tx);
         lang::switch(&Self::bundle(), Self::NAME);
+        if let Some(drive) = &mut self.library_mut().drive {
+            drive.localize();
+        }
         self.enter_language();
         if let Some(f) = REMENU.get() {
             f();

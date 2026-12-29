@@ -1347,12 +1347,14 @@ dependencies = [
  "aws-lc-rs",
  "encoding_rs",
  "fake-google",
+ "libc",
  "quick-xml",
  "rune",
  "rune-base64",
  "rune-rand",
  "rune-sha",
  "ureq",
+ "windows-sys 0.101.0",
  "zip 9.10.1",
 ]
 

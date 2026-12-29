@@ -29,6 +29,8 @@ use crate::shell::file_name;
 use crate::lang::t;
 use crate::tr;
 
+mod package;
+
 /// Как раздел называется в окне.
 pub const NAME: &str = "iCloud";
 /// Пока файл лежит на месте, iCloud считается подключённым.
@@ -66,6 +68,7 @@ pub(crate) struct Stamp {
     modified: i64,
     len: u64,
     hash: u64,
+    package: bool,
 }
 
 impl Stamp {
@@ -84,11 +87,11 @@ impl Stamp {
             Ok(d) => d.as_nanos() as i64,
             Err(e) => -(e.duration().as_nanos() as i64),
         });
-        Self { modified, len: m.len(), hash: 0 }
+        Self { modified, len: m.len(), hash: 0, package: false }
     }
 
     fn is_quick(&self, m: &fs::Metadata) -> bool {
-        Self { hash: 0, ..*self } == Self::quick(m)
+        m.is_file() && Self { hash: 0, ..*self } == Self::quick(m)
     }
 }
 
@@ -170,6 +173,7 @@ impl FileLink {
             "sole": self.sole,
             "kept": self.kept,
             "modified": self.stamp.modified,
+            "package": self.stamp.package,
             "len": self.stamp.len.to_string(),
             "hash": format!("{:x}", self.stamp.hash),
             "pending": self.clean != Some(seen),
@@ -181,6 +185,7 @@ impl FileLink {
         let on = |key: &str| v.get(key)?.as_bool();
         let stamp = Stamp {
             modified: v.get("modified")?.as_i64()?,
+            package: on("package").unwrap_or(false),
             len: text("len")?.parse().ok()?,
             hash: u64::from_str_radix(&text("hash")?, 16).ok()?,
         };
@@ -538,7 +543,7 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
     for (ext, app) in IWORK {
         // Документы Pages и Numbers по умолчанию лежат в папках этих программ, а не в iCloud Drive.
         let own = format!("com~apple~{app}/Documents");
-        if (takes(ext) || foreign.iter().any(|f| f.ext == ext)) && base.join(&own).is_dir() {
+        if (takes(ext) || foreign.iter().any(|f| f.ext == ext)) && base.join(&own).is_dir() && (ext != "numbers" || package::check_path(&base.join(&own)).is_ok()) {
             out.push(Item::new(own.clone(), app.to_owned(), ROOT.to_owned(), true));
             queue.push((own.clone(), own, 0));
         }
@@ -580,16 +585,36 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
     Ok(out)
 }
 
+/// Локальный импорт и iCloud передают редактору один и тот же образ документа.
+pub(crate) fn import_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("numbers")) {
+        return package::read(path).map(|(_, bytes)| bytes);
+    }
+    fs::read(path)
+}
+
 fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("numbers")) {
+        return package::read(path);
+    }
     // Сведения берём до чтения: если файл сменится посередине, следующий взгляд это заметит.
     let m = fs::metadata(path)?;
-    if m.is_dir() {
-        return Err(io::Error::other(tr!(
-            "This document is saved as a folder. In Numbers, choose File, Advanced, Change File Type, Single File, and open it again."
-        )));
-    }
     let bytes = fs::read(path)?;
     Ok((Stamp::new(&m, &bytes), bytes))
+}
+
+/// В том числе для путей из сохранённого состояния, не только из свежего списка.
+fn disk_path(base: &Path, path: &str) -> io::Result<PathBuf> {
+    if !path.split('/').all(|p| !matches!(p, "" | "." | "..") && !p.contains('\\'))
+        || !Path::new(path).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let file = base.join(path);
+    if extension(path) == "numbers" {
+        package::check_path(&file)?;
+    }
+    Ok(file)
 }
 
 fn sheets<B: Body>(ext: &str, bytes: Vec<u8>) -> Result<Vec<Sheet>, String> {
@@ -608,7 +633,7 @@ impl From<Refusal> for Trouble {
 
 /// Отметка о файле на сервере: вместо времени правки число из `ETag`.
 fn afar(mark: &Mark, bytes: &[u8]) -> Stamp {
-    Stamp { modified: mark.number(), len: bytes.len() as u64, hash: Stamp::hash(bytes) }
+    Stamp { modified: mark.number(), len: bytes.len() as u64, hash: Stamp::hash(bytes), package: false }
 }
 
 impl Place {
@@ -630,7 +655,7 @@ impl Place {
     /// Файл и метка его версии: с ней потом пишут обратно.
     fn read(&self, path: &str) -> Result<(Stamp, Vec<u8>, Mark), Trouble> {
         match self {
-            Self::Disk(base) => read_disk(&base.join(path)).map(|(s, b)| (s, b, Mark::default())).map_err(|e| trouble(&e)),
+            Self::Disk(base) => disk_path(base, path).and_then(|p| read_disk(&p)).map(|(s, b)| (s, b, Mark::default())).map_err(|e| trouble(&e)),
             Self::Server(Some(s)) => {
                 let (mark, bytes) = s.read(path)?;
                 Ok((afar(&mark, &bytes), bytes, mark))
@@ -642,7 +667,7 @@ impl Place {
     /// Тот ли это файл, без чтения содержимого. `false`, если проверить можно только чтением.
     fn is_same(&self, path: &str, old: Stamp) -> Result<bool, Trouble> {
         match self {
-            Self::Disk(base) => Ok(old.is_quick(&fs::metadata(base.join(path)).map_err(|e| trouble(&e))?)),
+            Self::Disk(base) => disk_path(base, path).and_then(fs::symlink_metadata).map(|m| old.is_quick(&m)).map_err(|e| trouble(&e)),
             Self::Server(Some(s)) => {
                 let mark = s.mark(path)?;
                 Ok(!mark.is_blank() && mark.number() == old.modified && old.hash != 0)
@@ -655,8 +680,8 @@ impl Place {
     fn write(&self, home: &Path, path: &str, was: Stamp, mark: &Mark, bytes: &[u8]) -> Result<Stamp, Fail> {
         match self {
             Self::Disk(base) => {
-                let file = base.join(path);
                 let disk = |e: io::Error| Fail::Disk(trouble(&e));
+                let file = disk_path(base, path).map_err(disk)?;
                 if !was.is_quick(&fs::metadata(&file).map_err(disk)?) {
                     return Err(Fail::Changed);
                 }
@@ -677,7 +702,7 @@ impl Place {
     /// Отдаёт новое имя файла.
     fn rename(&self, path: &str, title: &str) -> Result<String, String> {
         match self {
-            Self::Disk(base) => rename(&base.join(path), title),
+            Self::Disk(base) => rename(&disk_path(base, path).map_err(|e| said(&e))?, title),
             Self::Server(Some(s)) => {
                 let folder = path.rsplit_once('/').map_or("", |(f, _)| f);
                 let name = format!("{}.{}", file_name(title), extension(path));
@@ -783,7 +808,7 @@ struct Save {
 fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     let disk = |e: io::Error| Fail::Disk(trouble(&e));
     let (stamp, bytes, mark) = s.at.read(&s.path).map_err(Fail::Disk)?;
-    if stamp.hash != s.old.hash {
+    if stamp.hash != s.old.hash || stamp.package != s.old.package {
         return Err(Fail::Changed);
     }
     let body = B::load(&s.body).ok_or_else(|| Fail::Refused(tr!("The document can’t be read back.").into()))?;
@@ -804,6 +829,11 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     };
     if !body.is_same(&back.unwrap_or_default()) {
         return Err(Fail::Refused(tr!("This change can’t be saved in this file without damaging it.").into()));
+    }
+    if stamp.package {
+        let Place::Disk(base) = &s.at else { return Err(Fail::Changed) };
+        let path = disk_path(base, &s.path).map_err(disk)?;
+        return package::replace(&path, &s.home, &bytes, &new, s.kept);
     }
     if !s.kept {
         let name = s.path.rsplit('/').next().unwrap_or_default();
@@ -845,6 +875,11 @@ fn rename(from: &Path, title: &str) -> Result<String, String> {
     // Для macOS `a.md` и `A.md` это один файл, и такое переименование законно.
     if to.exists() && old.to_lowercase() != name.to_lowercase() {
         return Err(tr!("There is already a file named “{}” in this folder.", name));
+    }
+    #[cfg(target_os = "macos")]
+    if ext.eq_ignore_ascii_case("numbers") {
+        package::rename(from, &name).map_err(|e| said(&e))?;
+        return Ok(name);
     }
     fs::rename(from, &to).map_err(|e| said(&e))?;
     Ok(name)
@@ -1283,7 +1318,8 @@ impl<B: Body> Library<B> {
             d.unfold(&path);
         }
         let mut lines = notes.into_notes();
-        let app = B::copy_format(&extension(&path)).or(B::foreign(&extension(&path)).map(|(f, _)| f.app)).unwrap_or_default();
+        let ext = extension(&path);
+        let app = B::copy_format(&ext).or(B::foreign(&ext).map(|(f, _)| f.app)).unwrap_or(if found.stamp.package { "Numbers" } else { "" });
         if copy {
             if !lines.is_empty() {
                 lines.insert(0, tr!("What’s different in the copy:").into());
@@ -1780,7 +1816,9 @@ impl<B: Body> Library<B> {
                     .and_then(|(_, b, _)| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(&ext, b)? })),
                 None => open::<B>(&at, &path),
             };
-            Event::Opened { path, copy: foreign.is_some() || simple, got }
+            // Без атомарного обмена двух каталогов пакет открывается как локальная копия.
+            let package_copy = !cfg!(target_os = "macos") && got.as_ref().is_ok_and(|f| f.stamp.package);
+            Event::Opened { path, copy: foreign.is_some() || simple || package_copy, got }
         });
     }
 

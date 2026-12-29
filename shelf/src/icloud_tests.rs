@@ -868,3 +868,103 @@ fn first_upload_without_etag_is_confirmed_by_the_put_alone() {
     n.settle(1.0 + LOOK_AFAR);
     assert_eq!(n.lib.doc().0, "someone else");
 }
+
+fn numbers(dir: &Temp, name: &str, data: &str) -> PathBuf {
+    let root = dir.0.join(name);
+    for (path, value) in [
+        ("Index/Document.iwa", "doc"),
+        ("Index/Metadata.iwa", "index"),
+        ("Metadata/Properties.plist", "properties"),
+        ("Index/Tables/Tile.iwa", data),
+        ("Data/Ä.png", "image"),
+        (".extra", "unknown"),
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), value).unwrap();
+    }
+    root
+}
+
+#[test]
+fn numbers_is_one_item_and_watches_inside_tables() {
+    let dir = Temp::new("numbers-watch");
+    let name = format!("{DRIVE}/Many.NUMBERS");
+    let file = numbers(&dir, &name, "first");
+    let items = list(&dir.0, &|ext| ext == "numbers", &[]).unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].folder);
+    let place = Place::Disk(dir.0.clone());
+    let (stamp, data, _) = place.read(&name).unwrap();
+    assert_eq!(read_disk(&file).unwrap(), (stamp, data));
+    assert!(matches!(look::<Note>(&place, &name, stamp), Ok(Look::Same(_))));
+    fs::write(file.join("Index/Tables/Tile.iwa"), "other").unwrap();
+    assert!(!place.is_same(&name, stamp).unwrap());
+    assert_ne!(place.read(&name).unwrap().0.hash, stamp.hash);
+    let job = Save {
+        at: place, path: name, home: dir.0.join("home"), place: String::new(), body: Value::Null, old: stamp, kept: false,
+    };
+    assert!(matches!(save::<Note>(&job), Err(Fail::Changed)));
+    assert!(job.at.read("../Many.numbers").is_err());
+    assert!(job.at.read(file.to_str().unwrap()).is_err());
+}
+
+#[test]
+fn numbers_needs_a_complete_bounded_package() {
+    let dir = Temp::new("numbers-limits");
+    let path = numbers(&dir, "Partial.numbers", "ok");
+    fs::write(path.join("Index/.Table.iwa.icloud"), "placeholder").unwrap();
+    assert!(read_disk(&path).is_err());
+    let path = numbers(&dir, "Large.numbers", "ok");
+    fs::File::create(path.join("Data/asset")).unwrap().set_len(100 << 20).unwrap();
+    assert!(read_disk(&path).is_err(), "предел общий, а не на каждый файл");
+    let path = numbers(&dir, "Deep.numbers", "ok");
+    fs::create_dir_all(path.join("a/b/c/d/e/f/g/h/i")).unwrap();
+    assert!(read_disk(&path).is_err());
+    let path = numbers(&dir, "Empty.numbers", "");
+    assert!(read_disk(&path).is_err());
+    let path = numbers(&dir, "Not a package.xlsx", "ok");
+    assert!(read_disk(&path).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn numbers_rejects_links_at_every_level() {
+    use std::os::unix::fs::symlink;
+    let dir = Temp::new("numbers-links");
+    let root = numbers(&dir, "folder/Book.numbers", "ours");
+    let outside = dir.0.join("other");
+    fs::write(&outside, "theirs").unwrap();
+    symlink(&root, dir.0.join("Link.numbers")).unwrap();
+    symlink(dir.0.join("folder"), dir.0.join("alias")).unwrap();
+    assert!(read_disk(&dir.0.join("Link.numbers")).is_err());
+    assert!(read_disk(&dir.0.join("alias/Book.numbers")).is_err());
+    symlink(&outside, root.join("Data/link")).unwrap();
+    assert!(read_disk(&root).is_err());
+    fs::remove_file(root.join("Data/link")).unwrap();
+    fs::hard_link(&outside, root.join("Data/link")).unwrap();
+    assert!(read_disk(&root).is_err());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "theirs");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn numbers_exchanges_only_a_verified_package() {
+    let dir = Temp::new("numbers-write");
+    let home = dir.0.join("home");
+    let original = numbers(&dir, "Book.numbers", "old");
+    let read = |file: &Path| read_disk(file).unwrap().1;
+    let old = read(&original);
+    let new = read(&numbers(&dir, "Modified.numbers", "edited"));
+    let unknown = numbers(&dir, "Moved.numbers", "edited");
+    fs::rename(unknown.join("Data/Ä.png"), unknown.join("Data/other")).unwrap();
+    assert!(matches!(package::replace(&original, &home, &old, &read(&unknown), false), Err(Fail::Refused(_))));
+    assert!(matches!(package::replace(&original, &home, &new, &old, false), Err(Fail::Changed)));
+    assert_eq!(read(&original), old);
+    let Ok(stamp) = package::replace(&original, &home, &old, &new, false) else { panic!() };
+    assert_eq!(read_disk(&original).unwrap(), (stamp, new.clone()));
+    let third = read(&numbers(&dir, "Third.numbers", "again"));
+    assert!(package::replace(&original, &home, &new, &third, true).is_ok());
+    assert_eq!(read(&original), third);
+    let backups: Vec<_> = fs::read_dir(home.join(ORIGINALS)).unwrap().map(|e| read(&e.unwrap().path())).collect();
+    assert_eq!(backups, [old]);
+}
