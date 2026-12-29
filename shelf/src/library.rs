@@ -645,7 +645,7 @@ impl<B: Body> Library<B> {
         for path in paths {
             let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
-            let docs = match fs::read(path).map_err(|e| e.to_string()).and_then(|b| B::import_file(&extension(&file), b)) {
+            let docs = match crate::icloud::import_bytes(path).map_err(|e| e.to_string()).and_then(|b| B::import_file(&extension(&file), b)) {
                 Ok(docs) => docs,
                 Err(e) => {
                     failed.push(format!("{file}: {e}"));

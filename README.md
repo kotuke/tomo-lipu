@@ -34,8 +34,21 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 | **Leko** | `.xlsx`, `.numbers` | `.csv`, `.xls`, `.ods` | iCloud Drive, WebDAV, Google Sheets |
 | **Pona** | `.md`, `.markdown`, `.mdown`; `.txt`, `.log`, `.json`, `.xml` and other plain text | – | iCloud Drive, WebDAV |
 
-Leko reads and edits Numbers files by itself, Apple's app isn't needed. Every table
-becomes a sheet. Some things can only be changed in Numbers: formulas that use other
+Leko reads and edits Numbers files by itself, Apple's app isn't needed. Both single
+files and **Numbers packages** (folders ending in `.numbers`) open as one workbook.
+Each table gets its own tab, in the order of the original sheets. When a sheet has
+several tables, the tab shows both names.
+
+Import opens a local copy. From the iCloud sidebar, Leko keeps the package format
+and puts the original package in `Originals` on the first save. Download the whole
+package first. It can contain up to 100 MiB of data, 20,000 items and eight levels
+of subfolders, without links. Saving in place requires a Mac and a volume that
+supports cloning and atomically swapping folders. If the package can't be safely
+replaced, edits stay on this computer. Use **Export…** to save an Excel copy.
+On Windows, downloaded iCloud packages open as local copies; downloaded single
+files can still be edited in place.
+
+Some things can only be changed in Numbers: formulas that use other
 tables or whole columns, the list of sheets, and the rows and columns of tables with
 filters, conditional highlighting or categories, or of tables that formulas elsewhere
 use. In a Numbers file, only header rows and columns can be frozen. Change borders

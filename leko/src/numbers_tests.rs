@@ -484,3 +484,20 @@ fn lookup_uses_numbers_name_without_excel_prefix() {
     let out = edit(&file(), |s| s.set(at("A5"), "=XLOOKUP(1200,B2:B3,A2:A3)")).unwrap();
     assert_eq!(open(&out).sheet.input(at("A5")), "=XLOOKUP(1200,B2:B3,A2:A3)");
 }
+
+#[test]
+fn unmaterialized_numbers_data_is_not_a_blank_sheet() {
+    use iwork::metadata::{PROPERTIES, key};
+    use iwork::plist::{self, Plist};
+
+    let marked = |key| {
+        let mut pkg = Package::from_bytes(&file()).unwrap();
+        let mut props = plist::parse(pkg.get(PROPERTIES).unwrap()).unwrap();
+        props.set(key, Plist::Bool(true));
+        pkg.set(PROPERTIES, plist::write(&props));
+        saved(&Document::from_package(pkg).unwrap()).unwrap()
+    };
+    assert!(read(marked(key::HAS_UNMATERIALIZED_REMOTE_DATA)).is_err());
+    let bytes = marked(key::HAS_EXTERNAL_REFERENCE);
+    assert!(patch(&open(&bytes), bytes).is_err());
+}

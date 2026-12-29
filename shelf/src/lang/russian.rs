@@ -423,8 +423,17 @@ pub static WORDS: &[(&str, &str)] = &[
     ),
     ("Plain Text", "Простой текст"),
     (
-        "This document is saved as a folder. In Numbers, choose File, Advanced, Change File Type, Single File, and open it again.",
-        "Документ сохранён папкой. В Numbers выберите «Файл», «Дополнения», «Изменить тип файла», «Один файл» и откройте его снова.",
+        "This Numbers package is incomplete or contains unsupported files. Download the whole document and try again.",
+        "В пакете Numbers не хватает данных или есть неподдерживаемые файлы. Скачайте документ целиком и попробуйте снова.",
+    ),
+    ("The Numbers package is too large. Open a smaller copy.", "Пакет Numbers слишком большой. Откройте копию меньшего размера."),
+    (
+        "This computer can’t safely replace a Numbers package. Export a copy instead.",
+        "На этом компьютере не удаётся безопасно заменить пакет Numbers. Экспортируйте копию.",
+    ),
+    (
+        "The file changed during saving. Check the version in Originals before continuing.",
+        "Во время сохранения файл изменился. Перед продолжением проверьте версию в папке Originals.",
     ),
     ("The Numbers file can’t be read: {}", "Не удалось прочитать файл Numbers: {}"),
     ("The file isn’t a Numbers spreadsheet.", "Это не таблица Numbers."),
