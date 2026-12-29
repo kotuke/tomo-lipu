@@ -101,6 +101,8 @@ fn empty_pages_late_parents_and_cycles_do_not_hide_documents() {
     let mut d = drive();
     d.fill(catalog.list(&api, DOC).unwrap());
     assert!(d.loaded && d.kids(ROOT).next().is_none());
+    d.await_files(vec!["d".into()]);
+    assert!(d.is_short() && !d.read_only("d"), "нового документа ещё нет в списке");
     google.lock(|g| {
         for id in ["a", "b", "c"] {
             g.sheets.insert(id.into(), fake_google::sheets::Book::new(id));

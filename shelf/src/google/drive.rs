@@ -54,6 +54,10 @@ impl Listing {
     }
 }
 
+pub(super) fn about_url(host: &str) -> String {
+    format!("{host}/drive/v3/about?fields={}", escape("user(emailAddress)"))
+}
+
 fn ask(api: &Api, url: &str) -> Result<Value, ApiError> {
     api.get(url).map_err(|e| match e {
         ApiError::Denied(why) if why.contains("insufficient authentication scopes") => ApiError::SignIn,
@@ -65,7 +69,7 @@ fn ask(api: &Api, url: &str) -> Result<Value, ApiError> {
 pub(super) fn list(api: &Api, mimes: &[(&'static str, usize)]) -> Result<Listing, ApiError> {
     let drive = format!("{}/drive/v3", api.hosts.drive);
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-    let about = ask(api, &format!("{drive}/about?fields=user"))?;
+    let about = ask(api, &about_url(&api.hosts.drive))?;
     let account = about.get("user").map(|u| text(u, "emailAddress")).unwrap_or_default();
     let types: Vec<_> = mimes.iter().map(|(m, _)| format!("mimeType = '{m}'")).collect();
     let query = escape(&format!("trashed = false and ({})", types.join(" or ")));
@@ -205,6 +209,15 @@ impl Drive {
         self.item(id).is_none_or(|item| item.can_edit)
     }
 
+    /// Отсутствие в списке выбранных файлов или до первой загрузки каталога не означает
+    /// потерю доступа. Только что созданный файл тоже может появиться с задержкой.
+    pub(crate) fn read_only(&self, id: &str) -> bool {
+        self.catalog && match self.item(id) {
+            Some(item) => !item.can_edit,
+            None => self.loaded && !(self.awaited.1 > 0 && self.awaited.0.iter().any(|f| f == id)),
+        }
+    }
+
     /// Документы, в названии которых есть `lower`.
     pub fn found(&self, lower: &str) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(move |f| !f.folder && f.name.to_lowercase().contains(lower))
@@ -311,6 +324,17 @@ pub(crate) mod tests {
 
     fn names<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<&'a str> {
         items.map(|f| f.name.as_str()).collect()
+    }
+
+    #[test]
+    fn about_only_requests_the_account_email() {
+        let google = fake_google::start(0);
+        let api = Api::local(google.port);
+        assert_eq!(list(&api, DOC).unwrap().account, "alex@example.com");
+        for fields in ["user", "user(emailAddress,displayName)", "*"] {
+            let url = format!("{}/drive/v3/about?fields={}", api.hosts.drive, escape(fields));
+            assert!(matches!(api.get(&url), Err(ApiError::Refused(_))));
+        }
     }
 
     #[test]

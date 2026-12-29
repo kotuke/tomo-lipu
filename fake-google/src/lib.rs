@@ -245,7 +245,10 @@ impl Google {
             return Err(missing());
         }
         match (method, &parts[..]) {
-            ("GET", ["drive", "v3", "about"]) if query == "fields=user" => {
+            ("GET", ["drive", "v3", "about"]) => {
+                if query != "fields=user%28emailAddress%29" {
+                    return bad("Only user(emailAddress) is needed");
+                }
                 Ok(json!({ "user": { "emailAddress": "alex@example.com" } }))
             }
             ("GET", ["drive", "v3", "files"]) => self.list(query),
