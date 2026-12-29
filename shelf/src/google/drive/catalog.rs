@@ -65,7 +65,7 @@ impl Catalog {
     }
 
     fn read(api: &Api, drive: &str, mimes: &[Mime]) -> Result<Self, ApiError> {
-        let about = ask(api, &format!("{drive}/about?fields=user"))?;
+        let about = ask(api, &super::about_url(&api.hosts.drive))?;
         let root = ask(api, &format!("{drive}/files/root?fields=id"))?;
         // До первой страницы: то, что поменяется во время обхода, попадёт в следующее обновление.
         let start = ask(api, &format!("{drive}/changes/startPageToken?supportsAllDrives=true&fields=startPageToken"))?;

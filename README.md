@@ -251,6 +251,8 @@ the gear in the sidebar or Cmd+,.
 Nimi edits Google Docs and Leko edits Google Sheets. Choose File → **Open from Google
 Drive…**, sign in and pick your files. The apps get access only to the files you pick
 and the ones they create ([`drive.file`](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)).
+To check which account is connected, the apps request only its email address
+from Drive’s `about` endpoint, both at sign-in and when listing files.
 The [privacy policy](https://kotuke.ru/tomo-lipu/en/privacy/) says what happens to them.
 
 Google hasn't verified the apps yet, so only accounts on the test user list can sign in.
@@ -270,7 +272,10 @@ in collapsed folders. The initial scan reads metadata, not document content. Whi
 the app is running, Refresh and periodic checks use the Drive change log. A restart
 loads the cached tree and starts a new scan. The list and opened files are stored
 locally; tokens stay in the system credential store. Rename files in Google Drive.
-Editing a view-only file makes a local copy and never writes to the original.
+If the catalog marks a file as view-only or a refresh removes it from the list,
+the next edit makes a local copy. All changes in that copy stay on this computer,
+even if access returns. If you make no further edits, earlier unsent changes can
+still sync when access returns. A failed refresh alone doesn’t break the link.
 
 ## Build
 

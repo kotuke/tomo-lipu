@@ -904,7 +904,7 @@ impl<B: Body> Library<B> {
                 changed = true;
                 // При первом изменении файла без права записи оставляем отдельную копию.
                 // Даже если права потом вернутся, эти правки не уйдут в оригинал сами.
-                if d.link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|drive| drive.catalog && !drive.can_edit(&l.file))) {
+                if d.link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|drive| drive.read_only(&l.file))) {
                     d.link = None;
                     self.notice = Some(Notice {
                         title: tr!("Editing a local copy").into(),

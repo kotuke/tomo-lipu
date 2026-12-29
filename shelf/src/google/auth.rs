@@ -197,7 +197,7 @@ fn exchange(ask: &Ask, back: &str, verifier: &str, code: &str) -> Result<Grant, 
 
 /// Подсказка login_hint не гарантирует выбор прежнего аккаунта.
 fn account(ask: &Ask, token: &str) -> Option<String> {
-    let url = format!("{}/drive/v3/about?fields=user", ask.hosts.drive);
+    let url = super::drive::about_url(&ask.hosts.drive);
     let (status, answer) = finish(agent().get(url).header("Authorization", format!("Bearer {token}")).call()).ok()?;
     (status == 200).then(|| answer.get("user")?.get("emailAddress")?.as_str().map(str::to_owned))?
 }

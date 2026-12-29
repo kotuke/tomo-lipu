@@ -220,6 +220,10 @@ impl<B: Body> Library<B> {
                     }
                 }
                 let d = self.drive.get_or_insert_with(Drive::default);
+                // Прежний список из окна выбора не подтверждает отсутствие файла в каталоге.
+                if catalog && !d.catalog {
+                    d.loaded = false;
+                }
                 d.catalog = catalog;
                 d.account = account;
                 d.trouble = None;
@@ -527,9 +531,7 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn google_read_only(&self, i: usize) -> bool {
-        self.docs[i].link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|d| {
-            d.catalog && (!d.can_edit(&l.file) || d.loaded && !d.has(&l.file))
-        }))
+        self.docs[i].link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|d| d.read_only(&l.file)))
     }
 
     /// Предлагать ли подключить Google. Пока вход открыт в браузере, об этом говорит строка внизу.
@@ -821,7 +823,8 @@ pub(crate) mod tests {
     pub(crate) struct Sky(String);
 
     impl Cloud<Note> for Sky {
-        const MIME: &'static str = "text/plain";
+        // В имитаторе Диска заметкам соответствуют Google Документы.
+        const MIME: &'static str = "application/vnd.google-apps.document";
         const PRODUCT: &'static str = "Google Notes";
 
         fn save(&self) -> Value {
@@ -1081,6 +1084,86 @@ pub(crate) mod tests {
         assert!(lib.doc().link.is_none() && lib.doc().from_catalog);
         assert_eq!(lib.doc().0, "one pending");
         assert_eq!(text(file), "one");
+    }
+
+    #[test]
+    fn edits_after_losing_catalog_access_stay_local_even_when_access_returns() {
+        for file in ["missing", "view-only"] {
+            let dir = Temp::new(file);
+            let google = fake_google::start(0);
+            google.lock(|g| g.docs.insert(file.into(), fake_google::docs::File::new("Plan")));
+            let mut lib = linked(&dir, file, "one").with_local_google("Test", google.port);
+            let mut g = lib.google.take().unwrap();
+            g.wish = Some(Wish::Catalog);
+            lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
+            lib.google = Some(g);
+            let mut t = 0.0;
+            run(&mut lib, &mut t, |l| l.drive().unwrap().has(file));
+            google.lock(|g| {
+                if file == "view-only" {
+                    g.drive.read_only.insert(file.into());
+                } else {
+                    g.picked = Some(Default::default());
+                }
+            });
+            lib.refresh_drive();
+            run(&mut lib, &mut t, |l| says(l, "Google: read only"));
+            assert!(lib.doc().link.is_some(), "одна потеря доступа не разрывает связь");
+            lib.doc_mut().0.push_str(" local");
+            lib.save_now(2);
+            google.lock(|g| {
+                g.picked = None;
+                g.drive.read_only.clear();
+            });
+            lib.refresh_drive();
+            t += LONGEST;
+            run(&mut lib, &mut t, |l| !l.google_read_only(l.current) && !l.is_ahead(l.current)
+                && l.drive().unwrap().has(file) && l.drive().unwrap().can_edit(file));
+            assert_eq!(text(file), "one");
+            assert!(!server(|s| s.pushes.contains_key(file)));
+            assert_eq!(lib.notice.unwrap().title, "Editing a local copy");
+            let saved = dir.open();
+            assert!(saved.doc().link.is_none() && saved.doc().from_catalog);
+            assert_eq!(saved.doc().0, "one local");
+        }
+    }
+
+    #[test]
+    fn an_edit_before_the_catalog_loaded_survives_loss_and_return_of_access() {
+        let file = "catalog-pending";
+        let dir = Temp::new(file);
+        let mut lib = linked(&dir, file, "one");
+        let mut g = lib.google.take().unwrap();
+        lib.on_event(&mut g, Event::Listed(Ok(listing(&[]))), 0.0, 0, &mut |_| Ok(()));
+        lib.doc_mut().0.push_str(" picker");
+        lib.notice(0.0, 0);
+        assert!(lib.doc().link.is_some(), "пустой список drive.file не означает потерю доступа");
+        g.wish = Some(Wish::Catalog);
+        lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
+        lib.on_event(&mut g, Event::Listed(Err(ApiError::Offline)), 0.0, 0, &mut |_| Ok(()));
+        lib.doc_mut().0.push_str(" offline");
+        lib.notice(0.0, 1);
+        assert!(lib.doc().link.is_some());
+        let listed = || Event::Listed(Ok(listing(&[(file, "", false)])));
+        lib.on_event(&mut g, listed(), 1.0, 1, &mut |_| Ok(()));
+        lib.on_event(&mut g, Event::Listed(Ok(listing(&[]))), 2.0, 2, &mut |_| Ok(()));
+        lib.save_now(3);
+        // При новой правке обе части остаются вместе в местной копии.
+        lib.doc_mut().0.push_str(" local");
+        lib.notice(3.0, 3);
+        assert!(lib.doc().link.is_none() && lib.doc().from_catalog);
+        assert_eq!(lib.doc().0, "one picker offline local");
+        drop(lib);
+        // Без новой правки сохранённая до этого версия по-прежнему ждёт отправки.
+        let mut lib = dir.open();
+        assert!(lib.doc().link.is_some() && lib.doc().from_catalog);
+        assert!(says(&lib, "Google: read only") && !lib.is_unsent());
+        lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 3.0, 3, &mut |_| Ok(()));
+        lib.on_event(&mut g, listed(), 4.0, 4, &mut |_| Ok(()));
+        lib.google = Some(g);
+        run(&mut lib, &mut 4.0, |l| says(l, "Saved"));
+        assert_eq!(text(file), "one picker offline");
+        assert_eq!(server(|s| s.pushes[file]), 1);
     }
 
     #[test]
