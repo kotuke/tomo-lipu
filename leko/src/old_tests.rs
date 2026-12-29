@@ -64,47 +64,37 @@ fn real_workbooks() {
     use crate::formula::Value;
     let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
     let refs = std::path::PathBuf::from(std::env::var("REF").unwrap());
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xls") || ext.eq_ignore_ascii_case("ods")))
+        .collect();
     files.sort();
     let (mut total, mut wrong, mut formulas) = (0, 0, 0);
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let bytes = std::fs::read(&path).unwrap();
         let started = std::time::Instant::now();
-        let got = std::panic::catch_unwind(|| super::super::read_old(bytes));
+        let got = super::super::read_old(bytes);
         if started.elapsed().as_secs_f32() > 1.5 {
             println!("{name}: МЕДЛЕННО {:?}", started.elapsed());
         }
         let d = match got {
-            Err(_) => {
-                println!("{name}: ПАНИКА");
-                continue;
-            }
-            Ok(Err(e)) => {
+            Err(e) => {
                 println!("{name}: отказ: {e}");
                 continue;
             }
-            Ok(Ok(mut d)) => d.remove(0),
+            Ok(mut d) => d.remove(0),
         };
         let ours = d.body.sheet;
         println!("{name}: листов {}, {:?}", ours.pages().len(), d.notes.into_notes());
-        let other = refs.join(path.file_stem().unwrap()).with_extension("xlsx");
-        // У имени с точками `with_extension` отрезал бы лишнее.
-        let other = if other.exists() { other } else { refs.join(format!("{}.xlsx", path.file_stem().unwrap().to_string_lossy())) };
-        let Ok(bytes) = std::fs::read(&other) else {
-            println!("{name}: нет образца");
-            continue;
-        };
-        let Ok(mut theirs) = super::super::read(bytes) else {
-            println!("{name}: образец не читается");
-            continue;
-        };
-        let theirs = theirs.remove(0).body.sheet;
-        if ours.pages().len() != theirs.pages().len() {
-            println!("{name}: ЛИСТОВ {} и {}", ours.pages().len(), theirs.pages().len());
-        }
+        let other = refs.join(path.with_extension("xlsx").file_name().unwrap());
+        let bytes = std::fs::read(&other).unwrap_or_else(|e| panic!("{}: {e}", other.display()));
+        let theirs = super::super::read(bytes).unwrap_or_else(|e| panic!("{}: {e}", other.display())).remove(0).body.sheet;
+        assert_eq!(ours.pages().len(), theirs.pages().len(), "{name}: число листов");
         let mut shown = 0;
         for (a, b) in ours.pages().iter().zip(theirs.pages()) {
+            assert_eq!(a.name, b.name, "{name}: имя листа");
             let mut places: std::collections::BTreeSet<Pos> = a.cells().map(|c| c.0).collect();
             places.extend(b.cells().map(|c| c.0));
             for p in places {
@@ -137,4 +127,6 @@ fn real_workbooks() {
         }
     }
     println!("ячеек {total}, формул {formulas}, расхождений {wrong}");
+    assert!(total > 0, "нет ячеек для сравнения с LibreOffice");
+    assert_eq!(wrong, 0, "книги расходятся с образцами LibreOffice");
 }

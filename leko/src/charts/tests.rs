@@ -111,8 +111,7 @@ fn real_charts() {
     let mut count = 0;
     for path in std::fs::read_dir(&dir)
         .unwrap()
-        .flatten()
-        .map(|p| p.path())
+        .map(|p| p.unwrap().path())
         .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("xlsx" | "numbers")))
     {
         let name = path.file_stem().unwrap().to_str().unwrap();
@@ -130,6 +129,7 @@ fn real_charts() {
                 n += 1;
             }
         }
+        assert!(n > 0, "{name}: не прочитано ни одной диаграммы");
         if name == "demo" {
             assert_eq!(n, 10);
         }

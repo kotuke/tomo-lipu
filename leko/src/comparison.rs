@@ -63,15 +63,19 @@ pub(super) fn record(pages: &[Raw], sheet: &Sheet, kept: &HashMap<(usize, Pos), 
 #[ignore = "нужны книги для сравнения в OFFICE"]
 fn real_workbooks_compare_formulas() {
     let dir = std::env::var("OFFICE").unwrap();
-    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|f| f.path()).filter(|p| p.is_file()).collect();
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect();
     files.sort();
     TOTAL.set(Some(Counts::default()));
     let mut read = 0;
     for file in files {
         println!("FILE {}", file.file_name().unwrap().to_string_lossy());
-        if read_old(std::fs::read(file).unwrap()).is_ok() {
-            read += 1;
+        match read_old(std::fs::read(file).unwrap()) {
+            Ok(_) => read += 1,
+            Err(e) => println!("отказ: {e}"),
         }
     }
-    println!("Прочитано {read}: {:?}", TOTAL.take().unwrap());
+    let counts = TOTAL.take().unwrap();
+    println!("Прочитано {read}: {counts:?}");
+    assert!(counts.all > 0, "нет формул с сохранённым результатом для сравнения");
+    assert_eq!(counts.different + counts.old_different, 0, "пересчёт расходится с сохранёнными результатами");
 }

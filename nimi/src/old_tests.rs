@@ -224,16 +224,18 @@ fn real_documents() {
     std::fs::create_dir_all(dir.join("out")).unwrap();
     let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
     files.sort();
+    let mut checked = 0;
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let bytes = std::fs::read(&path).unwrap();
         let started = std::time::Instant::now();
-        let got = std::panic::catch_unwind(|| crate::old::read(bytes));
+        let got = crate::old::read(bytes);
         let slow = if started.elapsed().as_secs_f32() > 1.0 { format!(" МЕДЛЕННО {:?}", started.elapsed()) } else { String::new() };
         match got {
-            Err(_) => println!("{name}: ПАНИКА"),
-            Ok(Err(e)) => println!("{name}: отказ: {e}{slow}"),
-            Ok(Ok(mut d)) => {
+            Err(e) if std::env::var_os("REF").is_none() => println!("{name}: отказ: {e}{slow}"),
+            Err(e) => panic!("{name}: отказ при наличии образцов: {e}"),
+            Ok(mut d) => {
+                checked += 1;
                 let d = d.remove(0);
                 let e = &d.body.edit;
                 std::fs::write(dir.join("out").join(format!("{name}.txt")), d.body.plain()).unwrap();
@@ -252,6 +254,7 @@ fn real_documents() {
             }
         }
     }
+    assert!(checked > 0, "нет проверенных документов");
 }
 
 /// Сверяет строение с тем, что LibreOffice записал в `$REF/*.docx`: вид каждого абзаца и начертания.
@@ -259,7 +262,7 @@ fn compare(name: &str, ours: &crate::Text, path: &std::path::Path) {
     let Ok(dir) = std::env::var("REF") else { return };
     let file = std::path::Path::new(&dir).join(format!("{}.docx", path.file_stem().unwrap().to_string_lossy()));
     let Some(mut theirs) = std::fs::read(file).ok().and_then(|b| crate::docx::read(b).ok()) else {
-        return println!("{name}: нет образца");
+        panic!("{name}: образец не найден или не читается");
     };
     let lines = |t: &crate::Text| -> Vec<(String, String, String)> {
         let anchors = t.anchors();
@@ -287,25 +290,9 @@ fn compare(name: &str, ours: &crate::Text, path: &std::path::Path) {
             .collect()
     };
     let (a, b) = (lines(ours), lines(&theirs.remove(0).body));
-    let mut kinds: std::collections::HashMap<&str, Vec<&(String, String, String)>> = Default::default();
-    b.iter().for_each(|l| kinds.entry(&l.0).or_default().push(l));
-    let (mut known, mut wrong) = (0, 0);
-    for l in &a {
-        let Some(other) = kinds.get(l.0.as_str()) else { continue };
-        known += 1;
-        if !other.iter().any(|o| o.1 == l.1 && o.2 == l.2) {
-            wrong += 1;
-            if wrong <= 5 {
-                println!(
-                    "   {}: {} {} | {} {}",
-                    l.0.chars().take(40).collect::<String>(),
-                    l.1,
-                    l.2.chars().take(60).collect::<String>(),
-                    other[0].1,
-                    other[0].2.chars().take(60).collect::<String>()
-                );
-            }
-        }
+    // Сравниваем по порядку: поиск по тексту пропускал утраченные и повторяющиеся абзацы.
+    assert_eq!(a.len(), b.len(), "{name}: число непустых абзацев");
+    for (i, (line, reference)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(line, reference, "{name}: абзац {}", i + 1);
     }
-    println!("{name}: СТРОЕНИЕ абзацев {} и {}, узнано {known}, иначе {wrong}", a.len(), b.len());
 }

@@ -177,8 +177,13 @@ impl<B: Body> Library<B> {
                 g.signed();
                 g.send::<B>(Job::SignedIn);
                 for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
-                    if l.trouble.is_some() {
+                    if l.trouble.is_some() || l.refused.is_some() {
+                        // Доступ мог вернуться без новой локальной правки. Перед повторной
+                        // отправкой сверяемся с облаком: за время входа файл мог измениться.
                         l.trouble = None;
+                        l.refused = None;
+                        l.refusals = 0;
+                        l.pulled = None;
                         l.fails = 0;
                         l.next = t;
                     }
@@ -402,7 +407,7 @@ impl<B: Body> Library<B> {
     }
 
     fn create(&mut self, g: &mut Google<Cl<B>>, id: &str) {
-        let Some(d) = self.docs.iter().find(|d| d.id == id && d.link.is_none() && d.file.is_none()) else { return };
+        let Some(d) = self.docs.iter().find(|d| d.id == id && d.link.is_none() && d.file.is_none() && d.upload.is_none()) else { return };
         if !self.creating.iter().any(|c| c == id) {
             self.creating.push(id.to_owned());
             g.send::<B>(Job::Create { doc: id.to_owned(), title: d.title.clone(), kind: d.body.kind() });
@@ -605,7 +610,7 @@ impl<B: Body> Library<B> {
 
     /// Отправка без ожидания паузы: приложение закрывается.
     pub(crate) fn hurry(&mut self) {
-        self.held = None;
+        // Незавершённую правку вправе отпустить только тот, кто её начал.
         self.hurry_files();
         for l in self.docs.iter_mut().filter_map(|d| d.link.as_mut()) {
             l.last_edit = f64::NEG_INFINITY;
@@ -695,6 +700,7 @@ pub(crate) mod tests {
         files: BTreeMap<String, (String, String)>,
         fail: BTreeMap<String, ApiError>,
         pushes: BTreeMap<String, usize>,
+        reject_once: BTreeMap<String, ApiError>,
     }
 
     static SERVER: LazyLock<Mutex<Server>> = LazyLock::new(Mutex::default);
@@ -739,6 +745,9 @@ pub(crate) mod tests {
         fn push(&self, _: &Api, file: &str, requests: Vec<Value>) -> Result<(), ApiError> {
             server(|s| {
                 *s.pushes.entry(file.into()).or_default() += 1;
+                if let Some(e) = s.reject_once.remove(file) {
+                    return Err(e);
+                }
                 let (_, text) = s.files.get_mut(file).ok_or(ApiError::Missing)?;
                 *text = requests[0].as_str().unwrap().to_owned();
                 Ok(())
@@ -843,6 +852,43 @@ pub(crate) mod tests {
         lib.current = 1 - id;
         run(&mut lib, &mut t, |l| !l.is_ahead(id));
         assert_eq!(text("restart"), "one more");
+    }
+
+    #[test]
+    fn signing_in_again_sends_the_rejected_edit_without_retyping_it() {
+        let file = "denied-then-signed-in";
+        let dir = Temp::new(file);
+        let mut lib = linked(&dir, file, "one");
+        server(|s| s.reject_once.insert(file.into(), ApiError::Denied("no access".into())));
+        let mut t = 0.0;
+        lib.doc_mut().0.push_str(" two");
+        run(&mut lib, &mut t, |l| says(l, "Google denied access"));
+        assert_eq!(text(file), "one");
+        let mut g = lib.google.take().unwrap();
+        lib.on_event(&mut g, Event::SignedIn(Vec::new()), t, 0, &mut |_| Ok(()));
+        lib.google = Some(g);
+        run(&mut lib, &mut t, |l| says(l, "Saved"));
+        assert_eq!(text(file), "one two");
+        assert_eq!(server(|s| s.pushes[file]), 2);
+    }
+
+    #[test]
+    fn a_changed_sheet_between_pull_and_push_goes_through_conflict_resolution() {
+        let file = "busy-before-write";
+        let dir = Temp::new(file);
+        let mut lib = linked(&dir, file, "initial");
+        server(|s| s.reject_once.insert(file.into(), ApiError::Busy));
+        let mut t = 0.0;
+        lib.doc_mut().0 = "1300".into();
+        run(&mut lib, &mut t, |_| server(|s| s.pushes.contains_key(file)));
+        server(|s| s.files.get_mut(file).unwrap().1 = "1250".into());
+        run(&mut lib, &mut t, |l| l.clash().is_some());
+        assert_eq!(text(file), "1250");
+        assert_eq!(lib.doc().0, "1300");
+        lib.resolve(Side::Google, t, 0);
+        run(&mut lib, &mut t, |l| says(l, "Saved"));
+        assert_eq!(server(|s| s.pushes[file]), 1);
+        assert_eq!(lib.doc().0, "1250");
     }
 
     #[test]

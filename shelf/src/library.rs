@@ -15,7 +15,7 @@ use rune::{Icon, TextEdit, Tx, WakeKey, WindowPlacement};
 
 use crate::find::Find;
 use crate::google::{Cloud, Drive, Google, Link, Opened, Wish};
-use crate::icloud::{FileLink, Icloud, Joining, Putting, extension};
+use crate::icloud::{FileLink, Icloud, Joining, Putting, Upload, extension};
 use crate::ooxml::Losses;
 use crate::tr;
 use crate::updates::{Feed, Updates};
@@ -224,18 +224,20 @@ pub struct Doc<B: Body> {
     pub link: Option<Link<B::Cloud>>,
     /// Файл в iCloud Drive, который документ правит на месте.
     pub file: Option<FileLink>,
+    /// Первая отправка: до ответа сервера нельзя ни считать файл своим, ни забывать путь.
+    pub(crate) upload: Option<Upload>,
     pub(crate) body: B,
     /// Версия содержимого, которую полка уже заметила.
     pub(crate) seen: u64,
     pub(crate) dirty: bool,
     /// Файл уже отправлен в корзину: запись вернула бы его обратно.
-    leaving: bool,
+    pub(crate) leaving: bool,
 }
 
 impl<B: Body> Doc<B> {
     pub fn new(id: impl Into<String>, title: impl Into<String>, modified: i64, body: B) -> Self {
         let seen = body.revision();
-        Self { id: id.into(), title: title.into(), modified, link: None, file: None, body, seen, dirty: true, leaving: false }
+        Self { id: id.into(), title: title.into(), modified, link: None, file: None, upload: None, body, seen, dirty: true, leaving: false }
     }
 
     fn to_text(&self) -> String {
@@ -251,7 +253,19 @@ impl<B: Body> Doc<B> {
         if let (Some(file), Some(fields)) = (&self.file, v.as_object_mut()) {
             fields.push(("file".into(), file.save(self.seen)));
         }
+        if let (Some(upload), Some(fields)) = (&self.upload, v.as_object_mut()) {
+            fields.push(("upload".into(), upload.save()));
+        }
         v.to_string()
+    }
+
+    pub(crate) fn store(&mut self, folder: &Path) -> io::Result<()> {
+        if self.leaving {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        write(folder, &self.id, &self.to_text())?;
+        self.dirty = false;
+        Ok(())
     }
 
     fn from_text(id: &str, text: &str) -> Option<Self> {
@@ -273,6 +287,8 @@ impl<B: Body> Doc<B> {
         doc.file = v.get("file").map(|f| FileLink::load(f, seen).ok_or(())).transpose().ok()?;
         if let Some(l) = &mut doc.file {
             l.reread = doc.body.is_outdated();
+        } else if doc.link.is_none() {
+            doc.upload = v.get("upload").map(|u| Upload::load(u).ok_or(())).transpose().ok()?;
         }
         Some(doc)
     }
@@ -324,8 +340,6 @@ pub struct Library<B: Body> {
     pub(crate) server: Option<Icloud>,
     pub(crate) joining: Joining,
     pub(crate) putting: Putting,
-    /// Документы, которые сейчас сохраняются на сервер новым файлом.
-    pub(crate) sending: Vec<String>,
     /// `None`, пока Google не подключили.
     pub(crate) drive: Option<Drive>,
     pub(crate) drive_dirty: bool,
@@ -423,7 +437,6 @@ impl<B: Body> Library<B> {
             server: None,
             joining: Joining::default(),
             putting: Putting::default(),
-            sending: Vec::new(),
             drive: None,
             drive_dirty: false,
             asking: None,
@@ -746,9 +759,8 @@ impl<B: Body> Library<B> {
         let Some(folder) = &self.folder else { return false };
         let mut failed = None;
         for d in self.docs.iter_mut().filter(|d| d.dirty && !d.leaving) {
-            match write(folder, &d.id, &d.to_text()) {
-                Ok(()) => d.dirty = false,
-                Err(e) => failed = Some(e),
+            if let Err(e) = d.store(folder) {
+                failed = Some(e);
             }
         }
         // Папку здесь не создаём: по её отсутствию полка узнаёт первый запуск.

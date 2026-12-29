@@ -185,20 +185,25 @@ fn what_excel_must_do_itself_is_refused() {
 fn real_workbooks_take_new_rows() {
     let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
     std::fs::create_dir_all(dir.join("out")).unwrap();
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")))
+        .collect();
     files.sort();
     let (mut good, mut bad) = (0, 0);
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let bytes = std::fs::read(&path).unwrap();
-        let Ok(mut d) = read(bytes.clone()) else { continue };
-        let mut b = d.remove(0).body;
+        let mut b = read(bytes.clone()).unwrap_or_else(|e| panic!("{name}: {e}")).remove(0).body;
         let last = b.sheet.last_used();
-        // Сначала без вставки: файл, который не правится и так, ничего не скажет.
-        b.sheet.set(Pos::new(last.row + 1, 0), "77");
-        let plain = patch(&b, bytes.clone(), "").and_then(|out| if is_same(&b, &read(out)?.remove(0).body) { Ok(()) } else { Err("иначе".into()) });
-        if plain.is_err() {
-            continue;
+        // Отказ записи допустим, расхождение после успешной записи — нет, даже до вставки.
+        if last.row + 1 < ROWS {
+            b.sheet.set(Pos::new(last.row + 1, 0), "77");
+            match patch(&b, bytes.clone(), "") {
+                Ok(out) => assert!(is_same(&b, &read(out).unwrap().remove(0).body), "{name}: расходится простая правка"),
+                Err(e) => println!("{name}: простая правка: отказ: {e}"),
+            }
         }
         type Step = Box<dyn Fn(&mut Sheet) -> bool>;
         let mut steps: Vec<(&str, Step)> = Vec::new();
@@ -211,13 +216,14 @@ fn real_workbooks_take_new_rows() {
         })));
         for (what, f) in steps {
             let mut b = read(bytes.clone()).unwrap().remove(0).body;
-            if !f(&mut b.sheet) {
+            let before = b.sheet.revision();
+            if !f(&mut b.sheet) || b.sheet.revision() == before {
+                println!("{name}: {what}: нет изменений");
                 continue;
             }
-            match std::panic::catch_unwind(|| patch(&b, bytes.clone(), "")) {
-                Err(_) => println!("{name}: {what}: ПАНИКА"),
-                Ok(Err(e)) => println!("{name}: {what}: отказ: {e}"),
-                Ok(Ok(out)) => {
+            match patch(&b, bytes.clone(), "") {
+                Err(e) => println!("{name}: {what}: отказ: {e}"),
+                Ok(out) => {
                     let back = read(out.clone()).unwrap().remove(0).body;
                     if is_same(&b, &back) {
                         good += 1;
@@ -236,6 +242,8 @@ fn real_workbooks_take_new_rows() {
         }
     }
     println!("верно {good}, разошлось {bad}");
+    assert_eq!(bad, 0, "правки XLSX разошлись с прочитанным файлом");
+    assert!(good > 0, "нет проверенных правок XLSX");
 }
 
 /// Сверяет `$OFFICE/out` с тем, что после своего пересчёта записал LibreOffice в `$OFFICE/lo`.
@@ -244,18 +252,26 @@ fn real_workbooks_take_new_rows() {
 fn libreoffice_agrees() {
     let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
     let (mut cells, mut wrong, mut files) = (0, 0, 0);
-    for e in std::fs::read_dir(dir.join("lo")).unwrap() {
+    // Начинаем с исходных книг, чтобы не пропустить файл, который LibreOffice не пересчитал.
+    for e in std::fs::read_dir(dir.join("out")).unwrap() {
         let path = e.unwrap().path();
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlsx")) {
+            continue;
+        }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let Ok(mut theirs) = read(std::fs::read(&path).unwrap()) else { continue };
-        let ours = read(std::fs::read(dir.join("out").join(&name)).unwrap()).unwrap().remove(0).body.sheet;
-        let theirs = theirs.remove(0).body.sheet;
+        let open = |p| {
+            let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("{name}: {e}"));
+            read(bytes).unwrap_or_else(|e| panic!("{name}: {e}")).remove(0).body.sheet
+        };
+        let (ours, theirs) = (open(path), open(dir.join("lo").join(&name)));
+        assert_eq!(ours.pages().len(), theirs.pages().len(), "{name}: число листов");
         files += 1;
         let mut shown = 0;
         for (a, b) in ours.pages().iter().zip(theirs.pages()) {
+            assert_eq!(a.name, b.name, "{name}: имя листа");
             for (p, input, _) in a.cells().filter(|c| c.1.starts_with('=')) {
                 cells += 1;
-                if !near(&a.value(p), &b.value(p)) && a.display(p) != b.display(p) {
+                if !b.input(p).starts_with('=') || !near(&a.value(p), &b.value(p)) {
                     wrong += 1;
                     shown += 1;
                     if shown < 4 {
@@ -266,6 +282,8 @@ fn libreoffice_agrees() {
         }
     }
     println!("файлов {files}, формул {cells}, иначе {wrong}");
+    assert!(cells > 0, "нет формул для сравнения с LibreOffice");
+    assert_eq!(wrong, 0, "формулы расходятся с LibreOffice");
 }
 
 /// Программы, которые сами не считают, показывают записанное в файле: после удаления это новые суммы.

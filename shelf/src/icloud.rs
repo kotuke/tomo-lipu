@@ -5,8 +5,9 @@
 //! Открытого API у iCloud нет, но сами файлы лежат на диске, а синхронизирует их macOS. Чтение может
 //! ждать загрузки из сети, поэтому с диском работают только фоновые потоки.
 
+use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -237,7 +238,7 @@ enum Fail {
 }
 
 enum Event {
-    Listed(Result<Vec<Item>, NoList>),
+    Listed { generation: usize, got: Result<Snapshot, NoList> },
     Opened { path: String, copy: bool, got: Result<Found, String> },
     Looked { doc: String, got: Result<Look, Trouble> },
     /// `shape` это строение документа, каким оно ушло в файл.
@@ -246,8 +247,8 @@ enum Event {
     Joined(Result<Box<Server>, String>),
     /// Чем кончился вход в браузере. `None`, если его отменили.
     Signed(Option<Result<Box<Server>, String>>),
-    Folders(Result<Vec<Folder>, String>),
-    Put { doc: String, seen: u64, shape: Option<Value>, done: Result<Placed, String> },
+    Folders { request: usize, got: Result<Vec<Folder>, String> },
+    Put { doc: String, attempt: usize, done: Result<Placed, Refusal> },
 }
 
 /// Папка, в которую можно положить документ.
@@ -258,13 +259,48 @@ pub(crate) struct Folder {
     pub label: String,
 }
 
-/// Новый файл на сервере.
-struct Placed {
+/// Пока сервер не подтвердил создание, это намерение в том же JSON, что и сам документ.
+/// После потери ответа путь менять нельзя: предыдущий PUT мог уже создать файл.
+pub(crate) struct Upload {
+    account: String,
     path: String,
-    place: String,
-    /// Имя могло оказаться занято, и файл получил другое.
     title: String,
+    /// Перебираем имена только после однозначного отказа первой попытки.
+    number: Option<usize>,
+    attempt: Option<usize>,
+    next: f64,
+    trouble: Option<String>,
+}
+
+impl Upload {
+    pub(crate) fn save(&self) -> Value {
+        json!({ "account": self.account.clone(), "path": self.path.clone(), "title": self.title.clone() })
+    }
+
+    pub(crate) fn load(v: &Value) -> Option<Self> {
+        let text = |k: &str| Some(v.get(k)?.as_str()?.to_owned());
+        Some(Self {
+            account: text("account")?, path: text("path")?, title: text("title")?,
+            number: None, attempt: None, next: 0.0, trouble: None,
+        })
+    }
+
+    fn another_name(&mut self) -> bool {
+        let Some(n) = self.number.filter(|n| *n < 50) else { return false };
+        let suffix = format!(" {}", n + 1);
+        let base: String = file_name(&self.title).chars().take(120 - suffix.len()).collect();
+        let folder = self.path.rsplit_once('/').map_or("", |(f, _)| f);
+        self.path = format!("{folder}/{base}{suffix}.{}", extension(&self.path));
+        self.number = Some(n + 1);
+        true
+    }
+}
+
+struct Placed {
+    place: String,
     stamp: Stamp,
+    seen: u64,
+    shape: Option<Value>,
 }
 
 /// Окошко «куда сохранить».
@@ -275,6 +311,15 @@ pub(crate) struct Putting {
     pub search: TextEdit,
     /// `None`, пока список не пришёл.
     pub folders: Option<Result<Vec<Folder>, String>>,
+    /// В корне предлагаем также уже известные вложенные папки. Стрелка открывает один уровень.
+    pub parents: Vec<Folder>,
+    pub more: usize,
+    request: usize,
+}
+
+enum Snapshot {
+    Disk(Vec<Item>),
+    Server(server::Branches),
 }
 
 /// Почему список не пришёл.
@@ -359,6 +404,11 @@ pub(crate) struct Icloud {
     home: PathBuf,
     /// `None`, пока iCloud не подключили.
     tree: Option<Drive>,
+    /// Папки, в которые не заглянули при обновлении. Раскрытия во время запроса ждут своей очереди.
+    deferred: HashSet<String>,
+    pending: Vec<String>,
+    /// Запоздалый список от прежнего входа нельзя добавлять к новому дереву.
+    generation: usize,
     trouble: Option<String>,
     pub(crate) locked: bool,
     /// Сервер, который приложение знает само.
@@ -400,6 +450,9 @@ impl Icloud {
             keys,
             home,
             tree,
+            deferred: HashSet::new(),
+            pending: Vec::new(),
+            generation: 0,
             trouble: None,
             locked: false,
             service: None,
@@ -440,10 +493,6 @@ impl Icloud {
             Place::Server(Some(s)) => s.user.clone(),
             _ => String::new(),
         }
-    }
-
-    fn every(&self) -> f64 {
-        if matches!(self.place, Place::Disk(_)) { EVERY } else { EVERY_AFAR }
     }
 
     pub(crate) fn keep(&mut self) {
@@ -567,26 +616,14 @@ impl Place {
         if matches!(self, Self::Disk(_)) { STATE_FILE } else { SERVER_FILE }
     }
 
-    fn list<B: Body>(&self) -> Result<Vec<Item>, NoList> {
-        let takes = |ext: &str| B::kind_of(ext).is_some();
+    fn list<B: Body>(&self, folder: &str, open: &HashSet<String>) -> Result<Snapshot, NoList> {
         match self {
             Self::Disk(base) => {
                 let foreign: Vec<_> = B::KINDS.iter().filter_map(|k| B::foreign(k.foreign?.ext)).map(|(f, _)| f).collect();
-                Ok(list(base, &takes, &foreign)?)
+                Ok(Snapshot::Disk(list(base, &|ext| B::kind_of(ext).is_some(), &foreign)?))
             }
-            Self::Server(None) => Ok(Vec::new()),
-            Self::Server(Some(s)) => {
-                let ours = |name: &str| {
-                    let ext = extension(name);
-                    takes(&ext) || B::foreign(&ext).is_some()
-                };
-                let found = s.list()?;
-                let item = |(e, parent): (server::Entry, String)| {
-                    let name = if e.folder { e.name } else { stem(&e.name) };
-                    Item::new(e.path, name, if parent.is_empty() { ROOT.to_owned() } else { parent }, e.folder)
-                };
-                Ok(found.into_iter().filter(|(e, _)| e.folder || ours(&e.name)).map(item).collect())
-            }
+            Self::Server(None) => Err(Refusal::SignIn.into()),
+            Self::Server(Some(s)) => Ok(Snapshot::Server(s.list(folder, open)?)),
         }
     }
 
@@ -670,33 +707,51 @@ impl Place {
     }
 }
 
-/// Сохраняет документ новым файлом. Занятое имя получает номер.
-fn create<B: Body>(s: &Server, folder: &str, title: &str, ext: &str, body: &Value) -> Result<Placed, String> {
-    const TRIES: usize = 50;
-    let body = B::load(body).ok_or_else(|| tr!("The document can’t be read back.").to_owned())?;
-    let bytes = body.export(title)?;
-    let place = B::import_file(ext, bytes.clone())?.into_iter().next().map(|d| d.place).unwrap_or_default();
-    for n in 1..=TRIES {
-        let title = if n == 1 { title.to_owned() } else { format!("{title} {n}") };
-        let path = format!("{folder}/{}.{ext}", file_name(&title));
-        match s.create(&path, &bytes) {
-            Ok(mark) => return Ok(Placed { stamp: afar(&mark, &bytes), path, place, title }),
-            Err(Refusal::Changed) => {}
-            Err(e) => return Err(e.text()),
-        }
-    }
-    Err(tr!("There is already a file named “{}” in this folder.", title))
+/// Только создание (`If-None-Match: *`), в том числе при повторе после перезапуска.
+fn create<B: Body>(s: &Server, path: &str, title: &str, body: &Value, seen: u64, shape: Option<Value>) -> Result<Placed, Refusal> {
+    let body = B::load(body).ok_or_else(|| Refusal::Said(tr!("The document can’t be read back.").to_owned()))?;
+    let bytes = body.export(title).map_err(Refusal::Said)?;
+    s.check_upload(bytes.len())?;
+    let docs = B::import_file(&extension(path), bytes.clone()).map_err(Refusal::Said)?;
+    let place = docs.into_iter().next().map(|d| d.place).unwrap_or_default();
+    let mark = s.create(path, &bytes)?;
+    Ok(Placed { place, stamp: afar(&mark, &bytes), seen, shape })
 }
 
-/// Папки из полного списка вместе с путём до них.
-fn labels(all: Vec<(server::Entry, String)>) -> Vec<Folder> {
-    let mut out: Vec<Folder> = Vec::new();
-    for (e, parent) in all.into_iter().filter(|(e, _)| e.folder) {
-        // Родитель в списке всегда раньше.
-        let above = out.iter().find(|f| f.path == parent).map(|f| format!("{} / ", f.label));
-        out.push(Folder { label: above.unwrap_or_default() + &e.name, path: e.path });
+/// Заменяем только содержимое прочитанных папок. Обход от корня оставляет кэш других ветвей,
+/// но убирает целиком ветвь, которую удалили на сервере.
+fn merge<B: Body>(d: &mut Drive, deferred: &mut HashSet<String>, mut got: server::Branches, whole: bool) {
+    let refresh = got.folders.contains_key(ROOT);
+    let mut later = HashSet::new();
+    let mut items = Vec::new();
+    let mut parents = vec![ROOT.to_owned()];
+    while let Some(parent) = parents.pop() {
+        let from = items.len();
+        if let Some(entries) = got.folders.remove(&parent) {
+            for e in entries {
+                let name = if e.folder {
+                    e.name
+                } else {
+                    let ext = extension(&e.name);
+                    if B::kind_of(&ext).is_none() && B::foreign(&ext).is_none() {
+                        continue;
+                    }
+                    stem(&e.name)
+                };
+                items.push(Item::new(e.path, name, parent.clone(), e.folder));
+            }
+        } else {
+            if !parent.is_empty() && (refresh || deferred.contains(&parent) || !d.has(&parent)) {
+                later.insert(parent.clone());
+            }
+            items.extend(d.kids(&parent).cloned());
+        }
+        parents.extend(items[from..].iter().filter(|f| f.folder).map(|f| f.id.clone()));
     }
-    out
+    *deferred = later;
+    // Пока папка не прочитана, нельзя отсеять её как пустую.
+    d.whole = whole || !deferred.is_empty();
+    d.fill(Listing::new(String::new(), items));
 }
 
 fn open<B: Body>(place: &Place, path: &str) -> Result<Found, String> {
@@ -736,6 +791,9 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     if new == bytes {
         return Ok(stamp);
     }
+    if let Place::Server(Some(server)) = &s.at {
+        server.check_upload(new.len()).map_err(|e| Fail::Refused(e.text()))?;
+    }
     // Перечитываем то, что получилось: в файл попадает только то, что видно в окне.
     let mut back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?;
     let at = back.iter().position(|d| d.place == s.place);
@@ -766,8 +824,12 @@ fn replace(file: &Path, home: &Path, bytes: &[u8]) -> io::Result<()> {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let temp = home.join(format!(".icloud-{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     let done = fs::copy(file, &temp)
-        .and_then(|_| fs::write(&temp, bytes))
-        .and_then(|()| fs::File::open(&temp)?.sync_all())
+        .and_then(|_| {
+            // Windows требует право на запись для FlushFileBuffers. До замены закрываем дескриптор.
+            let mut out = fs::OpenOptions::new().write(true).truncate(true).open(&temp)?;
+            out.write_all(bytes)?;
+            out.sync_all()
+        })
         .and_then(|()| fs::rename(&temp, file));
     if done.is_err() {
         let _ = fs::remove_file(&temp);
@@ -905,11 +967,18 @@ impl<B: Body> Library<B> {
 
     /// То же для сервера, который приложение знает само: входят в него через браузер.
     pub fn with_service(self, app: &str, service: Service) -> Self {
-        let mut lib = self.with_server(app);
-        if let Some(c) = &mut lib.server {
+        self.with_server(app).use_service(service)
+    }
+
+    fn use_service(mut self, service: Service) -> Self {
+        if let Some(c) = &mut self.server {
             c.service = Some(service);
+            // Условия сервиса относятся и к соединению, восстановленному с диска.
+            if let Place::Server(Some(s)) = &mut c.place {
+                s.max_upload_mib = service.max_upload_mib;
+            }
         }
-        lib
+        self
     }
 
     fn files(&self, spot: Spot) -> Option<&Icloud> {
@@ -945,17 +1014,27 @@ impl<B: Body> Library<B> {
         }
         let mut next = f64::INFINITY;
         if let Some(d) = c.tree.as_mut().filter(|d| !d.busy) {
-            if t >= d.next {
+            c.pending.retain(|p| d.is_open(p) && c.deferred.contains(p));
+            if t >= d.next || !c.pending.is_empty() {
                 d.busy = true;
+                let folder = c.pending.pop().unwrap_or_default();
+                let mut open = HashSet::new();
+                if folder.is_empty() && spot == Spot::Server {
+                    d.next = t + EVERY_AFAR;
+                    open.extend(d.folders().filter(|f| d.is_open(&f.id)).map(|f| f.id.clone()));
+                }
                 let place = c.place.clone();
-                c.work(move || {
-                    Event::Listed(place.list::<B>())
-                });
+                let generation = c.generation;
+                c.work(move || Event::Listed { generation, got: place.list::<B>(&folder, &open) });
             } else {
                 next = d.next;
             }
         }
         for i in 0..self.docs.len() {
+            if spot == Spot::Server && self.docs[i].upload.is_some() {
+                next = next.min(self.send_upload(&mut c, i, t));
+                changed |= self.docs[i].upload.is_none();
+            }
             if self.docs[i].file.as_ref().is_some_and(|l| l.spot() == spot) {
                 next = next.min(self.tend(&mut c, i, t));
             }
@@ -1021,44 +1100,54 @@ impl<B: Body> Library<B> {
         match e {
             Event::Joined(got) => self.joined(c, got, t),
             Event::Signed(got) => self.signed(c, got, t),
-            Event::Folders(got) => {
-                self.putting.folders = self.putting.doc.is_some().then_some(got);
+            Event::Folders { request, got } => {
+                if self.putting.doc.is_none() || self.putting.request != request {
+                    return false;
+                }
+                self.putting.folders = Some(got);
                 true
             }
-            Event::Put { doc, seen, shape, done } => {
-                if let Some((d, shape)) = self.docs.iter_mut().find(|d| d.id == doc).zip(shape).filter(|_| done.is_ok()) {
-                    d.body.synced(&shape);
+            Event::Put { doc, attempt, done } => self.was_put(c, &doc, attempt, done, t),
+            Event::Listed { generation, got } => {
+                if generation != c.generation {
+                    return false;
                 }
-                self.was_put(c, &doc, seen, done, t)
-            }
-            Event::Listed(got) => {
-                let every = c.every();
                 let afar = matches!(c.place, Place::Server(_));
                 let Some(d) = &mut c.tree else { return false };
                 d.busy = false;
-                d.next = t + every;
+                if !afar {
+                    d.next = t + EVERY;
+                }
                 let before = d.to_text();
                 let was = c.trouble.take();
                 c.locked = false;
-                match got {
-                    Ok(items) => d.fill(Listing::new(String::new(), items)),
-                    Err(NoList { why, locked }) => {
-                        c.locked = locked;
-                        // О неудаче говорим один раз, а не при каждом обновлении.
-                        // Без сети список с прошлого раза на месте, а о входе скажет строка в дереве.
-                        if was.is_none() && c.service.is_none() {
-                            let title = if afar { tr!("Can’t open the server") } else { tr!("Can’t open iCloud") };
-                            self.notice = notice(title, why.clone());
-                        }
-                        c.trouble = Some(why);
+                let error = match got {
+                    Ok(Snapshot::Disk(items)) => {
+                        d.fill(Listing::new(String::new(), items));
+                        None
                     }
+                    Ok(Snapshot::Server(mut branches)) => {
+                        let error = branches.trouble.take().map(NoList::from);
+                        merge::<B>(d, &mut c.deferred, branches, c.service.is_some());
+                        error
+                    }
+                    Err(e) => Some(e),
+                };
+                if let Some(NoList { why, locked }) = error {
+                    c.locked = locked;
+                    // Без сети список с прошлого раза на месте, а о входе скажет строка в дереве.
+                    if was.is_none() && c.service.is_none() {
+                        let title = if afar { tr!("Can’t open the server") } else { tr!("Can’t open iCloud") };
+                        self.notice = notice(title, why.clone());
+                    }
+                    c.trouble = Some(why);
                 }
                 let changed = d.to_text() != before;
                 if changed {
                     c.dirty = true;
                     self.due.get_or_insert(t);
                 }
-                changed || was != c.trouble
+                afar || changed || was != c.trouble
             }
             Event::Opened { path, copy, got } => {
                 c.opening.retain(|p| *p != path);
@@ -1202,6 +1291,9 @@ impl<B: Body> Library<B> {
             let place = if Spot::of(&path) == Spot::Icloud { NAME } else { tr!("the cloud") };
             lines.insert(0, tr!("Edits stay in this copy on your Mac. The {} file in {} doesn’t change.", app, place));
             self.notice = Some(Notice { title: tr!("Opened as a copy").into(), lines });
+        } else if let Some(why) = self.upload_warning() {
+            lines.insert(0, why);
+            self.notice = Some(Notice { title: tr!("The file is too large for the server.").into(), lines });
         } else if !lines.is_empty() {
             lines.insert(0, tr!("They stay in the file when you save.").into());
             self.notice = Some(Notice { title: tr!("Some things aren’t shown here").into(), lines });
@@ -1275,6 +1367,20 @@ impl<B: Body> Library<B> {
         self.server.as_ref()?.tree.as_ref()
     }
 
+    pub(crate) fn partial_server_tree(&self) -> bool {
+        self.server.as_ref().is_some_and(|c| !c.deferred.is_empty())
+    }
+
+    pub(crate) fn deferred_folder(&self, id: &str) -> bool {
+        self.server.as_ref().is_some_and(|c| c.deferred.contains(id))
+    }
+
+    pub(crate) fn reload_folder(&mut self, folder: &str) {
+        if let Some(c) = &mut self.server && !c.pending.iter().any(|p| p == folder) {
+            c.pending.push(folder.to_owned());
+        }
+    }
+
     pub(crate) fn files_trouble(&self, spot: Spot) -> Option<&str> {
         self.files(spot)?.trouble.as_deref()
     }
@@ -1322,21 +1428,28 @@ impl<B: Body> Library<B> {
     }
 
     /// Запоминает сервер, который уже принял пароль.
-    fn settle_in(&mut self, c: &mut Icloud, s: Server, t: f64) -> Result<(), String> {
+    fn settle_in(&mut self, c: &mut Icloud, mut s: Server, t: f64) -> Result<(), String> {
+            s.max_upload_mib = c.service.and_then(|s| s.max_upload_mib);
             if let Some(k) = &c.keys {
                 k.write(&s).map_err(|e| tr!("Can’t save the password to the Keychain: {}", e))?;
             }
             fs::create_dir_all(&c.home).and_then(|()| fs::write(c.home.join(ADDRESS_FILE), s.to_text())).map_err(|e| said(&e))?;
-                let other = !matches!(&c.place, Place::Server(Some(old)) if old.address() == s.address());
+                let other = !matches!(&c.place, Place::Server(Some(old)) if old.address() == s.address() && old.user == s.user);
                 c.place = Place::Server(Some(s));
                 (c.trouble, c.locked) = (None, false);
                 c.dirty = true;
                 if other || c.tree.is_none() {
                     c.tree = Some(Drive::default());
+                    c.generation += 1;
+                    c.deferred.clear();
+                    c.pending.clear();
                 }
                 if let Some(d) = &mut c.tree {
                     d.whole = c.service.is_some();
                     d.next = 0.0;
+                }
+                for u in self.docs.iter_mut().filter_map(|d| d.upload.as_mut()) {
+                    u.next = 0.0;
                 }
                 // Документы, которые не пускал прежний пароль, можно сверить сразу.
                 for l in self.docs.iter_mut().filter_map(|d| d.file.as_mut()).filter(|l| l.spot() == Spot::Server) {
@@ -1393,79 +1506,180 @@ impl<B: Body> Library<B> {
 
     /// Есть ли сервер, на который можно сохранить документ `id`.
     pub(crate) fn can_put(&self, id: &str) -> bool {
-        let local = |d: &Doc<B>| d.link.is_none() && d.file.is_none();
-        self.server_tree().is_some() && self.position(id).is_some_and(|i| local(&self.docs[i]))
+        let local = |d: &Doc<B>| d.link.is_none() && d.file.is_none() && d.upload.is_none();
+        self.server_tree().is_some() && self.held.as_deref() != Some(id) && !self.creating.iter().any(|c| c == id)
+            && self.position(id).is_some_and(|i| local(&self.docs[i]))
     }
 
     /// Открывает окошко с папками сервера.
     pub(crate) fn ask_folder(&mut self, id: String) {
         self.putting = Putting { doc: Some(id), ..Putting::default() };
+        self.browse_folder(None);
+    }
+
+    /// Стрелка открывает подпапки, а не сохраняет файл. «Назад» возвращает на предыдущий уровень.
+    pub(crate) fn browse_folder(&mut self, folder: Option<Folder>) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let Some(c) = &mut self.server else { return };
         let Place::Server(Some(s)) = c.place.clone() else { return };
-        let label = |d: &Drive, f: &Item| Some(d.path(&f.id)).filter(|p| !p.is_empty()).map_or(f.name.clone(), |p| format!("{p} / {}", f.name));
-        let folders = |d: &Drive| d.folders().map(|f| Folder { path: f.id.clone(), label: label(d, f) }).collect();
-        let known: Vec<Folder> = c.tree.as_ref().map(folders).unwrap_or_default();
-        let query = c.service.map(|s| s.all_folders);
+        let p = &mut self.putting;
+        if let Some(f) = folder {
+            p.parents.push(f);
+        } else {
+            p.parents.pop();
+        }
+        let parent = p.parents.last().map(|f| f.path.clone()).unwrap_or_default();
+        p.search = TextEdit::default();
+        p.more = 0;
+        p.folders = None;
+        let request = NEXT.fetch_add(1, Ordering::Relaxed);
+        p.request = request;
+        let mut known = Vec::new();
+        if let Some(d) = c.tree.as_ref().filter(|_| parent.is_empty()) {
+            for f in d.folders() {
+                let path = d.path(&f.id);
+                let label = if path.is_empty() { f.name.clone() } else { format!("{path} / {}", f.name) };
+                known.push(Folder { path: f.id.clone(), label });
+            }
+        }
+        let query = c.service.map_or("", |s| s.all_folders);
         c.work(move || {
-            let sorted = |mut f: Vec<Folder>| {
-                f.sort_by_cached_key(|f| f.label.to_lowercase());
-                f
-            };
-            // Папки, которыми уже пользуются, нужны чаще пустых, поэтому стоят выше.
-            let got = match query {
-                Some(q) => s.top_folders(q).map(|top| {
-                    let new = top.into_iter().map(|e| Folder { path: e.path, label: e.name });
-                    let new = new.filter(|f| known.iter().all(|k| k.path != f.path)).collect();
-                    [sorted(known), sorted(new)].concat()
-                }),
-                None => s.list().map(|all| sorted(labels(all))),
-            };
-            Event::Folders(got.map_err(|e| e.text()))
+            let got = s.folders(&parent, query).map(|entries| {
+                // Сначала уже известные папки, затем новые и пустые.
+                known.sort_by_cached_key(|f| f.label.to_lowercase());
+                let paths: HashSet<_> = known.iter().map(|f| &f.path).collect();
+                let mut new: Vec<_> = entries.into_iter().filter(|e| !paths.contains(&e.path))
+                    .map(|e| Folder { path: e.path, label: e.name }).collect();
+                new.sort_by_cached_key(|f| f.label.to_lowercase());
+                known.extend(new);
+                known
+            });
+            Event::Folders { request, got: got.map_err(|e| e.text()) }
         });
     }
 
-    /// Кладёт документ новым файлом в папку сервера.
+    /// Сначала фиксируем адрес назначения вместе с документом. Только потом `follow_one`
+    /// может начать сетевой запрос, даже если пользователь уже нажал «Выйти».
     pub(crate) fn put(&mut self, id: &str, folder: &str) {
         self.putting = Putting::default();
-        let Some(i) = self.position(id) else { return };
-        let d = &self.docs[i];
-        let shape = d.body.shape();
-        let (doc, title, body, seen) = (d.id.clone(), d.title.clone(), d.body.save(), d.body.revision());
-        let (folder, ext) = (folder.trim_end_matches('/').to_owned(), d.body.format().0);
-        let Some(c) = &mut self.server else { return };
-        let Place::Server(Some(s)) = c.place.clone() else { return };
-        if self.sending.contains(&doc) {
+        if !self.can_put(id) {
             return;
         }
-        self.sending.push(doc.clone());
-        c.work(move || Event::Put { doc, seen, shape, done: create::<B>(&s, &folder, &title, ext, &body) });
+        let Some(i) = self.position(id) else { return };
+        let Some(c) = &self.server else { return };
+        let Place::Server(Some(s)) = &c.place else { return };
+        let d = &mut self.docs[i];
+        let path = format!("{}/{}.{}", folder.trim_end_matches('/'), file_name(&d.title), d.body.format().0);
+        d.upload = Some(Upload {
+            account: s.to_text(), path, title: d.title.clone(), number: Some(1), attempt: None, next: 0.0, trouble: None,
+        });
+        self.keep_upload(i);
     }
 
-    fn was_put(&mut self, c: &mut Icloud, doc: &str, seen: u64, done: Result<Placed, String>, t: f64) -> bool {
-        self.sending.retain(|d| d != doc);
+    fn keep_upload(&mut self, i: usize) {
+        let saved = self.folder.as_deref().ok_or(io::ErrorKind::NotFound.into()).and_then(|home| self.docs[i].store(home));
+        if let Err(e) = saved {
+            self.stop_upload(i, e.to_string());
+        }
+    }
+
+    fn stop_upload(&mut self, i: usize, why: String) {
+        self.docs[i].upload = None;
+        self.docs[i].dirty = true;
+        self.due = Some(0.0);
+        // Отказ при выходе не должен исчезнуть вместе с окном.
+        self.closing = None;
+        self.notice = notice(tr!("Can’t save the file"), why);
+    }
+
+    fn send_upload(&mut self, c: &mut Icloud, i: usize, t: f64) -> f64 {
+        let d = &mut self.docs[i];
+        let Some(u) = &mut d.upload else { return f64::INFINITY };
+        let s = match &c.place {
+            Place::Server(s) => s.as_ref(),
+            Place::Disk(_) => None,
+        };
+        let Some(s) = s.filter(|s| s.to_text() == u.account) else {
+            self.stop_upload(i, tr!("The server account changed. Choose where to save the document again.").into());
+            return f64::INFINITY;
+        };
+        if u.attempt.is_some() || d.leaving || self.held.as_ref() == Some(&d.id) {
+            return f64::INFINITY;
+        }
+        if t < u.next {
+            return u.next;
+        }
+        // Поздний ответ от прежнего подключения не должен завершить другую отправку.
+        static ATTEMPT: AtomicUsize = AtomicUsize::new(0);
+        let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        u.attempt = Some(attempt);
+        let (s, doc, path, title) = (s.clone(), d.id.clone(), u.path.clone(), u.title.clone());
+        let (body, seen, shape) = (d.body.save(), d.body.revision(), d.body.shape());
+        c.work(move || Event::Put { doc, attempt, done: create::<B>(&s, &path, &title, &body, seen, shape) });
+        f64::INFINITY
+    }
+
+    fn was_put(&mut self, c: &mut Icloud, doc: &str, attempt: usize, done: Result<Placed, Refusal>, t: f64) -> bool {
+        let Some(i) = self.position(doc) else { return false };
+        let d = &mut self.docs[i];
+        let Some(u) = d.upload.as_mut().filter(|u| u.attempt == Some(attempt)) else { return false };
+        if !matches!(&c.place, Place::Server(Some(s)) if s.to_text() == u.account) {
+            return false;
+        }
+        u.attempt = None;
         match done {
             Ok(p) => {
-                if let Some(d) = self.docs.iter_mut().find(|d| d.id == doc) {
-                    let mut link = FileLink::new(p.path.clone(), p.place, p.title.clone(), true, p.stamp);
-                    // Файл создали мы сами: откладывать прежнюю версию незачем.
-                    link.kept = true;
-                    link.clean = Some(seen);
-                    link.next = t + LOOK_AFAR;
-                    d.file = Some(link);
-                    d.title = p.title;
-                    d.dirty = true;
+                let name = stem(&u.path);
+                if let Some(shape) = p.shape {
+                    d.body.synced(&shape);
+                }
+                let mut link = FileLink::new(u.path.clone(), p.place, name.clone(), true, p.stamp);
+                // Не затираем переименование или новую правку, сделанные во время PUT.
+                link.kept = true;
+                link.clean = Some(p.seen);
+                link.next = t + LOOK_AFAR;
+                d.file = Some(link);
+                if d.title == u.title {
+                    d.title = name;
                 }
                 if let Some(tree) = &mut c.tree {
                     tree.next = t;
-                    let folder = p.path.rsplit_once('/').map_or("", |(f, _)| f);
+                    let folder = u.path.rsplit_once('/').map_or("", |(f, _)| f);
                     tree.unfold(folder);
                     tree.reveal(folder);
                 }
                 c.dirty = true;
-                self.due.get_or_insert(t);
             }
-            Err(why) => self.notice = notice(tr!("Can’t save the file"), format!("{why} {}", tr!("Your version is safe on this Mac."))),
+            Err(Refusal::Changed) if u.another_name() => {
+                self.keep_upload(i);
+                return true;
+            }
+            Err(e @ (Refusal::Busy | Refusal::Offline | Refusal::SignIn)) => {
+                u.number = None;
+                u.trouble = Some(e.text());
+                u.next = if e == Refusal::SignIn {
+                    c.locked = true;
+                    c.trouble = u.trouble.clone();
+                    f64::INFINITY
+                } else {
+                    t + LOOK_AFAR
+                };
+                return true;
+            }
+            Err(e) => {
+                // Даже полное совпадение байтов не доказывает, что файл создали мы.
+                let why = match e {
+                    Refusal::Changed if u.number.is_none() => tr!("Check “{}” on the server. The previous upload may have succeeded. No other copy was created.", u.path),
+                    Refusal::Changed => tr!("There is already a file named “{}” in this folder.", u.path),
+                    e => e.text(),
+                };
+                self.stop_upload(i, format!("{why} {}", tr!("Your version is safe on this Mac.")));
+                return true;
+            }
         }
+        d.upload = None;
+        d.dirty = true;
+        self.due = Some(t);
         true
     }
 
@@ -1498,6 +1712,8 @@ impl<B: Body> Library<B> {
     pub(crate) fn disconnect(&mut self, spot: Spot) {
         let Some(c) = self.files_mut(spot) else { return };
         c.tree = None;
+        c.deferred.clear();
+        c.pending.clear();
         c.trouble = None;
         c.dirty = true;
         c.locked = false;
@@ -1509,6 +1725,12 @@ impl<B: Body> Library<B> {
             let _ = fs::remove_file(c.home.join(ADDRESS_FILE));
             if let Some(k) = &c.keys {
                 k.delete();
+            }
+        }
+        if spot == Spot::Server {
+            for d in self.docs.iter_mut().filter(|d| d.upload.is_some()) {
+                d.upload = None;
+                d.dirty = true;
             }
         }
         for d in self.docs.iter_mut().filter(|d| d.file.as_ref().is_some_and(|l| l.spot() == spot)) {
@@ -1523,7 +1745,11 @@ impl<B: Body> Library<B> {
             && let Some(d) = &mut c.tree
         {
             d.toggle(folder);
+            let load = Spot::of(folder) == Spot::Server && d.is_open(folder) && (d.busy || c.deferred.contains(folder));
             c.dirty = true;
+            if load {
+                self.reload_folder(folder);
+            }
             self.due = Some(0.0);
         }
     }
@@ -1604,14 +1830,18 @@ impl<B: Body> Library<B> {
 
     pub(crate) fn is_file_unsent(&self) -> bool {
         self.docs.iter().any(|d| {
-                d.file.as_ref().is_some_and(|l| {
-                    self.files(l.spot()).is_some()
-                        && l.clean != Some(d.seen)
-                        && l.fails == 0
-                        && l.held.is_none()
-                        && l.refused.as_ref().is_none_or(|(seen, _)| *seen != d.seen)
-                })
+            // Ждём начатую отправку, но не таймер повтора и не новый вход.
+            if let Some(u) = &d.upload {
+                return self.server.is_some() && (u.attempt.is_some() || u.next == 0.0);
+            }
+            d.file.as_ref().is_some_and(|l| {
+                self.files(l.spot()).is_some()
+                    && l.clean != Some(d.seen)
+                    && l.fails == 0
+                    && l.held.is_none()
+                    && l.refused.as_ref().is_none_or(|(seen, _)| *seen != d.seen)
             })
+        })
     }
 
     pub(crate) fn hurry_files(&mut self) {
@@ -1628,12 +1858,31 @@ impl<B: Body> Library<B> {
         })
     }
 
-    pub(crate) fn file_status(&self) -> Option<Status> {
+    /// Уже открытый документ может вернуться с полки без повторного чтения с сервера.
+    fn upload_warning(&self) -> Option<String> {
         let d = self.doc();
-        let l = d.file.as_ref()?;
-        let place = self.place_name(l.spot());
+        let link = d.file.as_ref()?;
+        let limit = self.service()?.max_upload_mib?;
+        if link.spot() != Spot::Server || B::KINDS[d.kind()].new_doc.is_empty() || link.stamp.len <= u64::from(limit) << 20 {
+            return None;
+        }
+        Some(tr!("While the file is larger than {} MiB, edits stay on this computer. Reduce the file size or export a copy.", limit))
+    }
+
+    pub(crate) fn file_status(&self) -> Option<Status> {
         let calm = |text: String| Some(Status { text, bad: false, more: false });
         let act = |text: String| Some(Status { text, bad: true, more: true });
+        let d = self.doc();
+        if let Some(u) = &d.upload {
+            let place = self.place_name(Spot::Server);
+            return if u.trouble.is_some() {
+                act(place.words("Change isn’t in {}", "Change isn’t on the server"))
+            } else {
+                calm(place.words("Saving to {}…", "Saving to the server…"))
+            };
+        }
+        let l = d.file.as_ref()?;
+        let place = self.place_name(l.spot());
         let ahead = l.clean != Some(d.seen);
         match &l.trouble {
             _ if l.held.is_some() => act(tr!("Choose which changes to keep").into()),
@@ -1641,12 +1890,20 @@ impl<B: Body> Library<B> {
             Some(Trouble::Missing | Trouble::NoPlace) => act(place.words("Not found in {}", "Not found on the server")),
             Some(Trouble::Disk(_)) => act(tr!("Can’t reach the file").into()),
             None if ahead => calm(place.words("Saving to {}…", "Saving to the server…")),
+            None if self.upload_warning().is_some() => act(tr!("The file is too large for the server.").into()),
             None => calm(place.words("Saved in {}", "Saved on the server")),
         }
     }
 
     pub(crate) fn file_status_press(&mut self) {
         let i = self.current;
+        if let Some(u) = &mut self.docs[i].upload {
+            if let Some(why) = u.trouble.take() {
+                u.next = 0.0;
+                self.notice = notice(tr!("Can’t save the file"), format!("{why} {}", tr!("Your version is safe on this Mac.")));
+            }
+            return;
+        }
         let seen = self.docs[i].seen;
         let place = self.docs[i].file.as_ref().map_or(PlaceName(None), |l| self.place_name(l.spot()));
         let Some(l) = &mut self.docs[i].file else { return };
@@ -1667,7 +1924,12 @@ impl<B: Body> Library<B> {
             }
             Some(Trouble::NoPlace) => (place.words("Not found in {}", "Not found on the server"), tr!("The sheet “{}” is no longer in the file.", l.place)),
             Some(Trouble::Disk(why)) => (tr!("Can’t reach the file").into(), why.clone()),
-            None => return,
+            None => {
+                if let Some(why) = self.upload_warning() {
+                    self.notice = notice(tr!("The file is too large for the server."), why);
+                }
+                return;
+            },
         };
         l.next = 0.0;
         self.notice = notice(&title, format!("{line} {kept}"));

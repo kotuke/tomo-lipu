@@ -157,13 +157,16 @@ impl Book {
     }
 
     pub fn read(&mut self, body: &Value) -> Result<Value, Refusal> {
-        let mut sheets = Vec::new();
+        // Несколько фильтров одного листа возвращаются как несколько GridData с отсчётом
+        // от начала каждого диапазона, а не как несколько листов с одинаковым номером.
+        let mut grids: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
         for f in at(body, "dataFilters").and_then(Value::as_array).into_iter().flatten() {
             let range = f.get("gridRange").ok_or((400, "gridRange".to_owned()))?;
             let answers = self.answers.clone();
             let t = self.tab(range.get("sheetId").unwrap_or(&Value::Null))?;
+            let (row, col) = (int(range, "startRowIndex"), int(range, "startColumnIndex"));
             let (rows, cols) = (int(range, "endRowIndex"), int(range, "endColumnIndex"));
-            if rows > t.rows || cols > t.cols {
+            if row >= rows || col >= cols || rows > t.rows || cols > t.cols {
                 return bad("Range exceeds grid limits.");
             }
             let last = t.cells.keys().map(|(r, _)| r + 1).max().unwrap_or(0).min(rows);
@@ -185,19 +188,27 @@ impl Book {
                 }
                 Value::Object(out)
             };
-            let data: Vec<Value> = (0..last)
-                .map(|r| json!({ "values": (0..cols).map(|c| cell(r, c)).collect::<Vec<_>>() }))
+            let data: Vec<Value> = (row..last)
+                .map(|r| json!({ "values": (col..cols).map(|c| cell(r, c)).collect::<Vec<_>>() }))
                 .collect();
             let widths: Vec<Value> =
-                (0..cols).map(|c| json!({ "pixelSize": *t.widths.get(&c).unwrap_or(&100) as i64 })).collect();
-            let meta: Vec<Value> = (0..rows).map(|r| json!({
+                (col..cols).map(|c| json!({ "pixelSize": *t.widths.get(&c).unwrap_or(&100) as i64 })).collect();
+            let meta: Vec<Value> = (row..rows).map(|r| json!({
                 "pixelSize": *t.heights.get(&r).unwrap_or(&21) as i64,
                 "hiddenByUser": t.hidden.contains(&r),
             })).collect();
+            grids.entry(t.id).or_default().push(json!({
+                "startRow": row as i64, "startColumn": col as i64,
+                "rowData": data, "columnMetadata": widths, "rowMetadata": meta,
+            }));
+        }
+        let mut sheets = Vec::new();
+        for t in &self.tabs {
+            let Some(data) = grids.remove(&t.id) else { continue };
             sheets.push(json!({
                 "properties": t.head(),
                 "merges": t.merges.iter().map(|m| m.json(t.id)).collect::<Vec<_>>(),
-                "data": [{ "rowData": data, "columnMetadata": widths, "rowMetadata": meta }],
+                "data": data,
             }));
         }
         Ok(json!({ "properties": { "title": self.title.clone() }, "sheets": sheets }))

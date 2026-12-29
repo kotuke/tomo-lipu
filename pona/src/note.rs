@@ -160,7 +160,13 @@ impl Body for Note {
     }
 
     fn is_same(&self, other: &Self) -> bool {
-        self.edit.text == other.edit.text && self.plain == other.plain
+        if self.edit.text != other.edit.text {
+            return false;
+        }
+        // После удаления последней не-ASCII буквы кодировку уже не угадать: старые таблицы
+        // дают те же байты, что UTF-8 без метки. Сам документ сохраняет исходную кодировку.
+        self.plain == other.plain || matches!((self.plain, other.plain), (Some(a), Some(b))
+            if a.ext == b.ext && a.encoding.is_old() && b.encoding == Encoding::Utf8 && self.edit.text.is_ascii())
     }
 }
 
@@ -228,6 +234,25 @@ mod tests {
         assert!(n.reread(Encoding::Cyrillic));
         assert_eq!(n.edit.text, "Привет");
         assert!(!n.reread(Encoding::Utf8));
+    }
+
+    #[test]
+    fn an_ascii_only_edit_keeps_the_original_encoding() {
+        for encoding in Encoding::OLD {
+            let word = if encoding == Encoding::Western { "déjà" } else { "Привет" };
+            let bytes = encoding.encode(word).unwrap();
+            let mut n = Note::plain(word, Plain { encoding, ext: "txt" });
+            for ascii in ["123", "", "a\nb"] {
+                n.edit.replace_text(ascii);
+                let changed = n.update(bytes.clone(), "").unwrap();
+                let back = Note::import_file("txt", changed.clone()).unwrap().remove(0).body;
+                assert!(n.is_same(&back));
+                assert!(!n.is_same(&Note::plain(ascii, Plain { encoding: Encoding::Utf8Mark, ext: "txt" })));
+                assert!(!n.is_same(&Note::plain(ascii, Plain { encoding: Encoding::Utf8, ext: "log" })));
+                n.edit.replace_text(word);
+                assert_eq!(n.update(changed, "").unwrap(), bytes);
+            }
+        }
     }
 
     #[test]

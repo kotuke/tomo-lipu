@@ -226,6 +226,7 @@ pub trait Shell: Sized + 'static {
                 .item(PopupItem::new("reveal", tr!("Show in Finder")))
                 .item(PopupItem::new("unlink", lib.place_name(Spot::Icloud).words("Disconnect from {}", "Disconnect from the Server")));
         } else if let Some(d) = lib.position(id).map(|i| &lib.docs[i])
+            && d.upload.is_none()
             && let Some(name) = d.product().map(t).filter(|_| lib.has_google() || d.link.is_some())
         {
             menu = menu.separator();
@@ -591,7 +592,7 @@ pub trait Shell: Sized + 'static {
         let mut items: Vec<_> = lib.can_put(&lib.doc().id).then_some(put).into_iter().collect();
         if lib.doc().link.is_some() {
             items.push(("Open in Browser", Self::open_in_browser));
-        } else if lib.has_google() && lib.doc().file.is_none() && lib.doc().product().is_some() {
+        } else if lib.has_google() && lib.doc().file.is_none() && lib.doc().upload.is_none() && lib.doc().product().is_some() {
             items.push(("Save to Google", Self::save_to_google));
         }
         items
@@ -660,8 +661,26 @@ pub trait Shell: Sized + 'static {
         changed
     }
 
-    /// Приложение закрывают. `true`, если стоит немного подождать: последние правки ещё не в Google.
+    /// Пока выполняется составная правка, обычное закрытие и перезапуск одинаково опасны:
+    /// при следующем запуске полка отправила бы незаконченный документ как готовый.
+    fn editing_on_exit(&mut self, tx: &mut Tx) -> bool {
+        let lib = self.library_mut();
+        if lib.held.is_none() {
+            return false;
+        }
+        if let Some(u) = &mut lib.updates {
+            u.shown = false;
+        }
+        lib.notice = Some(failure(tr!("The assistant is still working"), tr!("Wait for the reply or stop the assistant before closing the app.")));
+        tx.request_poll();
+        true
+    }
+
+    /// Приложение закрывают. `true`, если стоит оставить окно открытым.
     fn hold(&mut self, tx: &mut Tx) -> bool {
+        if self.editing_on_exit(tx) {
+            return true;
+        }
         self.finish(tx);
         let lib = self.library_mut();
         if lib.unsaved() {
@@ -756,6 +775,9 @@ pub trait Shell: Sized + 'static {
     }
 
     fn restart_to_update(&mut self, tx: &mut Tx) {
+        if self.editing_on_exit(tx) {
+            return;
+        }
         // При ошибке записи оставляем окно открытым и показываем причину вместо перезапуска.
         self.finish(tx);
         if self.library().unsaved() {

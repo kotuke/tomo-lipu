@@ -433,7 +433,11 @@ fn fetch(api: &Api, file: &str, sheets: &[(i64, usize, usize)]) -> Result<Json, 
             } })
         })
         .collect();
-    let url = format!("{}:getByDataFilter?fields={}", book_url(api, file), escape(&mask));
+    filtered(api, file, filters, &mask)
+}
+
+fn filtered(api: &Api, file: &str, filters: Vec<Json>, mask: &str) -> Result<Json, ApiError> {
+    let url = format!("{}:getByDataFilter?fields={}", book_url(api, file), escape(mask));
     api.post(&url, &json!({ "dataFilters": filters, "includeGridData": true }))
 }
 
@@ -1051,6 +1055,102 @@ impl Grids {
     }
 }
 
+/// Где пакет может изменить значения. При сдвиге строк или столбцов адреса в пакете уже новые,
+/// а в Google ещё прежние: сверяем весь видимый лист до сдвига. Оформление само не меняет ввод.
+fn affected(requests: &[Json]) -> BTreeMap<i64, Vec<Range>> {
+    let mut ranges = BTreeMap::<i64, Vec<Range>>::new();
+    for request in requests {
+        let (target, range) = if let Some(cells) = request.get("updateCells") {
+            if !string(cells, &["fields"]).split(',').any(|field| field == "userEnteredValue") {
+                continue;
+            }
+            let Some(start) = cells.get("start") else { continue };
+            let lo = Pos::new(number(start, &["rowIndex"]), number(start, &["columnIndex"]));
+            // `blocks` всегда даёт заполненный прямоугольник с одной маской.
+            let mut rows = list(cells, "rows");
+            let Some(first) = rows.next() else { continue };
+            let hi = Pos::new(lo.row + rows.count(), lo.col + list(first, "values").count().saturating_sub(1));
+            (start, Range::new(lo, hi))
+        } else if let Some(r) = at(request, &["mergeCells", "range"]) {
+            // При объединении пропадает ввод во всех ячейках, кроме первой.
+            let lo = Pos::new(number(r, &["startRowIndex"]), number(r, &["startColumnIndex"]));
+            let hi = Pos::new(number(r, &["endRowIndex"]) - 1, number(r, &["endColumnIndex"]) - 1);
+            (r, Range::new(lo, hi))
+        } else if let Some(r) = at(request, &["insertDimension", "range"])
+            .or_else(|| at(request, &["deleteDimension", "range"]))
+            .or_else(|| request.get("deleteSheet"))
+        {
+            (r, Range::new(Pos::default(), Pos::new(ROWS - 1, COLS - 1)))
+        } else {
+            continue;
+        };
+        let id = number(target, &["sheetId"]) as i64;
+        ranges.entry(id).or_default().push(range);
+    }
+    ranges
+}
+
+impl Grid {
+    fn inputs(&self, range: Range) -> impl Iterator<Item = (&Pos, &Entry)> {
+        self.cells.range(range.lo..=range.hi).filter_map(move |(p, k)| {
+            (range.contains(*p) && k.entry != Entry::Empty).then_some((p, &k.entry))
+        })
+    }
+}
+
+impl Grids {
+    /// У spreadsheets.batchUpdate нет writeControl. Повторное чтение непосредственно перед
+    /// отправкой сокращает окно гонки, но не защищает от записи между двумя HTTP-запросами.
+    fn check_values(&self, api: &Api, file: &str, requests: &[Json]) -> Result<(), ApiError> {
+        let mut filters = Vec::new();
+        let mut checks = Vec::new();
+        for (id, ranges) in affected(requests) {
+            // В старой связи номер единственного листа был только в адресе вкладки. У нового
+            // листа прежних значений нет: если номер уже занят, Google отклонит весь пакет.
+            let Some(leaf) = self.leaf(id).or_else(|| self.leaves.first().filter(|l| l.id < 0)) else { continue };
+            let grid = &leaf.grid;
+            let last = Pos::new(grid.rows.saturating_sub(1), grid.cols.saturating_sub(1));
+            let whole = Range::new(Pos::default(), Pos::new(last.row.min(ROWS - 1), last.col.min(COLS - 1)));
+            let mut clipped = Vec::new();
+            for r in ranges {
+                // Размер мог измениться даже при записи за прежним краем. Проверим последнюю
+                // доступную ячейку, чтобы получить gridProperties и в этом случае.
+                let clip = |p: Pos| Pos::new(p.row.min(last.row), p.col.min(last.col));
+                let r = Range::new(clip(r.lo), clip(r.hi));
+                if r == whole {
+                    clipped = vec![whole];
+                    break;
+                }
+                clipped.push(r);
+            }
+            filters.extend(clipped.iter().map(|r| json!({ "gridRange": write_range(id, *r) })));
+            checks.push((id, grid, clipped));
+        }
+        if filters.is_empty() {
+            return Ok(());
+        }
+        // Один запрос на весь пакет. Сравниваем ввод, а не вычисленные значения и текст:
+        // пересчёт NOW() или изменение соседней ячейки не должны мешать записи.
+        let mask = "sheets(properties(sheetId,gridProperties(rowCount,columnCount)),\
+                    data(startRow,startColumn,rowData.values(userEnteredValue,userEnteredFormat.numberFormat)))";
+        let current = filtered(api, file, filters, mask)?;
+        for (id, base, ranges) in checks {
+            let now = read_grid(find(&current, id).ok_or(ApiError::Busy)?);
+            if (now.rows, now.cols) != (base.rows, base.cols) {
+                return Err(ApiError::Busy);
+            }
+            for r in ranges {
+                if !base.inputs(r).eq(now.inputs(r)) {
+                    // Busy оставляет базу прежней; полка повторит pull и покажет конфликт
+                    // в обычном слиянии, даже если это уже не первая попытка записи.
+                    return Err(ApiError::Busy);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Cloud<Book> for Grids {
     const MIME: &'static str = "application/vnd.google-apps.spreadsheet";
     const PRODUCT: &'static str = "Google Sheets";
@@ -1098,6 +1198,7 @@ impl Cloud<Book> for Grids {
 
     fn push(&self, api: &Api, file: &str, requests: Vec<Json>) -> Result<(), ApiError> {
         let url = format!("{}:batchUpdate?fields=spreadsheetId", book_url(api, file));
+        self.check_values(api, file, &requests)?;
         api.post(&url, &json!({ "requests": requests })).map(|_| ())
     }
 
@@ -1340,11 +1441,15 @@ mod tests {
 
         /// Отдаёт число отправленных запросов.
         fn push(&mut self) -> usize {
-            let Some(e) = self.base.edits(&self.tab, &mut self.book, &mut false) else { return 0 };
+            self.try_push().unwrap()
+        }
+
+        fn try_push(&mut self) -> Result<usize, ApiError> {
+            let Some(e) = self.base.edits(&self.tab, &mut self.book, &mut false) else { return Ok(0) };
             let n = e.requests.len();
-            self.base.push(&self.api, &self.file, e.requests).unwrap();
+            self.base.push(&self.api, &self.file, e.requests)?;
             self.base = e.after;
-            n
+            Ok(n)
         }
 
         fn round(&mut self) {
@@ -1742,6 +1847,103 @@ mod tests {
             s.pull(None).unwrap();
             theirs(1200.0);
         }
+    }
+
+    #[test]
+    fn a_late_edit_is_not_overwritten_between_pull_and_push() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        a.book.sheet.set(p("B2"), "1300");
+        a.book.sheet.set(p("A2"), "May");
+        b.book.sheet.set(p("B2"), "1250");
+        a.pull(None).unwrap();
+        b.pull(None).unwrap();
+        b.push();
+        let sent = google.lock(|g| g.calls["batchUpdate"]);
+        let attempt = a.try_push();
+        let fresh = Sync::open(google.port, "budget");
+        assert_eq!([fresh.see("B2"), fresh.see("A2")], ["1250", "Rent"]);
+        assert_eq!(google.lock(|g| g.calls["batchUpdate"]), sent, "весь пакет ждёт слияния");
+        assert_eq!(attempt, Err(ApiError::Busy));
+        assert_eq!(a.pull(None).unwrap_err(), ["B2: “1300” here, “1250” in Google"]);
+        assert_eq!(a.see("B2"), "1300");
+        a.pull(Some(Side::Google)).unwrap();
+        a.push();
+        let fresh = Sync::open(google.port, "budget");
+        assert_eq!([fresh.see("B2"), fresh.see("A2")], ["1250", "May"]);
+    }
+
+    #[test]
+    fn a_second_race_after_choosing_mine_asks_again() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        a.book.sheet.clear(range("B2", "B2"));
+        for value in ["1250", "1270"] {
+            b.book.sheet.set(p("B2"), value);
+            b.push();
+            assert_eq!(a.try_push(), Err(ApiError::Busy));
+            assert_eq!(Sync::open(google.port, "budget").see("B2"), value);
+            assert!(a.pull(None).unwrap_err()[0].starts_with("B2:"));
+            a.pull(Some(Side::Mine)).unwrap();
+        }
+        a.push();
+        assert_eq!(Sync::open(google.port, "budget").see("B2"), "");
+    }
+
+    #[test]
+    fn one_check_covers_sparse_writes_but_ignores_other_cells_and_recalculation() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        a.book.sheet.set(p("B2"), "1300");
+        a.book.sheet.set(p("B5"), "=SUM(B2:B3)");
+        a.book.sheet.set(p("D9"), "note");
+        b.book.sheet.set(p("B3"), "100");
+        b.push();
+        google.lock(|g| {
+            g.sheets.get_mut("budget").unwrap().answers.insert("=SUM(B2:B4)".into(), (json!({ "numberValue": 1540 }), "1540".into()));
+        });
+        let reads = google.lock(|g| g.calls["getByDataFilter"]);
+        a.push();
+        assert_eq!(google.lock(|g| g.calls["getByDataFilter"]), reads + 1);
+        let fresh = Sync::open(google.port, "budget");
+        assert_eq!([fresh.see("B2"), fresh.see("B3"), fresh.see("D9")], ["1300", "100", "note"]);
+        assert_eq!(fresh.book.sheet.input(p("B5")), "=SUM(B2:B3)");
+    }
+
+    #[test]
+    fn a_late_edit_is_checked_before_the_local_row_shift() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        a.book.sheet.insert(Axis::Rows, 1, 1, Some(0)).unwrap();
+        a.book.sheet.set(p("B3"), "1300");
+        b.book.sheet.set(p("B2"), "1250");
+        b.push();
+        assert_eq!(a.try_push(), Err(ApiError::Busy));
+        assert_eq!(Sync::open(google.port, "budget").see("B2"), "1250");
+        assert_eq!(a.pull(None).unwrap_err(), ["B3: “1300” here, “1250” in Google"]);
+    }
+
+    #[test]
+    fn a_late_value_in_an_empty_cell_stops_a_merge() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut a = Sync::open(google.port, "budget");
+        let mut b = Sync::open(google.port, "budget");
+        a.book.sheet.merge(range("D8", "E9"));
+        b.book.sheet.set(p("E9"), "late");
+        b.push();
+        assert_eq!(a.try_push(), Err(ApiError::Busy));
+        a.round();
+        assert!(a.book.sheet.layout().merges.is_empty());
+        assert_eq!(Sync::open(google.port, "budget").see("E9"), "late");
     }
 
     #[test]
