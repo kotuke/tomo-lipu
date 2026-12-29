@@ -196,6 +196,34 @@ fn text_flow_does_not_change_a_shared_cell_style() {
 }
 
 #[test]
+fn text_flow_preserves_an_area_fill_even_when_it_is_explicitly_empty() {
+    let mut doc = Document::new_spreadsheet("Budget", "Costs", 3, 3).unwrap();
+    doc.table_mut("Costs").unwrap().fill("A1", color(0x1278FA)).unwrap();
+    let t = &doc.tables()[0];
+    let key = t.cell(0, 0).unwrap().record.cell_style_id.unwrap();
+    let variant = t.side_tables().styles.entries[&key].reference.unwrap();
+    // Как в шаблонах: у шапки свой вариант стиля, а у B1 и C1 нет записей об оформлении.
+    let mut model = doc.archive(t.model).unwrap();
+    set_path(&mut model, &[19, 1], Some(Pb::Varint(variant))).unwrap();
+    doc.set_archive_for(t.model, &model).unwrap();
+    for fill in [Some(0x1278FA), None] {
+        if fill.is_none() {
+            let mut style = doc.archive(variant).unwrap();
+            set_path(&mut style, &[11, 1], Some(Pb::Bytes(Vec::new()))).unwrap();
+            doc.set_archive_for(variant, &style).unwrap();
+        }
+        let bytes = saved(&doc).unwrap();
+        let before = open(&bytes).sheet.style(at("B1"));
+        assert_eq!(before.fill, fill);
+        let out = edit(&bytes, |s| s.restyle(Range::new(at("B1"), at("C1")), |st| st.wrap = !st.wrap)).unwrap();
+        let back = open(&out);
+        for p in ["B1", "C1"] {
+            assert_eq!(back.sheet.style(at(p)), Style { wrap: !before.wrap, ..before });
+        }
+    }
+}
+
+#[test]
 fn autosave_reuses_the_style_of_new_rows() {
     let bytes = file();
     let mut b = open(&bytes);
@@ -261,26 +289,37 @@ fn what_numbers_must_do_itself_is_refused() {
     assert!(read(b"PK Index/Document.iwa".to_vec()).is_err());
 }
 
+fn spreadsheets(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("numbers")))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "нет книг Numbers в {}", dir.display());
+    files
+}
+
+fn round_trip_matches(before: &Book, after: &Book) -> bool {
+    super::super::is_same(before, after)
+        && before.sheet.pages().iter().zip(after.sheet.pages()).all(|(x, y)| {
+            positions(x, y).into_iter().all(|p| x.display(p) == y.display(p))
+        })
+}
+
 /// Проходит по всем шаблонам Numbers из `$OFFICE`: читает, правит и сверяет с тем, что записалось.
 #[test]
 #[ignore = "нужны файлы Numbers"]
 fn real_spreadsheets() {
     let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "numbers")).collect();
-    files.sort();
-    for path in files {
+    let (mut good, mut bad, mut refused) = (0, 0, 0);
+    for path in spreadsheets(&dir) {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let bytes = std::fs::read(&path).unwrap();
-        let d = match read(bytes.clone()) {
-            Ok(mut d) => d.remove(0),
-            Err(e) => {
-                println!("{name}: НЕ ЧИТАЕТСЯ: {e}");
-                continue;
-            }
-        };
+        let d = read(bytes.clone()).unwrap_or_else(|e| panic!("{name}: {e}")).remove(0);
         let formulas = d.body.sheet.pages().iter().flat_map(|p| p.cells().filter(|(_, i, _)| i.starts_with('=')).collect::<Vec<_>>()).count();
         println!("{name}: листов {}, формул {formulas}, {:?}", d.body.sheet.pages().len(), d.notes.clone().into_notes());
-        assert!(super::super::is_same(&d.body, &read(patch(&d.body, bytes.clone()).unwrap()).unwrap()[0].body), "{name}");
+        assert!(round_trip_matches(&d.body, &read(patch(&d.body, bytes.clone()).unwrap()).unwrap()[0].body), "{name}");
         // Число побольше в первой числовой ячейке каждого листа.
         let mut b = d.body;
         for i in 0..b.sheet.pages().len() {
@@ -297,20 +336,32 @@ fn real_spreadsheets() {
             println!("    {:?}", started.elapsed());
         }
         match done {
-            Err(e) => println!("    отказ: {e}"),
+            Err(e) => {
+                refused += 1;
+                println!("    отказ: {e}");
+            }
             Ok(out) => {
                 let back = read(out.clone()).unwrap().remove(0).body;
-                println!("    запись {}", if super::super::is_same(&b, &back) { "верна" } else { "РАЗОШЛАСЬ" });
-                for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
-                    for p in positions(x, y).into_iter().filter(|p| x.display(*p) != y.display(*p)).take(5) {
-                        println!("      {} {p}: {:?} {:?} / {:?} {:?}", x.name, x.input(p), x.display(p), y.input(p), y.display(p));
+                if round_trip_matches(&b, &back) {
+                    println!("    запись верна");
+                    good += 1;
+                    std::fs::create_dir_all(dir.join("out")).unwrap();
+                    std::fs::write(dir.join("out").join(format!("{name}.numbers")), out).unwrap();
+                } else {
+                    bad += 1;
+                    println!("    запись РАЗОШЛАСЬ");
+                    for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
+                        for p in positions(x, y).into_iter().filter(|p| x.display(*p) != y.display(*p)).take(5) {
+                            println!("      {} {p}: {:?} {:?} / {:?} {:?}", x.name, x.input(p), x.display(p), y.input(p), y.display(p));
+                        }
                     }
                 }
-                std::fs::create_dir_all(dir.join("out")).unwrap();
-                std::fs::write(dir.join("out").join(format!("{name}.numbers")), out).unwrap();
             }
         }
     }
+    println!("Обычные правки: верно {good}, отказов {refused}, расхождений {bad}");
+    assert_eq!(bad, 0);
+    assert!(good > 0, "не проверена ни одна запись Numbers");
 }
 
 /// Тяжёлые правки тех же шаблонов: формулы, новые строки, форматы и оформление.
@@ -319,17 +370,14 @@ fn real_spreadsheets() {
 fn real_spreadsheets_take_heavy_edits() {
     let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
     std::fs::create_dir_all(dir.join("rich")).unwrap();
-    for e in std::fs::read_dir(&dir).unwrap() {
-        let path = e.unwrap().path();
-        if path.extension().is_none_or(|e| e != "numbers") {
-            continue;
-        }
+    let (mut good, mut bad, mut refused) = (0, 0, 0);
+    for path in spreadsheets(&dir) {
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let bytes = std::fs::read(&path).unwrap();
         let file = Opened::new(&bytes).unwrap();
         let mut b = read(bytes.clone()).unwrap().remove(0).body;
         let now = std::cell::RefCell::new(bytes);
-        let step = |what: &str, i: usize, b: &mut Book, f: &mut dyn FnMut(&mut Sheet)| {
+        let mut step = |what: &str, i: usize, b: &mut Book, f: &mut dyn FnMut(&mut Sheet)| {
             let before = b.sheet.revision();
             b.sheet.on(i, |s| f(s));
             if b.sheet.revision() == before {
@@ -338,21 +386,26 @@ fn real_spreadsheets_take_heavy_edits() {
             let bytes = now.borrow().clone();
             match patch(b, bytes) {
                 Err(e) => {
+                    refused += 1;
                     println!("{name}: {what}: отказ: {e}");
                     b.sheet.undo();
                 }
                 Ok(out) => {
                     let back = read(out.clone()).unwrap().remove(0).body;
-                    if !super::super::is_same(b, &back) {
+                    if !round_trip_matches(b, &back) {
                         println!("{name}: {what}: РАЗОШЛОСЬ");
                         for (x, y) in b.sheet.pages().iter().zip(back.sheet.pages()) {
                             for p in positions(x, y).into_iter().filter(|p| x.display(*p) != y.display(*p) || look(x, *p) != look(y, *p)).take(4) {
                                 println!("   {} {p}: {:?} {:?} {:?}\n      {:?} {:?} {:?}", x.name, x.input(p), x.display(p), look(x, p), y.input(p), y.display(p), look(y, p));
                             }
                         }
+                        bad += 1;
+                        b.sheet.undo();
+                        return;
                     }
+                    good += 1;
+                    println!("{name}: {what}: записано");
                     if let Some(shape) = shelf::Body::shape(b) {
-                        println!("{name}: {what}: записано");
                         shelf::Body::synced(b, &shape);
                     }
                     *now.borrow_mut() = out;
@@ -394,6 +447,9 @@ fn real_spreadsheets_take_heavy_edits() {
         }
         std::fs::write(dir.join("rich").join(format!("{name}.numbers")), now.into_inner()).unwrap();
     }
+    println!("Сложные правки: верно {good}, отказов {refused}, расхождений {bad}");
+    assert_eq!(bad, 0);
+    assert!(good > 0, "не проверена ни одна сложная правка Numbers");
 }
 
 /// Сравнивает файлы `$OFFICE/rich` с тем, что после них сохранил сам Numbers в `$OFFICE/y`.
@@ -402,13 +458,13 @@ fn real_spreadsheets_take_heavy_edits() {
 fn numbers_itself_agrees() {
     let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
     let (mut cells, mut wrong) = (0, 0);
-    for e in std::fs::read_dir(dir.join("y")).unwrap() {
-        let path = e.unwrap().path();
+    for path in spreadsheets(&dir.join("rich")) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let open = |path: &std::path::Path| read(std::fs::read(path).unwrap()).unwrap().remove(0).body.sheet;
-        let (ours, theirs) = (open(&dir.join("rich").join(&name)), open(&path));
+        let (ours, theirs) = (open(&path), open(&dir.join("y").join(&name)));
         assert_eq!(ours.pages().len(), theirs.pages().len(), "{name}");
         for (a, b) in ours.pages().iter().zip(theirs.pages()) {
+            assert_eq!(a.name, b.name, "{name}: имя листа");
             for p in positions(a, b) {
                 cells += 1;
                 if !near(&a.value(p), &b.value(p)) || look(a, p) != look(b, p) || a.input(p).starts_with('=') != b.input(p).starts_with('=') {
@@ -419,6 +475,8 @@ fn numbers_itself_agrees() {
         }
     }
     println!("ячеек {cells}, расхождений {wrong}");
+    assert!(cells > 0, "нет ячеек для сравнения с Numbers");
+    assert_eq!(wrong, 0, "после сохранения в Numbers книга изменилась");
 }
 
 #[test]

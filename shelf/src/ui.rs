@@ -149,7 +149,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(clash_dialog(s))
         .children(google_dialog(s))
         .children(server_dialog(s))
-        .children(folder_dialog(s))
+        .children(folder_dialog(s, cx.window_size().1))
         .children(notice_dialog(s))
         .children(updates_dialog(s))
         .children(s.library().dropping.then(|| drop_frame(S::theme())))
@@ -350,12 +350,9 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
         ),
         None => match lib.status() {
             Some(st) => {
-                let place = lib.doc().file.as_ref().map(|l| l.spot());
+                let place = lib.doc().file.as_ref().map(|l| l.spot()).or_else(|| lib.doc().upload.as_ref().map(|_| Spot::Server));
                 cloud_status::<S>(st, place.map_or(&ic::GOOGLE, |spot| cloud_mark(lib, spot)), foot)
             },
-            None if lib.sending.contains(&lib.doc().id) => foot
-                .child(icon(cloud_mark(lib, Spot::Server), 14.0).color(muted()))
-                .child(text(lib.place_name(Spot::Server).words("Saving to {}…", "Saving to the server…")).font(font(12.0, 400.0)).color(muted())),
             None => foot
                 .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
                 .child(text(tr!("On This Mac")).font(font(12.0, 400.0)).color(muted())),
@@ -368,6 +365,10 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
         .border_sides([0.0, 1.0, 0.0, 0.0], hairline())
         .child(head)
         .child(col().key("search").w_full().px(10.0).pb(10.0).child(search))
+        .children(lib.partial_server_tree().then(|| {
+            text(tr!("Open folders to load their contents. Search covers only loaded files."))
+                .font(font(12.0, 400.0)).color(muted()).w_full().px(16.0).pb(8.0).wrap_anywhere()
+        }))
         .child(col().key("documents").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).child(list))
         .children(connect_buttons::<S>(lib))
         .children(update_button::<S>(lib))
@@ -545,6 +546,9 @@ fn tree<S: Shell>(s: &S) -> El {
             let again = tree_row("sign-in-again".into(), tr!("Sign In Again…"), 0, None, &ic::ALERT_CIRCLE, red(), false);
             rows.push(again.role("button").on_press(S::connect_server));
         }
+        if spot == Spot::Server && !lib.is_locked(spot) && let Some(why) = lib.files_trouble(spot) {
+            rows.push(text(why).font(font(12.0, 400.0)).color(red()).w_full().px(10.0).py(6.0).wrap_anywhere());
+        }
         roots(s, &source, lib.files_trouble(spot).is_some(), &mut rows);
         rows
     };
@@ -606,6 +610,15 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
                 }
                 rows.push(line);
                 if open {
+                    if lib.deferred_folder(&f.id) {
+                        let id = f.id.clone();
+                        let label = if source.drive.busy { tr!("Loading…") } else { tr!("Refresh") };
+                        let refresh = tree_row(format!("read-{id}"), label, level + 1, None, &ic::REFRESH, muted(), false);
+                        rows.push(refresh.role("button").on_press(move |s: &mut S, tx: &mut Tx| {
+                            s.library_mut().reload_folder(&id);
+                            tx.request_poll();
+                        }));
+                    }
                     branch(s, source, &f.id, level + 1, rows);
                 }
             }
@@ -693,7 +706,10 @@ fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: &'stat
 fn fold_row<S: Shell>(source: &Source<S>, f: &Item, i: &'static Icon, ink: Color, open: bool, level: usize) -> El {
     let (id, toggle) = (f.id.clone(), source.toggle);
     tree_row(format!("fold-{id}"), &f.name, level, Some(open), i, ink, false)
-        .on_press(move |s: &mut S, _: &mut Tx| toggle(s, &id))
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            toggle(s, &id);
+            tx.request_poll();
+        })
 }
 
 /// Документ, который уже лежит на этом Mac.
@@ -1282,8 +1298,8 @@ fn server_dialog<S: Shell>(s: &S) -> Option<El> {
 }
 
 /// Куда сохранить документ на сервере. Папка выбирается одним нажатием.
-fn folder_dialog<S: Shell>(s: &S) -> Option<El> {
-    /// Больше за раз не просмотреть: дальше помогает поиск.
+fn folder_dialog<S: Shell>(s: &S, height: f32) -> Option<El> {
+    /// Длинный список показываем порциями. Поиск охватывает их все.
     const SHOWN: usize = 200;
     let lib = s.library();
     let p = &lib.putting;
@@ -1305,34 +1321,50 @@ fn folder_dialog<S: Shell>(s: &S) -> Option<El> {
         None => says(tr!("Loading…"), muted()),
         Some(Err(why)) => says(why, red()),
         Some(Ok(all)) => {
-            let hits = all.iter().filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q)).take(SHOWN);
-            let hits: Vec<_> = hits
-                .map(|f| {
-                    let path = f.path.clone();
-                    row()
-                        .key(format!("put-{}", f.path))
-                        .w_full()
-                        .h(30.0)
-                        .px(8.0)
-                        .gap(7.0)
-                        .items_center()
-                        .radius(7.0)
-                        .hover(hover())
-                        .role("button")
-                        .label(f.label.clone())
-                        .on_press(move |s: &mut S, tx: &mut Tx| s.put_doc(&path, tx))
-                        .child(icon(&ic::FOLDER, FILE).color(accent))
-                        .child(text(f.label.clone()).font(font(13.0, 400.0)).grow(1.0).min_w(0.0).truncate())
-                })
-                .collect();
+            let mut matches = all.iter().filter(|f| q.is_empty() || f.label.to_lowercase().contains(&q));
+            let mut hits: Vec<_> = matches.by_ref().take(SHOWN + p.more).map(|f| {
+                let path = f.path.clone();
+                let folder = f.clone();
+                let open = tr!("Show subfolders of “{}”", f.label);
+                let save = row().key(format!("save-{path}")).grow(1.0).min_w(0.0).h(30.0).px(8.0).gap(7.0).items_center().radius(7.0).hover(hover())
+                    .focusable(true).press_on_return().role("button").label(tr!("Save in “{}”", f.label)).help(f.label.clone())
+                    .on_press(move |s: &mut S, tx: &mut Tx| s.put_doc(&path, tx))
+                    .child(icon(&ic::FOLDER, FILE).color(accent))
+                    .child(text(f.label.clone()).font(font(13.0, 400.0)).grow(1.0).min_w(0.0).truncate());
+                let enter = el().key(format!("browse-{}", f.path)).size(30.0, 30.0).center().radius(7.0).hover(hover())
+                    .focusable(true).press_on_return().role("button").label(open.clone()).help(open)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        s.library_mut().browse_folder(Some(folder.clone()));
+                        tx.request_poll();
+                    }).child(chevron(false));
+                row().key(format!("put-{}", f.path)).w_full().child(save).child(enter)
+            }).collect();
+            if matches.next().is_some() {
+                hits.push(small_button::<S>("more-folders", tr!("Show More"), |s, _| s.library_mut().putting.more += SHOWN));
+            }
             if hits.is_empty() { says(tr!("No folders found"), muted()) } else { hits }
         }
     };
-    let list = col().key("folders").w_full().h(260.0).gap(1.0).scroll(rune::ScrollSpec::default()).children(rows);
+    // В минимальном окне (420 пт) оставляем место для длинного заголовка, подсказки и кнопок.
+    let room = height - 240.0 - if p.parents.is_empty() { 0.0 } else { 34.0 };
+    let list = col().key("folders").w_full().h(room.clamp(90.0, 260.0)).gap(1.0).scroll(rune::ScrollSpec::default()).children(rows);
     let title = tr!("Where to save “{}”", doc.title);
     let close = |s: &mut S| s.library_mut().putting = Default::default();
     let cancel = dialog_button::<S>("cancel-put", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().putting = Default::default());
-    Some(modal("folder-dialog", 420.0, title, close, vec![search, list], vec![cancel]))
+    let mut body = vec![search];
+    if let Some(parent) = p.parents.last() {
+        let back = small_button::<S>("back-folder", tr!("Back"), |s, tx| {
+            s.library_mut().browse_folder(None);
+            tx.request_poll();
+        });
+        let path = p.parents.iter().map(|f| f.label.as_str()).collect::<Vec<_>>().join(" / ");
+        body.push(row().w_full().items_center().gap(8.0).child(back)
+            .child(text(parent.label.clone()).help(path).font(font(13.0, 500.0)).min_w(0.0).truncate()));
+    }
+    body.push(text(tr!("Select a folder name to save, or use the arrow to see subfolders."))
+        .font(font(12.0, 400.0)).color(muted()).w_full().wrap_anywhere());
+    body.push(list);
+    Some(modal("folder-dialog", 420.0, title, close, body, vec![cancel]))
 }
 
 /// Высота строки настроек.

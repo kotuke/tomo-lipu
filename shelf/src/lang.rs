@@ -101,6 +101,36 @@ const WINDOWS: &[(&str, &str, &str)] = &[
     ("Can’t show the file in Finder", "Can’t show the file in Explorer", "Не удалось показать файл в Проводнике"),
     ("Your version is safe on this Mac.", "Your version is safe on this computer.", "Ваша версия цела на этом компьютере."),
     (
+        "Only the copy on this Mac is removed, together with any changes that haven’t reached Google. The file in Google stays.",
+        "Only the copy on this computer is removed, including changes that haven’t reached Google. The file in Google stays.",
+        "Удалится только копия на этом компьютере вместе с правками, которые ещё не ушли в Google. Файл в Google останется.",
+    ),
+    (
+        "Edits stay in this copy on your Mac. The {} file in {} doesn’t change.",
+        "Edits stay in this copy on your computer. The {} file in {} doesn’t change.",
+        "Правки останутся в копии на этом компьютере. Файл {} в {} не изменится.",
+    ),
+    (
+        "Copies of these files stay on this Mac so you can work offline. They are sent only to Google.",
+        "Copies of these files stay on this computer so you can work offline. They are sent only to Google.",
+        "Копии этих файлов остаются на компьютере для работы без интернета. Они отправляются только в Google.",
+    ),
+    (
+        "If it’s still in your Drive, choose it in the browser window that opens. The copy on this Mac stays either way.",
+        "If the file is still in your Drive, choose it in the browser. The copy on this computer stays either way.",
+        "Если файл ещё на Диске, выберите его в браузере. Копия на этом компьютере останется в любом случае.",
+    ),
+    (
+        "Keep working: changes are saved on this Mac and go to Google when the connection is back.",
+        "Keep working: changes are saved on this computer and go to Google when the connection is back.",
+        "Продолжайте работать: правки сохраняются на компьютере и уйдут в Google, когда появится интернет.",
+    ),
+    (
+        "Can’t save the sign-in to the Keychain: {}",
+        "Can’t save the sign-in in Credential Manager: {}",
+        "Не удалось сохранить данные для входа в диспетчере учётных данных: {}",
+    ),
+    (
         "Can’t save the password to the Keychain: {}",
         "Can’t save the password in Credential Manager: {}",
         "Не удалось сохранить пароль в диспетчере учётных данных: {}",
@@ -210,6 +240,20 @@ mod tests {
         let pick = |tags: &[&str]| preferred(&tags.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>());
         assert!(pick(&["ru-RU", "en-US"]) && pick(&["de-DE", "ru"]));
         assert!(!pick(&["en-US", "ru-RU"]) && !pick(&["de-DE"]) && !pick(&[]));
+    }
+
+    #[test]
+    fn windows_has_its_own_names_in_both_languages() {
+        let mac_only = |s: &str| ["Mac", "Keychain", "Finder", "Связке ключей"].iter().any(|term| s.contains(term));
+        for &(key, ru) in russian::WORDS {
+            if mac_only(key) || mac_only(ru) {
+                let (_, win, translated) = WINDOWS.iter().find(|(original, ..)| *original == key).expect(key);
+                for line in [win, translated] {
+                    assert!(!mac_only(line), "{line}");
+                    assert_eq!(key.matches('{').count(), line.matches('{').count(), "{line}");
+                }
+            }
+        }
     }
 
     #[test]

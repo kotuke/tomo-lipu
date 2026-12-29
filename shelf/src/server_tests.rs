@@ -180,10 +180,36 @@ fn site_alone_is_enough_to_join() {
 #[test]
 fn list_goes_into_folders() {
     let f = Fake::new(&[(FILE, "1"), ("/dav/a.txt", "1"), ("/dav/.hidden.txt", "1"), ("/dav/Наши дела/2/b.txt", "1")], true);
-    let list: Vec<_> = server(&f).list().unwrap().into_iter().map(|(e, parent)| (e.path, e.folder, parent)).collect();
+    let branches = server(&f).list("", &HashSet::new()).unwrap();
+    let list: Vec<_> = branches.folders.into_iter()
+        .flat_map(|(parent, files)| files.into_iter().map(move |e| (e.path, e.folder, parent.clone()))).collect();
     let has = |path: &str, folder: bool, parent: &str| list.contains(&(path.into(), folder, parent.into()));
     assert!(has("/dav/a.txt", false, "") && has("/dav/Наши дела", true, "") && has(FILE, false, "/dav/Наши дела"));
     assert!(has("/dav/Наши дела/2/b.txt", false, "/dav/Наши дела/2") && list.len() == 5, "{list:?}");
+}
+
+#[test]
+fn download_limit_is_not_a_network_error() {
+    let large = read_file(&b""[..], Some(LARGEST + 1), LARGEST).unwrap_err();
+    assert!(matches!(large, Refusal::Said(ref s) if s.contains("100 MiB")));
+    let limit = 1 << 20;
+    let body = vec![b'a'; limit + 1];
+    assert!(matches!(read_file(&body[..], None, limit as u64), Err(Refusal::Said(_))));
+    assert_eq!(read_file(&body[..limit], None, limit as u64).unwrap().len(), limit);
+    assert_eq!(read_file(&b"short"[..], Some(6), LARGEST), Err(Refusal::Offline));
+}
+
+#[test]
+fn upload_limit_applies_before_any_request() {
+    let f = Fake::new(&[(FILE, "one")], true);
+    let mut s = server(&f);
+    s.max_upload_mib = Some(1);
+    let bytes = vec![b'a'; (1 << 20) + 1];
+    assert!(matches!(s.create("/dav/new.txt", &bytes), Err(Refusal::Said(e)) if e.contains("1 MiB")));
+    assert!(matches!(s.write(FILE, &Mark::default(), &bytes), Err(Refusal::Said(_))));
+    assert!(f.log.lock().unwrap().is_empty());
+    assert!(s.create("/dav/new.txt", &bytes[..1 << 20]).is_ok());
+    assert!(server(&f).create("/dav/larger.txt", &bytes).is_ok());
 }
 
 #[test]

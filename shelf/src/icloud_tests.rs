@@ -101,6 +101,18 @@ fn folders_show_only_our_files() {
     assert!(names.contains(&"plan".to_owned()) && names.contains(&"One".to_owned()));
 }
 
+/// Без предположений о пути iCloud: этот тест запускается и на Windows.
+#[test]
+fn replacing_a_file_flushes_before_the_move() {
+    let dir = Temp::new("flush-replacement");
+    fs::create_dir_all(dir.0.join("home")).unwrap();
+    let file = dir.0.join("test.txt");
+    fs::write(&file, "before").unwrap();
+    replace(&file, &dir.0.join("home"), b"after").unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "after");
+    assert_eq!(fs::read_dir(dir.0.join("home")).unwrap().count(), 0);
+}
+
 #[test]
 fn edits_go_into_the_file_after_a_pause() {
     let mut d = Disk::new("cloud-edit", &[(A, "one")]);
@@ -373,6 +385,8 @@ fn a_held_document_is_sent_when_it_is_let_go() {
     let id = n.lib.doc().id.clone();
     n.lib.hold_back(Some(id));
     n.lib.doc_mut().0 = "one half".into();
+    n.settle(100.0);
+    n.lib.hurry();
     n.settle(200.0);
     assert_eq!(n.fake.text(REMOTE), "one");
     n.lib.doc_mut().0 = "one whole".into();
@@ -418,6 +432,148 @@ fn server_edit_waits_for_the_network_and_a_restart() {
     assert_eq!((n.lib.doc().0.as_str(), n.fake.text(REMOTE).as_str()), ("one two", "one two"));
     let kept = fs::read_to_string(n.dir.0.join("home").join(ADDRESS_FILE)).unwrap();
     assert!(!kept.contains("secret"));
+}
+
+#[test]
+fn a_temporary_server_error_retries_the_same_edit() {
+    let mut n = Net::new("server-retry-put", &[(REMOTE, "one")]);
+    n.open();
+    *n.fake.broken.lock().unwrap() = Some(("PUT", 500));
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    n.settle(1.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "one");
+    assert!(n.fake.log.lock().unwrap().iter().any(|verb| verb == "PUT"));
+    *n.fake.broken.lock().unwrap() = None;
+    n.settle(100.0);
+    assert_eq!(n.fake.text(REMOTE), "one two");
+    assert_eq!(n.status(), "Saved on the server");
+}
+
+#[test]
+fn server_tree_can_reach_the_last_folder_and_keep_its_neighbors() {
+    let mut n = Net::new("server-wide", &[(REMOTE, "one")]);
+    for i in 0..350 {
+        n.fake.put(&format!("/dav/F{i:03}/nested/a.txt"), "a");
+    }
+    n.fake.log.lock().unwrap().clear();
+    n.lib.refresh_server();
+    n.settle(1.0);
+    assert!(n.lib.partial_server_tree());
+    assert!(n.lib.server_tree().unwrap().has("/dav/F349"));
+    assert!(!n.lib.server_tree().unwrap().has("/dav/F349/nested"));
+    assert!(n.fake.log.lock().unwrap().len() < 100, "не обходим все 350 папок");
+    n.fake.log.lock().unwrap().clear();
+    n.lib.toggle_files("/dav/F349");
+    n.settle(2.0);
+    assert!(n.lib.server_tree().unwrap().has("/dav/F349/nested"));
+    n.lib.toggle_files("/dav/F349/nested");
+    n.settle(3.0);
+    let d = n.lib.server_tree().unwrap();
+    assert!(d.has("/dav/F349/nested/a.txt") && d.has(REMOTE));
+    assert_eq!(*n.fake.log.lock().unwrap(), ["PROPFIND", "PROPFIND"]);
+
+    // При следующем обходе раскрытая ветвь в приоритете. Пропавшую целиком удаляем из кэша.
+    n.fake.put("/dav/F349/nested/b.txt", "b");
+    n.fake.files.lock().unwrap().remove(REMOTE);
+    n.lib.refresh_server();
+    n.settle(4.0);
+    let d = n.lib.server_tree().unwrap();
+    assert!(d.has("/dav/F349/nested/b.txt") && !d.has(REMOTE));
+}
+
+#[test]
+fn deferred_branch_survives_a_busy_server_and_retries_on_open() {
+    let path = format!("/dav/{}a.txt", "sub/".repeat(23));
+    let mut n = Net::new("server-deep", &[(&path, "one")]);
+    assert!(n.lib.partial_server_tree());
+    let branch = n.lib.server.as_ref().unwrap().deferred.iter().next().unwrap().clone();
+    *n.fake.broken.lock().unwrap() = Some(("PROPFIND", 429));
+    n.lib.toggle_files(&branch);
+    n.settle(1.0);
+    assert!(n.lib.files_trouble(Spot::Server).unwrap().contains("busy"));
+    assert!(n.lib.server_tree().unwrap().has(&branch));
+    *n.fake.broken.lock().unwrap() = None;
+    n.lib.reload_folder(&branch);
+    n.settle(2.0);
+    assert!(!n.lib.deferred_folder(&branch));
+    let mut folder = String::from("/dav");
+    for i in 1..=23 {
+        folder.push_str("/sub");
+        assert!(n.lib.server_tree().unwrap().has(&folder));
+        if !n.lib.server_tree().unwrap().is_open(&folder) {
+            n.lib.toggle_files(&folder);
+        }
+        n.settle(f64::from(i + 1));
+    }
+    assert!(!n.lib.partial_server_tree() && n.lib.files_trouble(Spot::Server).is_none());
+    assert!(n.lib.server_tree().unwrap().has(&path));
+}
+
+#[test]
+fn folder_picker_browses_even_before_the_tree_knows_the_branch() {
+    let mut n = Net::new("server-browse", &[(REMOTE, "one")]);
+    n.lib.server.as_mut().unwrap().service = Some(service());
+    n.fake.put("/dav/New/sub/a.txt", "new");
+    n.lib.insert("Plan".into(), Note("sent".into()), 9);
+    let id = n.lib.doc().id.clone();
+    n.lib.ask_folder(id.clone());
+    n.settle(1.0);
+    let folder = |n: &Net, label: &str| {
+        n.lib.putting.folders.as_ref().unwrap().as_ref().unwrap().iter().find(|f| f.label == label).unwrap().clone()
+    };
+    let root = folder(&n, "New");
+    n.lib.browse_folder(Some(root.clone()));
+    n.lib.browse_folder(None);
+    n.settle(2.0);
+    assert_eq!(folder(&n, "New"), root, "ответ на старый запрос не заменяет новый список");
+    n.lib.browse_folder(Some(root));
+    n.settle(3.0);
+    let child = folder(&n, "sub");
+    assert!(!n.fake.log.lock().unwrap().iter().any(|m| m == "PUT"));
+    n.lib.put(&id, &child.path);
+    n.settle(4.0);
+    assert_eq!(n.fake.text("/dav/New/sub/Plan.txt"), "sent");
+}
+
+#[test]
+fn restored_server_checks_new_file_size_before_upload() {
+    let mut n = Net::new("server-large-create", &[(REMOTE, "one")]);
+    n.lib = Net::open_library(&n.dir, &n.keys).use_service(service());
+    let text = "x".repeat((1 << 20) + 1);
+    n.lib.insert("Plan".into(), Note(text.clone()), 17);
+    let id = n.lib.doc().id.clone();
+    n.lib.put(&id, "/dav/Work");
+    n.settle(1.0);
+    assert!(n.lib.notice.take().unwrap().lines.iter().any(|l| l.contains("1 MiB")));
+    assert_eq!(n.lib.doc().0, text);
+    assert!(n.lib.can_put(&id) && !n.lib.is_unsent());
+    assert!(!n.fake.log.lock().unwrap().iter().any(|m| m == "PUT"));
+}
+
+#[test]
+fn large_server_file_warns_before_editing_and_can_shrink() {
+    let large = "a".repeat((1 << 20) + 1);
+    let mut n = Net::new("server-large", &[(REMOTE, &large)]);
+    n.lib.server.as_mut().unwrap().service = Some(service());
+    n.join("secret");
+    n.open();
+    assert!(n.lib.notice.take().unwrap().lines[0].contains("1 MiB"));
+    assert_eq!(n.status(), "The file is too large for the server.");
+    assert_eq!(n.lib.doc().0, large);
+    n.lib.doc_mut().0 = "abc".into();
+    n.settle(1.0);
+    n.settle(1.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "abc");
+    assert_eq!(n.status(), "Saved in Test");
+
+    n.lib.doc_mut().0 = large;
+    n.settle(10.0);
+    n.settle(10.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "abc");
+    n.lib.file_status_press();
+    assert!(n.lib.notice.take().unwrap().lines[0].contains("1 MiB"));
+    assert_eq!(n.fake.log.lock().unwrap().iter().filter(|s| *s == "PUT").count(), 1);
 }
 
 #[test]
@@ -478,6 +634,7 @@ fn service() -> Service {
         save: "Save to the Server…",
         mark: &crate::icons::CLOUD,
         all_folders: "?all",
+        max_upload_mib: Some(1),
         start: || {
             let address = ADDRESS.lock().unwrap().clone();
             Ok(crate::browser::SignIn {
@@ -529,4 +686,185 @@ fn a_known_server_is_joined_through_the_browser_and_takes_new_files() {
     n.settle(40.0);
     assert!(n.lib.is_locked(Spot::Server) && n.lib.notice.is_none());
     assert!(n.lib.server_tree().unwrap().has(REMOTE));
+}
+
+const PLAN: &str = "/dav/Work/Plan.txt";
+
+fn first_upload(name: &str) -> Net {
+    let mut n = Net::new(name, &[(REMOTE, "one")]);
+    n.lib.insert("Plan".into(), Note("new".into()), 15);
+    let id = n.lib.doc().id.clone();
+    n.lib.put(&id, "/dav/Work/");
+    assert!(n.lib.is_unsent());
+    assert!(!n.lib.can_put(&id));
+    n
+}
+
+#[test]
+fn first_upload_restarts_before_the_first_request() {
+    let mut n = first_upload("put-restart");
+    // Не даём приложению ни одного такта, даже для автосохранения.
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+    let file = n.dir.0.join("home").join(format!("{}.json", n.lib.doc().id));
+    assert!(!fs::read_to_string(file).unwrap().contains("secret"));
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    assert_eq!(n.lib.doc().0, "new");
+    assert!(n.lib.is_unsent());
+    n.settle(1.0);
+    assert_eq!(n.fake.text(PLAN), "new");
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    n.settle(10.0);
+    assert_eq!(n.lib.doc().file.as_ref().unwrap().path, PLAN);
+    assert!(!n.lib.is_unsent());
+    assert_eq!(n.fake.log.lock().unwrap().iter().filter(|s| *s == "PUT").count(), 1);
+}
+
+#[test]
+fn first_upload_does_not_claim_or_duplicate_an_unconfirmed_file() {
+    for remote in ["new", "not mine"] {
+        let mut n = first_upload("put-unknown");
+        // Не знаем, успел ли сервер принять PUT до обрыва. Даже одинаковое
+        // содержимое не даёт права потом менять этот файл без разрешения.
+        n.fake.put(PLAN, remote);
+        n.lib = Net::open_library(&n.dir, &n.keys);
+        n.settle(1.0);
+        assert!(n.lib.notice.as_ref().unwrap().lines[0].contains(PLAN));
+        assert!(n.lib.doc().file.is_none() && n.lib.doc().upload.is_none());
+        n.lib.doc_mut().0.push_str(" later");
+        n.settle(2.0);
+        n.settle(10.0);
+        assert_eq!(n.fake.text(PLAN), remote);
+        assert_eq!(n.fake.files.lock().unwrap().len(), 2);
+        assert_eq!(n.lib.doc().0, "new later");
+    }
+}
+
+#[test]
+fn first_upload_retries_a_temporary_error_and_includes_later_edits() {
+    let mut n = first_upload("put-retry");
+    *n.fake.broken.lock().unwrap() = Some(("PUT", 503));
+    n.settle(1.0);
+    assert_eq!(n.status(), "Change isn’t on the server");
+    assert!(!n.lib.is_unsent(), "не задерживаем выход, если нет сети");
+    *n.fake.broken.lock().unwrap() = None;
+    n.lib.doc_mut().0.push_str(" offline");
+    n.settle(2.0);
+    n.lib.follow(20.0);
+    assert!(n.lib.is_unsent(), "ждём ответ на повторный запрос");
+    n.lib.doc_mut().0.push_str(" later");
+    n.settle(21.0);
+    n.settle(21.0 + IDLE);
+    assert_eq!(n.fake.text(PLAN), "new offline later");
+    assert_eq!(n.status(), "Saved on the server");
+}
+
+#[test]
+fn first_upload_stops_on_permanent_refusal_or_account_change() {
+    let mut n = first_upload("put-invalid");
+    n.lib.closing = Some(4.0);
+    *n.fake.broken.lock().unwrap() = Some(("PUT", 403));
+    n.settle(1.0);
+    assert!(!n.lib.is_closing(), "не прячем отказ сервера при выходе");
+    assert!(n.lib.notice.is_some() && n.lib.doc().upload.is_none());
+    *n.fake.broken.lock().unwrap() = None;
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    n.settle(60.0);
+    assert!(!n.fake.files.lock().unwrap().contains_key(PLAN));
+
+    let mut n = first_upload("put-other");
+    let other = Server::new(&n.fake.address(), "other", "").unwrap();
+    fs::write(n.dir.0.join("home").join(ADDRESS_FILE), other.to_text()).unwrap();
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    n.settle(1.0);
+    assert!(n.lib.notice.is_some() && n.lib.doc().upload.is_none());
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+}
+
+#[test]
+fn first_upload_waits_for_the_editor() {
+    let mut n = first_upload("put-held");
+    n.lib.hold_back(Some(n.lib.doc().id.clone()));
+    n.lib.doc_mut().0.push_str(" partial");
+    n.settle(10.0);
+    assert!(!n.fake.files.lock().unwrap().contains_key(PLAN));
+    n.lib.doc_mut().0 = "done".into();
+    n.lib.hold_back(None);
+    n.settle(20.0);
+    assert_eq!(n.fake.text(PLAN), "done");
+}
+
+#[test]
+fn first_upload_remembers_the_numbered_path_if_the_reply_is_lost() {
+    let mut n = first_upload("put-numbered");
+    n.fake.put(PLAN, "old");
+    let mut c = n.lib.server.take().unwrap();
+    let receive = |c: &Icloud| c.events.recv_timeout(Duration::from_secs(5)).unwrap();
+    n.lib.send_upload(&mut c, 0, 1.0);
+    let collision = receive(&c);
+    n.lib.on_file_event(&mut c, collision, 1.0);
+    n.lib.send_upload(&mut c, 0, 2.0);
+    // Сервер уже создал файл, но приложение не успело разобрать ответ.
+    assert!(matches!(receive(&c), Event::Put { done: Ok(_), .. }));
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    n.settle(3.0);
+    let second = "/dav/Work/Plan 2.txt";
+    assert_eq!(n.fake.text(PLAN), "old");
+    assert_eq!(n.fake.text(second), "new");
+    assert_eq!(n.fake.files.lock().unwrap().len(), 3);
+    assert!(n.lib.notice.as_ref().unwrap().lines[0].contains(second));
+    assert!(n.lib.doc().file.is_none());
+}
+
+#[test]
+fn first_upload_needs_a_local_save_and_a_free_document() {
+    let mut n = Net::new("put-disk", &[(REMOTE, "one")]);
+    n.lib.insert("Plan".into(), Note("new".into()), 15);
+    let id = n.lib.doc().id.clone();
+    n.lib.hold_back(Some(id.clone()));
+    n.lib.put(&id, "/dav/Work");
+    assert!(n.lib.doc().upload.is_none());
+    n.lib.hold_back(None);
+    n.lib.creating.push(id.clone());
+    assert!(!n.lib.can_put(&id));
+    n.lib.creating.clear();
+    // На месте временного файла — каталог: записать намерение нельзя.
+    fs::create_dir(n.dir.0.join("home").join(format!(".{id}.tmp"))).unwrap();
+    n.lib.put(&id, "/dav/Work");
+    n.settle(1.0);
+    assert!(n.lib.notice.is_some() && n.lib.doc().upload.is_none());
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+}
+
+#[test]
+fn first_upload_can_resume_after_signing_in_again() {
+    let mut n = first_upload("put-sign-in");
+    *n.fake.broken.lock().unwrap() = Some(("PUT", 401));
+    n.settle(1.0);
+    assert!(!n.lib.is_unsent());
+    assert!(n.lib.server.as_ref().unwrap().locked);
+    *n.fake.broken.lock().unwrap() = None;
+    n.settle(20.0);
+    assert!(!n.fake.files.lock().unwrap().contains_key(PLAN));
+    n.join("secret");
+    assert_eq!(n.fake.text(PLAN), "new");
+}
+
+#[test]
+fn first_upload_without_etag_is_confirmed_by_the_put_alone() {
+    let mut n = Net::new("put-head", &[(REMOTE, "one")]);
+    n.lib.disconnect(Spot::Server);
+    n.fake = Fake::new(&[(REMOTE, "one")], false);
+    n.join("secret");
+    *n.fake.broken.lock().unwrap() = Some(("HEAD", 412));
+    n.lib.insert("Plan".into(), Note("new".into()), 15);
+    n.lib.put(&n.lib.doc().id.clone(), "/dav/Work");
+    n.settle(1.0);
+    assert_eq!(n.lib.doc().file.as_ref().unwrap().path, PLAN);
+    assert_eq!(n.fake.files.lock().unwrap().len(), 2);
+    assert_eq!(n.fake.text(PLAN), "new");
+    assert_eq!(n.status(), "Saved on the server");
+    *n.fake.broken.lock().unwrap() = None;
+    n.fake.put(PLAN, "someone else");
+    n.settle(1.0 + LOOK_AFAR);
+    assert_eq!(n.lib.doc().0, "someone else");
 }

@@ -4,6 +4,7 @@
 //! Идентификатор файла это путь на сервере без процентов, `/dav/Работа/Смета.xlsx`: с `/` начинаются
 //! только они, поэтому с файлами iCloud их не спутать.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::time::Duration;
 
@@ -19,11 +20,10 @@ use crate::tr;
 /// Пока файл лежит на месте, сервер считается подключённым. Пароля в нём нет.
 pub(crate) const ADDRESS_FILE: &str = "server-address.state";
 
-/// Больше этого документы не бывают, а память не бесконечна.
+/// При чтении в память должны поместиться и файл, и его разобранное содержимое.
 const LARGEST: u64 = 100 << 20;
-/// Пределы обхода. Каждая папка это запрос, и у чужого облака их могут быть тысячи.
-const DEEPEST: usize = 8;
-const FOLDERS: usize = 300;
+/// Бюджет фонового обновления, а не предел размера дерева. Остальное читаем по раскрытию.
+const PREFETCH: usize = 16;
 
 /// Свойства, по которым узнаём папку и её содержимое.
 const WANTED: &str = r#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop><resourcetype/><displayname/></prop></propfind>"#;
@@ -83,6 +83,13 @@ impl Mark {
     }
 }
 
+/// Ответы Depth: 1 по папкам. Отсутствие ответа не равнозначно пустой папке.
+#[derive(Default)]
+pub(crate) struct Branches {
+    pub folders: HashMap<String, Vec<Entry>>,
+    pub trouble: Option<Refusal>,
+}
+
 pub(crate) struct Entry {
     pub path: String,
     pub name: String,
@@ -98,6 +105,7 @@ pub(crate) struct Server {
     pub root: String,
     pub user: String,
     password: String,
+    pub max_upload_mib: Option<u32>,
 }
 
 impl Server {
@@ -136,6 +144,7 @@ impl Server {
             root: if path.is_empty() { "/".into() } else { format!("/{}/", decode(path)) },
             user: user.trim().to_owned(),
             password: password.trim().to_owned(),
+            max_upload_mib: None,
         })
     }
 
@@ -177,7 +186,7 @@ impl Server {
             401 => Refusal::SignIn,
             404 | 410 => Refusal::Missing,
             412 => Refusal::Changed,
-            429 | 502..=504 => Refusal::Busy,
+            429 | 500 | 502..=504 => Refusal::Busy,
             _ => {
                 let said = answer.body_mut().with_config().limit(1 << 16).read_to_string().unwrap_or_default();
                 let said = rune_json::parse_owned(&said).ok().and_then(|v| Some(v.get("error")?.as_str()?.to_owned()));
@@ -231,6 +240,7 @@ impl Server {
             return Err(odd());
         }
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for r in root.all("response") {
             let Some(href) = r.child("href").map(|h| h.text().trim().to_owned()) else { continue };
             // Адрес бывает и полным.
@@ -239,7 +249,9 @@ impl Server {
             let props: Vec<_> = r.all("propstat").filter_map(|s| s.child("prop")).collect();
             let folder_kind = props.iter().any(|p| p.find(&["resourcetype", "collection"]).is_some());
             let bare = path.trim_end_matches('/');
-            if bare == folder.trim_end_matches('/') || !bare.starts_with(self.root.trim_end_matches('/')) {
+            // Только прямые дети запрошенной папки: повтор самого узла или предка не образует ветвь.
+            let Some(child) = bare.strip_prefix(folder) else { continue };
+            if matches!(child, "" | "." | "..") || child.contains('/') || !seen.insert(bare.to_owned()) {
                 continue;
             }
             let last = bare.rsplit('/').next().unwrap_or_default().to_owned();
@@ -251,28 +263,35 @@ impl Server {
         Ok(out)
     }
 
-    /// Все папки и файлы, что поместились в пределы. Недоступная папка остальным не мешает.
-    pub fn list(&self) -> Result<Vec<(Entry, String)>, Refusal> {
-        let mut out = Vec::new();
-        // В ширину: если папок слишком много, верхние важнее.
-        let mut queue = std::collections::VecDeque::from([(self.root.clone(), String::new(), 0)]);
-        let mut asked = 0;
-        while let Some((folder, id, depth)) = queue.pop_front() {
-            if asked == FOLDERS {
-                break;
-            }
-            asked += 1;
+    /// За один проход обновляем небольшое дерево целиком. Раскрытые папки важнее остальных.
+    /// При раскрытии отложенной папки нужен ровно один запрос, без повторного обхода от корня.
+    pub fn list(&self, start: &str, open: &HashSet<String>) -> Result<Branches, Refusal> {
+        let mut out = Branches::default();
+        let mut queue = VecDeque::from([start.to_owned()]);
+        while let Some(id) = queue.pop_front() {
+            let folder = if id.is_empty() { self.root.clone() } else { format!("{id}/") };
             let found = match self.entries(&folder) {
                 Ok(f) => f,
-                Err(e @ (Refusal::Offline | Refusal::SignIn | Refusal::Busy)) => return Err(e),
-                Err(e) if depth == 0 => return Err(e),
-                Err(_) => continue,
-            };
-            for e in found.into_iter().filter(|e| !e.name.starts_with('.')) {
-                if e.folder && depth < DEEPEST {
-                    queue.push_back((format!("{}/", e.path), e.path.clone(), depth + 1));
+                Err(e) if out.folders.is_empty() => return Err(e),
+                Err(e) => {
+                    // Сохраняем уже полученное. При перегрузке не продолжаем слать запросы.
+                    out.trouble = Some(e);
+                    break;
                 }
-                out.push((e, id.clone()));
+            };
+            let found: Vec<_> = found.into_iter().filter(|e| !e.name.starts_with('.')).collect();
+            if start.is_empty() {
+                for f in found.iter().filter(|e| e.folder) {
+                    if open.contains(&f.path) {
+                        queue.push_front(f.path.clone());
+                    } else {
+                        queue.push_back(f.path.clone());
+                    }
+                }
+            }
+            out.folders.insert(id, found);
+            if out.folders.len() >= PREFETCH {
+                break;
             }
         }
         Ok(out)
@@ -281,13 +300,10 @@ impl Server {
     pub fn read(&self, path: &str) -> Result<(Mark, Vec<u8>), Refusal> {
         let mut answer = self.ask("GET", path, &[], &[])?;
         let mark = Mark::of(&answer);
-        let mut bytes = Vec::new();
-        let size = answer.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-        answer.body_mut().with_config().limit(LARGEST).reader().read_to_end(&mut bytes).map_err(|_| Refusal::Offline)?;
-        // Оборванный ответ выглядел бы повреждённым файлом. У сжатого длина другая.
-        if answer.headers().get("content-encoding").is_none() && size.is_some_and(|s| s != bytes.len()) {
-            return Err(Refusal::Offline);
-        }
+        // У сжатого ответа Content-Length не равен размеру файла после распаковки.
+        let size = answer.headers().get("content-length").filter(|_| !answer.headers().contains_key("content-encoding"))
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        let bytes = read_file(answer.body_mut().as_reader(), size, LARGEST)?;
         Ok((mark, bytes))
     }
 
@@ -295,8 +311,17 @@ impl Server {
         Ok(Mark::of(&self.ask("HEAD", path, &[], &[])?))
     }
 
+    /// Проверяем размер готового файла, не размер документа в памяти.
+    pub fn check_upload(&self, size: usize) -> Result<(), Refusal> {
+        if let Some(limit) = self.max_upload_mib.filter(|&mib| size as u64 > u64::from(mib) << 20) {
+            return Err(Refusal::Said(tr!("This server accepts files up to {} MiB. Reduce the file size or export a copy.", limit)));
+        }
+        Ok(())
+    }
+
     /// Пишет поверх версии `was`. Другая версия на сервере это [`Refusal::Changed`].
     pub fn write(&self, path: &str, was: &Mark, bytes: &[u8]) -> Result<Mark, Refusal> {
+        self.check_upload(bytes.len())?;
         let headers = match &was.tag {
             Some(tag) => vec![("If-Match", tag.as_str())],
             None => {
@@ -314,14 +339,19 @@ impl Server {
 
     /// Создаёт файл. Если имя занято, это [`Refusal::Changed`]: чужой файл не трогаем.
     pub fn create(&self, path: &str, bytes: &[u8]) -> Result<Mark, Refusal> {
+        self.check_upload(bytes.len())?;
         let answer = self.ask("PUT", path, &[("If-None-Match", "*")], bytes)?;
         let mark = Mark::of(&answer);
-        if mark.tag.is_some() { Ok(mark) } else { self.mark(path) }
+        // Только 412 самого PUT означает занятое имя. После успешного PUT не запрашиваем
+        // HEAD: его 412 привёл бы к дублю, а метка могла бы относиться уже к чужой правке.
+        // Без ETag при следующей сверке проверим содержимое, а не заголовки ответа на PUT.
+        Ok(if mark.tag.is_some() { mark } else { Mark::default() })
     }
 
-    /// Папки верхнего уровня. `query` просит сервер назвать и пустые.
-    pub fn top_folders(&self, query: &str) -> Result<Vec<Entry>, Refusal> {
-        Ok(self.entries_at(&self.root, query)?.into_iter().filter(|e| e.folder).collect())
+    /// Папки для выбора места сохранения. В корне `query` просит назвать и пустые.
+    pub fn folders(&self, parent: &str, query: &str) -> Result<Vec<Entry>, Refusal> {
+        let found = if parent.is_empty() { self.entries_at(&self.root, query)? } else { self.entries(&format!("{parent}/"))? };
+        Ok(found.into_iter().filter(|e| e.folder && !e.name.starts_with('.')).collect())
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Refusal> {
@@ -333,6 +363,23 @@ impl Server {
     pub fn to_text(&self) -> String {
         json!({ "address": self.address(), "user": self.user.clone() }).to_string()
     }
+}
+
+fn read_file(reader: impl Read, size: Option<u64>, limit: u64) -> Result<Vec<u8>, Refusal> {
+    let too_large = || Refusal::Said(tr!("This app can open files up to {} MiB from the server.", limit >> 20));
+    if size.is_some_and(|n| n > limit) {
+        return Err(too_large());
+    }
+    // Проверяем и поток без Content-Length. Лишний байт отличает превышение от точного попадания в предел.
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).map_err(|_| Refusal::Offline)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    if size.is_some_and(|n| n != bytes.len() as u64) {
+        return Err(Refusal::Offline);
+    }
+    Ok(bytes)
 }
 
 /// Прежнее подключение: адрес лежит на полке, пароль в «Связке ключей».

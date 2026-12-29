@@ -256,6 +256,10 @@ fn area(t: &TableInfo, row: usize, col: usize) -> u32 {
     }
 }
 
+fn area_style(doc: &Document, t: &TableInfo, row: usize, col: usize, offset: u32) -> Option<u64> {
+    reference_at(&doc.archive(t.model).ok()?, &[18 + area(t, row, col) + offset, 1])
+}
+
 fn kind_of(t: &TableInfo, c: &iwork::Cell) -> Kind {
     let entry = c.record.format_id().and_then(|id| t.side_tables().formats.entries.get(&id)?.format.as_ref());
     let decimals = entry.and_then(|f| f.varint(2)).filter(|d| *d < 30);
@@ -298,8 +302,7 @@ struct Looks<'a> {
 impl Looks<'_> {
     fn of(&self, t: &TableInfo, row: usize, col: usize, record: Option<&CellRecord>) -> Style {
         let own = |id: Option<u32>| id.and_then(|id| t.side_tables().styles.entries.get(&id)?.reference);
-        let slot = 18 + area(t, row, col);
-        let area = |text: u32| reference_at(&self.doc.archive(t.model).ok()?, &[slot + text, 1]);
+        let area = |offset| area_style(self.doc, t, row, col, offset);
         let cell = own(record.and_then(|r| r.cell_style_id)).or_else(|| area(0));
         let text = own(record.and_then(|r| r.text_style_id)).or_else(|| area(6));
         // TST.CellStyleArchive: перенос и выравнивание, как и заливка, наследуются по отдельности.
@@ -827,7 +830,10 @@ impl Editor<'_> {
             let key = t.cell(p.row, p.col)?.record.cell_style_id?;
             t.side_tables().styles.entries.get(&key)?.reference
         };
-        let old = own(info, p).map(|id| self.doc.archive(id)).transpose().map_err(broken)?;
+        // Крейт разворачивает вариант стиля до родителя даже у ячейки без собственной
+        // записи. Её заливку (включая явное «без заливки») берём из варианта области.
+        let base = own(info, p).or_else(|| area_style(self.doc, info, p.row, p.col, 0));
+        let old = base.map(|id| self.doc.archive(id)).transpose().map_err(broken)?;
         let fill = old.filter(|s| get_path(s, IS_VARIATION) == Some(Pb::Varint(1))).and_then(|s| get_path(&s, &[11, 1]));
         let next = self.doc.next_object_identifier();
         self.doc.table_mut(self.table).and_then(|mut t| t.fill(area_of(r), marker)).map_err(Self::refused(p))?;

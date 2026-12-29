@@ -66,12 +66,21 @@ a sheet back as `.csv`.
 - **Any WebDAV server.** Connect Nextcloud or another server in Settings with its
   address and an app password, and its folders appear in the sidebar. Edits go into the
   same file, and new documents can be saved to any folder there. If someone else has
-  changed a file, the app asks which version to keep. The
-  password stays in the Keychain, and addresses without encryption are refused.
+  changed a file, the app asks which version to keep. Files up to 100 MiB can be opened.
+  In large trees, open a folder to load its contents. Search covers loaded folders only.
+  The password stays in the Keychain, and addresses without encryption are refused.
+
+  Before the first upload, the app saves the destination with the local document.
+  If you quit, it retries at the same path when you reopen the app. If the server
+  may already have received the file, check it there: the app keeps your local copy
+  rather than overwriting that file or making a duplicate.
 - **Google Docs and Google Sheets.** Choose files in Google's own window, and
   they appear in the sidebar. The apps can't see the rest of your Drive. Edits
   sync both ways, and those made offline are sent later. If the same place was
-  changed here and in Google, the app asks which version to keep.
+  changed here and in Google, the app asks which version to keep. After signing in
+  again, you don’t have to retype edits that Google refused. Before writing values,
+  Leko rechecks the affected cells in one request. Sheets can’t condition a write
+  on a revision, so a change made between this check and the write can still be lost.
   Sign-in is [limited to test users](#google) for now.
 - **Leaves the rest of the file alone.** In Word, Excel and Numbers files opened from
   iCloud Drive or a server, only what you edited changes. If an edit would damage something
@@ -181,7 +190,8 @@ view (`⌘E`) tasks can be checked off.
 
 Plain text files open without Markdown and are saved in the encoding they came in:
 UTF-8, UTF-16, Windows-1251, Windows-1252, CP866 or KOI8-R. If Pona guessed the
-encoding wrong, pick another one in the toolbar.
+encoding wrong, pick another one in the toolbar. Even if you remove all non-ASCII
+characters, Pona remembers the encoding in the local document.
 
 <p align="center">
   <picture>
@@ -227,6 +237,13 @@ cargo test --workspace
 ./bundle.sh --install
 ```
 
+For compatibility tests, use disposable directories of sample files, one format per
+folder. Run `OFFICE=/path/to/samples cargo test -p leko --lib real_spreadsheets -- --ignored`
+for Numbers or replace `real_spreadsheets` with `real_workbooks_take_new_rows` for XLSX.
+For DOCX tables, set `OFFICE` and `OUT` (an empty output folder) and run
+`cargo test -p nimi --lib real_word_tables -- --ignored`. A refused edit is reported
+separately from a mismatch after saving, which fails the test.
+
 `--install` replaces the apps in `/Applications` and quits them first if they are running.
 Always run a build from there: a second copy elsewhere adds another icon to the Dock.
 
@@ -249,9 +266,12 @@ the Keychain.
 use the editors in their own windows. `together` holds all three in one window: it is a
 test and an example. One window can hold documents of different kinds, and a server the
 program knows in advance can ask people to sign in with a browser instead of a password
-(`shelf::browser::Service`). Each editor also has commands for scripts and assistants, such as
+(`shelf::browser::Service`). Set `max_upload_mib` to the server’s write limit, or
+`None` if unknown. The app warns when opening a larger editable file and checks
+its actual size before sending it. Each editor also has commands for scripts and assistants, such as
 `read`, `replace` and `write`, with JSON schemas and one undo step per answer; see
-[commands.rs](shelf/src/commands.rs).
+[commands.rs](shelf/src/commands.rs). Hold back sync during a multi-step edit and release it
+when the answer finishes or is stopped. Closing and restarting wait for that decision.
 
 In [Nimi commands](nimi/src/commands.rs), `table` is the paragraph number returned
 by `read`. Use `read` with `table` for cells, or add `row` and `column` (both
