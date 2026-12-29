@@ -22,9 +22,9 @@ use crate::updates::{Feed, Updates};
 
 const VERSION: i64 = 1;
 /// Пауза в работе, после которой правки уходят на диск.
-const IDLE: f64 = 0.8;
+const IDLE: f64 = 0.4;
 /// Дольше этого непрерывная работа без записи не идёт.
-const LONGEST: f64 = 10.0;
+const LONGEST: f64 = 2.0;
 const RETRY: f64 = 5.0;
 const SAVE: WakeKey = WakeKey::new(0x5341_5645);
 /// Размер и место окна. Не `.json`, чтобы полка не приняла файл за документ.
@@ -214,7 +214,19 @@ pub struct Notice {
     pub lines: Vec<String>,
 }
 
+/// Только незавершённая правка имеет другой формат. Старые клиенты не должны
+/// принять её за обычный документ с ожидающей отправки версией.
+const DRAFT: i64 = 2;
+
+enum Hold {
+    Editing { before: Value, revision: u64 },
+    Review { before: Value, pending: bool, asking: bool },
+    /// Решение уже принято, но до записи на диск отправлять его рано.
+    Committing,
+}
+
 pub struct Doc<B: Body> {
+    hold: Option<Hold>,
     /// Имя файла без расширения.
     pub id: String,
     pub title: String,
@@ -239,22 +251,71 @@ pub struct Doc<B: Body> {
 impl<B: Body> Doc<B> {
     pub fn new(id: impl Into<String>, title: impl Into<String>, modified: i64, body: B) -> Self {
         let seen = body.revision();
-        Self { id: id.into(), title: title.into(), modified, link: None, from_catalog: false, file: None, upload: None, body, seen, dirty: true, leaving: false }
+        Self { hold: None, id: id.into(), title: title.into(), modified, link: None, from_catalog: false, file: None, upload: None, body, seen, dirty: true, leaving: false }
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    /// Незавершённые изменения с прошлого запуска или после обрыва ответа.
+    pub fn needs_review(&self) -> bool {
+        matches!(self.hold, Some(Hold::Review { .. }))
+    }
+
+    pub(crate) fn reviewing(&self) -> bool {
+        matches!(self.hold, Some(Hold::Review { asking: true, .. }))
+    }
+
+    pub(crate) fn show_review(&mut self, show: bool) {
+        if let Some(Hold::Review { asking, .. }) = &mut self.hold {
+            *asking = show;
+        }
+    }
+
+    /// В момент начала ответа в пути уже могла быть запись, например вставка
+    /// строк. Обновляем и точку возврата, чтобы не применить вставку дважды.
+    pub(crate) fn synced(&mut self, shape: &Value) {
+        self.body.synced(shape);
+        if let Some(Hold::Editing { before, .. } | Hold::Review { before, .. }) = &mut self.hold
+            && let Some(mut body) = B::load(before)
+        {
+            body.synced(shape);
+            *before = body.save();
+        }
+    }
+
+    /// Ответ на запись, начатую до помощника, мог прийти уже после первой
+    /// команды. Сверяем именно прежнюю ревизию с последним подтверждением.
+    fn checkpoint(&self) -> Option<(&Value, bool)> {
+        match self.hold.as_ref()? {
+            Hold::Editing { before, revision } if self.body.revision() != *revision => {
+                Some((before, self.file.as_ref().is_some_and(|l| l.clean != Some(*revision))))
+            }
+            Hold::Review { before, pending, .. } => Some((before, *pending)),
+            _ => None,
+        }
     }
 
     fn to_text(&self) -> String {
+        let checkpoint = self.checkpoint();
+        let version = if checkpoint.is_some() { DRAFT } else { VERSION };
         let mut v = json!({
-            "version": VERSION,
+            "version": version,
             "title": self.title.clone(),
             "modified": self.modified,
             "fromCatalog": self.from_catalog,
             "body": self.body.save(),
         });
+        if let (Some((before, pending)), Some(fields)) = (checkpoint, v.as_object_mut()) {
+            fields.push(("before".into(), before.clone()));
+            fields.push(("pendingBefore".into(), pending.into()));
+        }
         if let (Some(link), Some(fields)) = (&self.link, v.as_object_mut()) {
             fields.push(("google".into(), link.save::<B>()));
         }
         if let (Some(file), Some(fields)) = (&self.file, v.as_object_mut()) {
-            fields.push(("file".into(), file.save(self.seen)));
+            fields.push(("file".into(), file.save(self.body.revision())));
         }
         if let (Some(upload), Some(fields)) = (&self.upload, v.as_object_mut()) {
             fields.push(("upload".into(), upload.save()));
@@ -268,15 +329,22 @@ impl<B: Body> Doc<B> {
         }
         write(folder, &self.id, &self.to_text())?;
         self.dirty = false;
+        if matches!(self.hold, Some(Hold::Committing)) {
+            self.hold = None;
+        }
         Ok(())
     }
 
     fn from_text(id: &str, text: &str) -> Option<Self> {
         let v = rune_json::parse_owned(text).ok()?;
         // Файл из будущей версии приложения не трогаем: перезапись потеряла бы новые поля.
-        if v.get("version")?.as_i64()? != VERSION {
-            return None;
-        }
+        let hold = match v.get("version")?.as_i64()? {
+            VERSION if v.get("before").is_none() => None,
+            DRAFT => Some(Hold::Review {
+                before: v.get("before")?.clone(), pending: v.get("pendingBefore")?.as_bool()?, asking: true,
+            }),
+            _ => return None,
+        };
         let mut body = B::load(v.get("body")?)?;
         // Непонятную связь не отбрасываем вместе с ней: пусть файл останется как есть.
         let link = v.get("google").map(|g| Link::<B::Cloud>::load::<B>(g).ok_or(())).transpose().ok()?;
@@ -284,6 +352,7 @@ impl<B: Body> Doc<B> {
             l.base.attach(&mut body);
         }
         let mut doc = Self::new(id, v.get("title")?.as_str()?, v.get("modified")?.as_i64()?, body);
+        doc.hold = hold;
         doc.dirty = false;
         doc.from_catalog = v.get("fromCatalog").and_then(Value::as_bool).unwrap_or(false);
         doc.link = link;
@@ -358,8 +427,6 @@ pub struct Library<B: Body> {
     pub(crate) arrived: Vec<(String, Opened<B::Cloud>)>,
     /// Приложение закрывают, но правки ещё уходят в Google: столько ждём.
     pub(crate) closing: Option<f64>,
-    /// Документ, который пока не отправляем: его правит помощник, и наружу уйдёт только готовое.
-    pub(crate) held: Option<String>,
     /// Документы, для которых в Google сейчас создаётся файл.
     pub(crate) creating: Vec<String>,
     /// Открытый документ изменился не из окна: ему нужно обновить свои поля.
@@ -413,6 +480,7 @@ pub(crate) fn last_placement(folder: &Path) -> Option<WindowPlacement> {
         position: (int("x")?.try_into().ok()?, int("y")?.try_into().ok()?),
         content_size: (size("width")?, size("height")?),
         scale: v.get("scale")?.as_f64().filter(|s| *s > 0.0)?,
+        maximized: v.get("maximized").and_then(|m| m.as_bool()).unwrap_or(false),
         ..Default::default()
     })
 }
@@ -450,7 +518,6 @@ impl<B: Body> Library<B> {
             wanted: None,
             arrived: Vec::new(),
             closing: None,
-            held: None,
             creating: Vec::new(),
             refreshed: false,
             placed: None,
@@ -567,13 +634,91 @@ impl<B: Body> Library<B> {
             || self.confirm_delete.is_some()
             || self.notice.is_some()
             || self.updates.as_ref().is_some_and(|u| u.shown)
+            || self.doc().reviewing()
             || self.has_file_clash()
             || self.clash().is_some()
     }
 
-    /// Не отправляет документ в облако и не берёт оттуда чужие правки, пока снова не вызвать с `None`.
-    pub fn hold_back(&mut self, id: Option<String>) {
-        self.held = id;
+    pub(crate) fn editing(&self) -> bool {
+        self.docs.iter().any(|d| matches!(d.hold, Some(Hold::Editing { .. })))
+    }
+
+    /// `Some(id)` начинает составную правку. При `false` начинать нельзя:
+    /// например, сначала нужно решить судьбу предыдущей. `None` завершает её.
+    /// Обе версии и запрет отправки записываются одним переименованием файла.
+    pub fn hold_back(&mut self, id: Option<String>) -> bool {
+        if let Some(id) = id {
+            if self.editing() { return false; }
+            let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else { return false };
+            if d.held() {
+                d.show_review(true);
+                return false;
+            }
+            d.hold = Some(Hold::Editing { before: d.body.save(), revision: d.body.revision() });
+        } else {
+            self.end_turn(false);
+        }
+        true
+    }
+
+    /// Ответ оборвался, но команды уже могли изменить документ.
+    pub fn interrupt(&mut self) {
+        self.end_turn(true);
+    }
+
+    fn end_turn(&mut self, interrupted: bool) {
+        let Some(i) = self.docs.iter().position(|d| matches!(d.hold, Some(Hold::Editing { .. }))) else { return };
+        let d = &mut self.docs[i];
+        if let Some((before, pending)) = d.checkpoint() {
+            if interrupted {
+                d.hold = Some(Hold::Review { before: before.clone(), pending, asking: true });
+                d.dirty = true;
+                self.due = Some(0.0);
+            } else {
+                self.commit_turn(i);
+            }
+        } else {
+            d.hold = None;
+        }
+    }
+
+    /// Отмена возвращает состояние до начала ответа, включая ещё не отправленный
+    /// ввод человека. Не считаем его подтверждённым только из-за перезапуска.
+    pub(crate) fn decide(&mut self, keep: bool) {
+        let d = self.doc_mut();
+        let Some(Hold::Review { before, pending, .. }) = &d.hold else { return };
+        if !keep {
+            let Some(mut body) = B::load(before).filter(|b| b.kind() == d.kind()) else {
+                self.problem = Some(tr!("Can’t restore the previous version").into());
+                return;
+            };
+            if let Some(l) = &mut d.link {
+                l.base.attach(&mut body);
+                l.clean = None;
+                l.pulled = None;
+            }
+            d.seen = body.revision();
+            d.body = body;
+            if let Some(l) = &mut d.file {
+                l.forget_put();
+                l.clean = (!pending).then_some(d.seen);
+            }
+        }
+        self.commit_turn(self.current);
+    }
+
+    fn commit_turn(&mut self, i: usize) {
+        let d = &mut self.docs[i];
+        let Some(folder) = &self.folder else {
+            d.hold = None;
+            return;
+        };
+        d.hold = Some(Hold::Committing);
+        if let Err(e) = d.store(folder) {
+            d.dirty = true;
+            self.problem = Some(tr!("Can’t save: {}", e));
+            self.due = Some(0.0);
+        }
     }
 
     /// Папка с документами. `None` у полки в памяти.
@@ -740,8 +885,8 @@ impl<B: Body> Library<B> {
         let now = tx.unix_ms();
         let mended = self.docs.get_mut(self.current).is_some_and(|d| d.body.mend());
         let changed = self.notice(t, now) | mended;
-        let synced = self.sync(t, tx) | self.watch(t, tx);
         let saved = self.due.is_some_and(|due| t >= due) && self.flush(t);
+        let synced = self.sync(t, tx) | self.watch(t, tx);
         if let Some(due) = self.due {
             tx.wake_after_key(SAVE, Duration::from_secs_f64((due - t).max(0.0) + 0.001));
         }
@@ -845,12 +990,16 @@ impl<B: Body> Library<B> {
 }
 
 fn placement_text(p: &WindowPlacement) -> String {
+    // В Windows рамка развёрнутого окна выходит за край экрана. Для «Восстановить»
+    // нужны границы обычного окна, а разворачивать его при запуске должна сама ОС.
+    let ((x, y), (width, height)) = p.restore.unwrap_or((p.position, p.content_size));
     json!({
-        "x": p.position.0,
-        "y": p.position.1,
-        "width": p.content_size.0,
-        "height": p.content_size.1,
+        "x": x,
+        "y": y,
+        "width": width,
+        "height": height,
         "scale": p.scale,
+        "maximized": p.maximized,
     })
     .to_string()
 }
@@ -1053,6 +1202,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_maximized_window_keeps_its_normal_frame() {
+        let dir = Temp::new("maximized");
+        fs::create_dir_all(&dir.0).unwrap();
+        let mut lib = dir.open();
+        let normal = WindowPlacement { position: (40, 50), content_size: (900, 600), scale: 1.0, ..Default::default() };
+        fs::write(dir.0.join(WINDOW_FILE), r#"{"x":40,"y":50,"width":900,"height":600,"scale":1}"#).unwrap();
+        assert_eq!(last_placement(&dir.0), Some(normal), "старая запись без признака разворота");
+        lib.place(WindowPlacement {
+            position: (-8, -8),
+            content_size: (1024, 720),
+            maximized: true,
+            restore: Some((normal.position, normal.content_size)),
+            ..normal
+        });
+        lib.place(WindowPlacement { minimized: true, ..normal });
+        lib.save_now(5);
+        assert_eq!(last_placement(&dir.0), Some(WindowPlacement { maximized: true, ..normal }));
+        lib.place(normal);
+        lib.save_now(6);
+        assert_eq!(last_placement(&dir.0), Some(normal));
+    }
+
+    #[test]
     fn moving_the_window_is_saved_after_a_pause() {
         let dir = Temp::new("moving");
         let mut lib = dir.open();
@@ -1078,6 +1250,24 @@ pub(crate) mod tests {
         fs::remove_file(&dir.0).unwrap();
         assert!(lib.flush(6.0));
         assert_eq!((lib.problem.as_deref(), dir.files()), (None, vec!["a.json".to_owned()]));
+    }
+
+    #[test]
+    fn continuous_typing_has_a_durable_checkpoint_after_two_seconds() {
+        let dir = Temp::new("continuous-input");
+        let mut lib = dir.open();
+        lib.save_now(1);
+        for i in 0..=25 {
+            let t = f64::from(i) / 10.0;
+            lib.doc_mut().0.push('x');
+            lib.notice(t, 2);
+            if lib.due.is_some_and(|due| due <= t) {
+                lib.flush(t);
+            }
+        }
+        let restored = dir.open();
+        assert!(restored.doc().0.len() >= 3 + 20);
+        assert_ne!(restored.doc().0, lib.doc().0, "ввод не пишется на каждый символ");
     }
 
     #[test]

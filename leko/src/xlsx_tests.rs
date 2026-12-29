@@ -182,6 +182,128 @@ fn values_and_styles_are_read() {
     );
 }
 
+fn indexed_book() -> File {
+    File {
+        styles: concat!(
+            r#"<fonts><font/><font><color indexed="13"/></font></fonts>"#,
+            r#"<fills><fill/><fill><patternFill patternType="solid"><fgColor indexed="12"/></patternFill></fill></fills>"#,
+            r#"<borders><border/><border><left style="thin"><color indexed="10"/></left>"#,
+            r#"<bottom style="medium"><color indexed="11"/></bottom></border></borders>"#,
+            r#"<cellXfs><xf/><xf fontId="1" fillId="1" borderId="1"/></cellXfs>"#,
+            r#"<colors><indexedColors><rgbColor rgb="00000000"/><rgbColor rgb="00FFFFFF"/><rgbColor rgb="00FF0000"/>"#,
+            r#"<rgbColor rgb="0000FF00"/><rgbColor rgb="000000FF"/><rgbColor rgb="00FFFF00"/><rgbColor rgb="00FF00FF"/>"#,
+            r#"<rgbColor rgb="0000FFFF"/><rgbColor rgb="00000000"/><rgbColor rgb="00FFFFFF"/><rgbColor rgb="FF999999"/>"#,
+            r#"<rgbColor rgb="FFBBBBBB"/><rgbColor rgb="00DBDBDB"/><rgbColor rgb="FF234567"/></indexedColors></colors>"#,
+        ),
+        ..File::sheet(concat!(
+            r#"<sheetData><row r="2"><c r="B2"><v>400</v></c></row>"#,
+            r#"<row r="3"><c r="A3" s="1"><v>1</v></c><c r="B3"><v>20</v></c></row></sheetData>"#,
+        ))
+    }
+}
+
+#[test]
+fn indexed_colors_survive_edits_and_export() {
+    use crate::charts::{self, Chart, Place, What};
+
+    let file = indexed_book();
+    let mut book = file.open().remove(0).body;
+    let style = book.sheet.style(at("A3"));
+    assert_eq!(style.fill, Some(0xDBDBDB));
+    assert_eq!(style.color, Some(0x234567));
+    assert_eq!(style.borders[LEFT].unwrap().color, Some(0x999999));
+    assert_eq!(style.borders[BOTTOM].unwrap().color, Some(0xBBBBBB));
+
+    let page = &book.sheet.pages()[0];
+    let spec = charts::from_range(page, Range::new(at("B2"), at("B3")), What::Column).unwrap();
+    let place = Place::new([40., 115., 410., 210.], charts::Cells::page(page));
+    let chart = Chart::new(charts::key_of(1), spec.xml().unwrap(), book.accents, place).unwrap();
+    book.sheet.set_charts(vec![chart]);
+    let charted = patch(&book, file.bytes(), "").unwrap();
+    let original = Package::open(file.bytes()).unwrap().text("xl/st.xml").unwrap().unwrap();
+    for (bytes, count) in [(file.bytes(), 0), (charted, 1)] {
+        let mut book = read(bytes.clone()).unwrap().remove(0).body;
+        assert_eq!(book.sheet.charts().len(), count);
+        assert_eq!(book.sheet.style(at("A3")), style);
+        book.sheet.set(at("B2"), "415");
+        let edited = patch(&book, bytes, "").unwrap();
+        let xml = Package::open(edited.clone()).unwrap().text("xl/st.xml").unwrap().unwrap();
+        assert_eq!(xml, original);
+        let back = read(edited).unwrap().remove(0).body;
+        assert_eq!(back.sheet.input(at("B2")), "415");
+        assert_eq!(back.sheet.style(at("A3")), style);
+        assert!(is_same(&book, &back));
+        assert_eq!(round_trip(&back).sheet.style(at("A3")), style);
+    }
+}
+
+#[test]
+fn indexed_colors_are_not_overwritten_by_a_pending_edit_from_an_older_version() {
+    let mut file = indexed_book();
+    let original = file.bytes();
+    file.styles = file.styles.split_once("<colors>").unwrap().0;
+    let mut old = file.open().remove(0).body;
+    old.grade = 3;
+    assert!(shelf::Body::is_outdated(&old));
+    assert_eq!(old.sheet.style(at("A3")).fill, Some(0x0000FF));
+    old.sheet.set(at("B2"), "415");
+    let edited = patch(&old, original.clone(), "").unwrap();
+    let styles = |bytes| Package::open(bytes).unwrap().text("xl/st.xml").unwrap().unwrap();
+    assert_eq!(styles(edited.clone()), styles(original.clone()));
+    let back = read(edited).unwrap().remove(0).body;
+    assert!(is_same(&old, &back));
+    assert_eq!(back.sheet.input(at("B2")), "415");
+    assert_eq!(back.sheet.style(at("A3")).fill, Some(0xDBDBDB));
+
+    old.sheet.restyle(Range::new(at("A3"), at("A3")), |s| s.color = Some(0xAABBCC));
+    let back = read(patch(&old, original, "").unwrap()).unwrap().remove(0).body;
+    assert!(is_same(&old, &back));
+    let style = back.sheet.style(at("A3"));
+    assert_eq!(style.color, Some(0xAABBCC));
+    assert_eq!(style.fill, Some(0xDBDBDB));
+    assert_eq!(style.borders[LEFT].unwrap().color, Some(0x999999));
+}
+
+#[test]
+fn indexed_colors_follow_the_rows_in_a_pending_edit() {
+    let mut file = indexed_book();
+    let original = file.bytes();
+    file.styles = file.styles.split_once("<colors>").unwrap().0;
+    let mut old = file.open().remove(0).body;
+    old.grade = 3;
+    old.sheet.insert(crate::lines::Axis::Rows, 2, 1, Some(2)).unwrap();
+    old.sheet.set(at("A3"), "17");
+    let edited = patch(&old, original.clone(), "").unwrap();
+    let back = read(edited).unwrap().remove(0).body;
+    assert_eq!(back.sheet.input(at("A3")), "17");
+    assert_eq!(back.sheet.input(at("A4")), "1");
+    assert_eq!(back.sheet.style(at("A3")).fill, Some(0xDBDBDB));
+    assert_eq!(back.sheet.style(at("A4")).fill, Some(0xDBDBDB));
+    assert!(is_same(&old, &back));
+
+    old.sheet.insert(crate::lines::Axis::Cols, 0, 1, None).unwrap();
+    assert!(patch(&old, original, "").is_err());
+}
+
+#[test]
+fn indexed_colors_fall_back_per_slot_without_shifting_or_overriding_system_colors() {
+    let root = ooxml::parse(concat!(
+        r#"<styleSheet><dxfs><dxf><font><color indexed="0"/></font></dxf>"#,
+        r#"<dxf><font><color indexed="1"/></font></dxf><dxf><font><color indexed="2" tint="-0.5"/></font></dxf>"#,
+        r#"<dxf><font><color indexed="10"/></font></dxf><dxf><font><color indexed="64"/></font></dxf>"#,
+        r#"<dxf><font><color indexed="65"/></font></dxf></dxfs><colors><indexedColors>"#,
+        r#"<rgbColor rgb="FF123456"/><rgbColor rgb="bad"/><rgbColor rgb="FF404040"/></indexedColors></colors></styleSheet>"#,
+    )).unwrap();
+    let styles = Styles::read(&root, &[]);
+    assert_eq!(styles.rules, [Some(0x123456), Some(0xFFFFFF), Some(0x202020), Some(0xFF0000), None, None]);
+
+    let entries = r#"<rgbColor rgb="FF123456"/>"#.repeat(66);
+    let root = ooxml::parse(&format!("<styleSheet><colors><indexedColors>{entries}</indexedColors></colors></styleSheet>")).unwrap();
+    let palette = Palette::read(&root, &[]);
+    let lookup = |i| palette.color(Some(&ooxml::parse(&format!(r#"<color indexed="{i}"/>"#)).unwrap()));
+    assert_eq!([lookup(63), lookup(64), lookup(65)], [Some(0x123456), None, None]);
+}
+
 #[test]
 fn formulas_stay_only_while_they_agree_with_excel() {
     let (s, notes) = File::sheet(concat!(

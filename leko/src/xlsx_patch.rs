@@ -71,6 +71,29 @@ fn restore_layout(page: &mut Page, file: &Page) {
     page.fill(extra);
 }
 
+/// Локальная копия хранит готовые RGB. Когда в ней осталась правка до обновления,
+/// не принимаем старое прочтение палитры за перекраску пользователем.
+fn restore_colors(page: &mut Page, file: &Page) {
+    for (&p, before) in &file.old_colors {
+        let mut style = page.style(p);
+        let from = file.style(p);
+        if style.fill == before.fill {
+            style.fill = from.fill;
+        }
+        if style.color == before.color {
+            style.color = from.color;
+        }
+        for (i, line) in style.borders.iter_mut().enumerate() {
+            if *line == before.borders[i] {
+                *line = from.borders[i];
+            }
+        }
+        if style != page.style(p) {
+            page.fill([(p, page.input(p).to_owned(), style)]);
+        }
+    }
+}
+
 /// Лист прежней версии вместе с тем в файле, чего та не видела: ячейками за краем её листа и знаками
 /// валют. Без них правка выглядела бы как их удаление. Формулу с другого листа та версия тоже не знала
 /// и держала вместо неё число. `None`, если версия видела всё.
@@ -103,6 +126,9 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
     } else {
         page.layout = now.layout.clone();
     }
+    if book.grade < 4 {
+        restore_colors(&mut page, file);
+    }
     page.widths = file.widths;
     page.widths[..known].copy_from_slice(&now.widths[..known]);
     let mut pages = all.to_vec();
@@ -113,7 +139,7 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
 /// Книга прежнего чтения вместе с тем, чего оно в файле `was` не видело: с оформлением, дальними
 /// столбцами и формулами, вместо которых в ней стоят значения. `None`, если чтение то же.
 pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
-    if !now.whole || now.grade >= GRADE {
+    if !now.whole || now.grade >= GRADE || now.grade == 3 && was.iter().all(|p| p.old_colors.is_empty()) {
         return None;
     }
     let mut pages = now.sheet.pages().to_vec();
@@ -121,6 +147,12 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
         let Some(file) = was.iter().find(|p| p.id == page.id) else { continue };
         if now.grade < 2 {
             restore_layout(page, file);
+        }
+        if now.grade < 4 {
+            restore_colors(page, file);
+        }
+        if now.grade >= 3 {
+            continue;
         }
         // Удаление столбцов подвинуло неизвестное ближе.
         let gone: usize = page.ops().iter().filter(|op| op.axis == Axis::Cols && !op.insert).map(|op| op.count).sum();
@@ -565,7 +597,7 @@ pub fn patch(now: &Book, original: Vec<u8>, place: &str) -> Result<Vec<u8>, Stri
         if bytes == original {
             bytes = claim(bytes)?;
         }
-        bytes = lines::apply(bytes, page, old, &ops)?;
+        bytes = lines::apply(bytes, page, old, &ops, now.grade < 4)?;
         was = Opened::new(bytes.clone())?.read(&mut Losses::default())?;
         let old = was.pages().iter().find(|p| p.id == page.id).ok_or_else(unknown)?;
         // Удаление подтягивает сюда то, что было за краем листа и о чём здесь не знали.

@@ -160,13 +160,21 @@ impl Body for Note {
     }
 
     fn is_same(&self, other: &Self) -> bool {
-        if self.edit.text != other.edit.text {
+        if self.plain == other.plain {
+            return self.edit.text == other.edit.text;
+        }
+        let (Some(a), Some(b)) = (self.plain, other.plain) else { return false };
+        if a.ext != b.ext || !a.encoding.is_old() {
             return false;
         }
-        // После удаления последней не-ASCII буквы кодировку уже не угадать: старые таблицы
-        // дают те же байты, что UTF-8 без метки. Сам документ сохраняет исходную кодировку.
-        self.plain == other.plain || matches!((self.plain, other.plain), (Some(a), Some(b))
-            if a.ext == b.ext && a.encoding.is_old() && b.encoding == Encoding::Utf8 && self.edit.text.is_ascii())
+        // ASCII не отличить от UTF-8 без метки. У прочего Unicode кодировку не переопределяем.
+        if !b.encoding.is_old() {
+            return b.encoding == Encoding::Utf8 && self.edit.text.is_ascii() && self.edit.text == other.edit.text;
+        }
+        // На коротком тексте при проверке записи можно угадать другую таблицу. Обе обратимы:
+        // после нормализации концов строк должны совпасть все байты, а не догадки о кодировке.
+        let Ok(expected) = a.encoding.encode(&self.edit.text) else { return false };
+        b.encoding.encode(&other.edit.text) == Ok(expected)
     }
 }
 
@@ -253,6 +261,45 @@ mod tests {
                 assert_eq!(n.update(changed, "").unwrap(), bytes);
             }
         }
+    }
+
+    #[test]
+    fn short_cyrillic_edits_survive_the_write_check_and_restart() {
+        for via_ascii in [false, true] {
+            let mut bytes = b"\xCF\xF0\xE8\xE2\xE5\xF2".to_vec();
+            let read = |bytes| Note::import_file("txt", bytes).unwrap().remove(0).body;
+            let restart = |n: &Note| Note::load(&parse_owned(&n.save().to_string()).unwrap()).unwrap();
+            let mut n = read(bytes.clone());
+            assert_eq!(n.edit.text, "Привет");
+            if via_ascii {
+                n.edit.replace_text("ASCII");
+                bytes = n.update(bytes, "").unwrap();
+                assert!(n.is_same(&read(bytes.clone())));
+                n = restart(&n);
+            }
+            n.edit.replace_text("Ёж");
+            let changed = n.update(bytes, "").unwrap();
+            assert_eq!(changed, b"\xA8\xE6");
+            assert!(n.is_same(&read(changed)));
+            let kept = restart(&n);
+            assert_eq!(kept.plain.unwrap().encoding, Encoding::Cyrillic);
+            assert_eq!(kept.edit.text, "Ёж");
+        }
+    }
+
+    #[test]
+    fn ambiguous_text_still_requires_the_exact_bytes_and_format() {
+        let plain = |text, encoding| Note::plain(text, Plain { ext: "txt", encoding });
+        let n = plain("Ёж", Encoding::Cyrillic);
+        assert!(n.is_same(&plain("¨æ", Encoding::Western)));
+        assert!(!n.is_same(&plain("Ёж", Encoding::Dos)));
+        assert!(!n.is_same(&plain("Ёж", Encoding::Utf8)));
+        assert!(!n.is_same(&plain("¨ç", Encoding::Western)));
+        assert!(!n.is_same(&Note::plain("¨æ", Plain { ext: "log", encoding: Encoding::Western })));
+        assert!(!n.is_same(&Note::new("¨æ")));
+        assert!(!plain("😀", Encoding::Cyrillic).is_same(&plain("😀", Encoding::Dos)));
+        // D0 90: валидный UTF-8, а не догадка между однобайтными таблицами.
+        assert!(!plain("Рђ", Encoding::Cyrillic).is_same(&plain("А", Encoding::Utf8)));
     }
 
     #[test]

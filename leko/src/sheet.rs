@@ -292,6 +292,8 @@ pub struct Page {
     pub layout: Layout,
     /// Диаграммы поверх ячеек, нижняя первой.
     pub charts: Vec<Chart>,
+    /// Только при чтении XLSX: как те же цвета выглядели в прежней версии. В документ не записываются.
+    pub(crate) old_colors: HashMap<Pos, Rc<Style>>,
     cells: Cells,
     values: HashMap<Pos, Value>,
     pub(crate) volatile: HashSet<Pos>,
@@ -348,6 +350,7 @@ impl Page {
             name: name.into(),
             widths: [WIDTH; COLS],
             charts: Vec::new(),
+            old_colors: HashMap::new(),
             layout: Layout::default(),
             cells: Cells::new(),
             values: HashMap::new(),
@@ -859,6 +862,10 @@ impl Sheet {
             let old = std::mem::replace(&mut self.pages[self.here].charts, charts);
             self.keep_charts(self.here, old);
         }
+    }
+
+    pub(crate) fn remember_colors(&mut self, at: usize, colors: HashMap<Pos, Rc<Style>>) {
+        self.pages[at].old_colors = colors;
     }
 
     /// Принимает диаграммы со стороны. В историю они не попадают, а шаги, которые сами их меняли,

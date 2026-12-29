@@ -236,6 +236,17 @@ fn autosave_reuses_the_style_of_new_rows() {
 }
 
 #[test]
+fn a_pending_edit_from_before_xlsx_palettes_keeps_a_formula_replacement() {
+    let bytes = file();
+    let mut old = open(&bytes);
+    old.grade = 3;
+    old.sheet.set(at("B4"), "1285.5");
+    let back = open(&patch(&old, bytes).unwrap());
+    assert_eq!(back.sheet.input(at("B4")), "1285.5");
+    assert!(shelf::Body::is_same(&old, &back));
+}
+
+#[test]
 fn older_books_leave_new_properties_in_place() {
     let mut doc = Document::new_spreadsheet("Sheet", "Table", 5, 3).unwrap();
     let mut t = doc.table_mut("Table").unwrap();

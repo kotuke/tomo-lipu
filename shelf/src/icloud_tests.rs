@@ -414,6 +414,94 @@ fn server_clash_asks_which_version_stays() {
     }
 }
 
+/// Дожидаемся настоящего условного PUT, но не даём полке узнать его результат.
+fn lose_reply(name: &str) -> Net {
+    let mut n = Net::new(name, &[(REMOTE, "one")]);
+    n.open();
+    n.lib.doc_mut().0.push_str(" LostAck");
+    n.settle(1.0);
+    let mut c = n.lib.server.take().unwrap();
+    n.lib.tend(&mut c, 0, 1.0 + IDLE);
+    let ready = c.events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(ready, Event::Saved { done: Ok(Saved::Ready { .. }), .. }));
+    assert_eq!(n.fake.text(REMOTE), "one");
+    n.lib.on_file_event(&mut c, ready, 1.0 + IDLE);
+    let reply = c.events.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(reply, Event::Saved { done: Ok(Saved::Done(_)), .. }));
+    assert_eq!(n.fake.text(REMOTE), "one LostAck");
+    n
+}
+
+#[test]
+fn lost_reply_confirms_only_the_exact_update_after_restart() {
+    let mut n = lose_reply("server-ack");
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    n.settle(10.0);
+    assert!(!n.lib.has_file_clash());
+    assert_eq!(n.status(), "Saved on the server");
+    assert_eq!(n.lib.doc().0, "one LostAck");
+    assert_eq!(n.fake.log.lock().unwrap().iter().filter(|s| *s == "PUT").count(), 1);
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    assert!(!n.lib.is_unsent());
+    n.lib.doc_mut().0.push_str(" more");
+    n.settle(20.0);
+    n.settle(20.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "one LostAck more");
+}
+
+#[test]
+fn lost_reply_does_not_confirm_a_different_revision_here_or_on_the_server() {
+    for local in [false, true] {
+        let mut n = lose_reply("server-ack-other");
+        if local {
+            n.lib.doc_mut().0.push_str(" again");
+            n.lib.notice(4.0, 10);
+            n.lib.save_now(10);
+        } else {
+            n.fake.put(REMOTE, "one LostAcK");
+        }
+        n.lib = Net::open_library(&n.dir, &n.keys);
+        n.settle(10.0);
+        assert!(n.lib.has_file_clash());
+        assert_eq!(n.lib.doc().0, if local { "one LostAck again" } else { "one LostAck" });
+        assert_eq!(n.fake.log.lock().unwrap().iter().filter(|s| *s == "PUT").count(), 1);
+    }
+}
+
+#[test]
+fn a_prepared_update_waits_if_the_editor_has_taken_over() {
+    let mut n = Net::new("server-ack-held", &[(REMOTE, "one")]);
+    n.open();
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    n.lib.follow(1.0 + IDLE);
+    // GET уже начался, но результат подготовки PUT ещё не разбирали.
+    n.lib.hold_back(Some(n.lib.doc().id.clone()));
+    n.settle(10.0);
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+    n.lib.doc_mut().0.push_str(" three");
+    n.lib.hold_back(None);
+    n.settle(20.0);
+    n.settle(20.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "one two three");
+}
+
+#[test]
+fn an_update_needs_a_durable_local_copy_before_put() {
+    let mut n = Net::new("server-ack-disk", &[(REMOTE, "one")]);
+    n.open();
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    let temp = n.dir.0.join("home").join(format!(".{}.tmp", n.lib.doc().id));
+    fs::create_dir(&temp).unwrap();
+    n.settle(1.0 + IDLE);
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+    assert_eq!(n.fake.text(REMOTE), "one");
+    fs::remove_dir(&temp).unwrap();
+    n.settle(100.0);
+    assert_eq!(n.fake.text(REMOTE), "one two");
+}
+
 #[test]
 fn server_edit_waits_for_the_network_and_a_restart() {
     let mut n = Net::new("server-offline", &[(REMOTE, "one")]);
@@ -585,7 +673,88 @@ fn server_refusal_keeps_the_edit_here() {
     n.settle(1.0);
     n.settle(1.0 + IDLE);
     assert_eq!((n.fake.text(REMOTE).as_str(), n.lib.doc().0.as_str()), ("one", "one two"));
-    assert_eq!(n.status(), "Change isn’t on the server");
+    assert_eq!(n.status(), "No permission to edit");
+    assert!(!n.lib.is_unsent());
+    n.settle(50.0);
+    assert_eq!(n.fake.log.lock().unwrap().iter().filter(|s| *s == "PUT").count(), 1);
+    *n.fake.broken.lock().unwrap() = None;
+    crate::lang::in_russian(|| {
+        assert_eq!(n.status(), "Нет прав на запись");
+        n.lib.status_press();
+        let why = n.lib.notice.take().unwrap().lines.join(" ");
+        assert!(why.contains("владельца") && why.contains("экспортируйте копию"));
+    });
+    n.settle(51.0);
+    assert_eq!(n.fake.text(REMOTE), "one two");
+}
+
+#[test]
+fn a_revoked_server_login_waits_for_sign_in_even_if_the_tree_still_loads() {
+    for method in ["GET", "PUT"] {
+        let mut n = Net::new("server-sign-in", &[(REMOTE, "one")]);
+        n.open();
+        *n.fake.broken.lock().unwrap() = Some((method, 401));
+        n.lib.doc_mut().0.push_str(" two");
+        n.settle(1.0);
+        n.settle(1.0 + IDLE);
+        assert!(!n.lib.is_unsent());
+        crate::lang::in_russian(|| {
+            assert_eq!(n.status(), "Войдите на сервер заново");
+            n.lib.status_press();
+            assert!(n.lib.notice.take().unwrap().lines[0].contains("Изменить…"));
+        });
+        n.lib.server.as_mut().unwrap().service = Some(service());
+        *n.fake.broken.lock().unwrap() = None;
+        n.lib.refresh_server();
+        n.settle(100.0);
+        assert!(n.lib.is_locked(Spot::Server));
+        assert_eq!(n.status(), "Sign in to Test again");
+        n.lib.status_press();
+        assert!(n.lib.notice.take().unwrap().lines[0].contains("Sign In next to Test"));
+        n.settle(200.0);
+        assert_eq!(n.fake.text(REMOTE), "one");
+        n.join("secret");
+        n.settle(210.0);
+        assert!(!n.lib.is_locked(Spot::Server));
+        assert_eq!(n.fake.text(REMOTE), "one two");
+    }
+}
+
+#[test]
+fn a_read_error_does_not_claim_to_have_attempted_a_write() {
+    let mut n = Net::new("server-read-denied", &[(REMOTE, "one")]);
+    n.open();
+    *n.fake.broken.lock().unwrap() = Some(("HEAD", 403));
+    n.settle(20.0);
+    assert_eq!(n.status(), "No access to the file");
+    n.lib.status_press();
+    assert!(n.lib.notice.take().unwrap().lines[0].contains("Ask the owner"));
+    *n.fake.broken.lock().unwrap() = None;
+    n.settle(21.0);
+    assert_eq!(n.status(), "Saved on the server");
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+}
+
+#[test]
+fn a_dropped_connection_explains_the_automatic_retry() {
+    let mut n = Net::new("server-dropped", &[(REMOTE, "one")]);
+    n.open();
+    *n.fake.broken.lock().unwrap() = Some(("PUT", 0));
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    n.settle(1.0 + IDLE);
+    assert_eq!(n.status(), "Can’t reach the server");
+    crate::lang::in_russian(|| {
+        assert_eq!(n.status(), "Нет связи с сервером");
+        n.lib.status_press();
+        assert!(n.lib.notice.take().unwrap().lines[0].contains("повторит отправку автоматически"));
+    });
+    n.settle(4.0);
+    assert_eq!(n.fake.text(REMOTE), "one");
+    *n.fake.broken.lock().unwrap() = None;
+    n.settle(100.0);
+    assert_eq!(n.fake.text(REMOTE), "one two");
+    assert_eq!(n.status(), "Saved on the server");
 }
 
 #[test]
@@ -744,7 +913,7 @@ fn first_upload_retries_a_temporary_error_and_includes_later_edits() {
     let mut n = first_upload("put-retry");
     *n.fake.broken.lock().unwrap() = Some(("PUT", 503));
     n.settle(1.0);
-    assert_eq!(n.status(), "Change isn’t on the server");
+    assert_eq!(n.status(), "Server busy. Will retry");
     assert!(!n.lib.is_unsent(), "не задерживаем выход, если нет сети");
     *n.fake.broken.lock().unwrap() = None;
     n.lib.doc_mut().0.push_str(" offline");
@@ -765,7 +934,8 @@ fn first_upload_stops_on_permanent_refusal_or_account_change() {
     *n.fake.broken.lock().unwrap() = Some(("PUT", 403));
     n.settle(1.0);
     assert!(!n.lib.is_closing(), "не прячем отказ сервера при выходе");
-    assert!(n.lib.notice.is_some() && n.lib.doc().upload.is_none());
+    assert!(n.lib.doc().upload.is_none());
+    assert!(n.lib.notice.take().unwrap().lines[0].contains("permission to save files"));
     *n.fake.broken.lock().unwrap() = None;
     n.lib = Net::open_library(&n.dir, &n.keys);
     n.settle(60.0);
@@ -842,6 +1012,9 @@ fn first_upload_can_resume_after_signing_in_again() {
     n.settle(1.0);
     assert!(!n.lib.is_unsent());
     assert!(n.lib.server.as_ref().unwrap().locked);
+    assert_eq!(n.status(), "Sign in to the server again");
+    n.lib.status_press();
+    assert!(n.lib.notice.take().unwrap().lines[0].contains("Change…"));
     *n.fake.broken.lock().unwrap() = None;
     n.settle(20.0);
     assert!(!n.fake.files.lock().unwrap().contains_key(PLAN));
@@ -901,7 +1074,7 @@ fn numbers_is_one_item_and_watches_inside_tables() {
     assert!(!place.is_same(&name, stamp).unwrap());
     assert_ne!(place.read(&name).unwrap().0.hash, stamp.hash);
     let job = Save {
-        at: place, path: name, home: dir.0.join("home"), place: String::new(), body: Value::Null, old: stamp, kept: false,
+        at: place, path: name, home: dir.0.join("home"), place: String::new(), body: Value::Null, old: stamp, kept: false, sole: true, sent: None,
     };
     assert!(matches!(save::<Note>(&job), Err(Fail::Changed)));
     assert!(job.at.read("../Many.numbers").is_err());
@@ -967,4 +1140,79 @@ fn numbers_exchanges_only_a_verified_package() {
     assert_eq!(read(&original), third);
     let backups: Vec<_> = fs::read_dir(home.join(ORIGINALS)).unwrap().map(|e| read(&e.unwrap().path())).collect();
     assert_eq!(backups, [old]);
+}
+
+#[test]
+fn interrupted_turn_survives_two_restarts_and_respects_a_new_server_version() {
+    let mut n = Net::new("server-interrupted", &[(REMOTE, "one")]);
+    n.open();
+    assert!(n.lib.hold_back(Some(n.lib.doc().id.clone())));
+    n.lib.doc_mut().0.push_str(" partial");
+    n.settle(1.0);
+    for t in [10.0, 100.0] {
+        n.lib = Net::open_library(&n.dir, &n.keys);
+        n.lib.hurry();
+        n.settle(t);
+        assert_eq!(n.lib.doc().0, "one partial");
+        assert!(n.lib.doc().reviewing());
+        assert!(!n.lib.is_unsent());
+        n.lib.doc_mut().show_review(false);
+        assert!(!n.lib.has_dialog());
+        n.lib.hold_back(None);
+        n.settle(t + 30.0);
+        assert_eq!(n.fake.text(REMOTE), "one");
+    }
+    n.fake.put(REMOTE, "other author");
+    n.lib.status_press();
+    n.lib.decide(true);
+    n.settle(200.0);
+    assert!(n.lib.has_file_clash());
+    assert_eq!(n.fake.text(REMOTE), "other author");
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+}
+
+#[test]
+fn restoring_a_turn_preserves_local_input_and_does_not_send_a_clean_original() {
+    for prior in ["one", "one edited"] {
+        let mut d = Disk::new("cloud-interrupted", &[(A, "one")]);
+        d.open(A);
+        d.lib.doc_mut().0 = prior.into();
+        d.lib.hold_back(Some(d.lib.doc().id.clone()));
+        d.lib.doc_mut().0 = "one partial".into();
+        d.lib.save_now(8);
+        d.lib = Disk::open_library(&d.dir);
+        d.settle(50.0);
+        assert_eq!(d.text(A), "one");
+        assert!(!d.lib.hold_back(Some(d.lib.doc().id.clone())));
+        d.lib.decide(false);
+        d.lib = Disk::open_library(&d.dir);
+        assert_eq!(d.lib.doc().0, prior);
+        assert!(!d.lib.doc().held());
+        assert_eq!(d.lib.is_unsent(), prior != "one");
+        d.settle(100.0);
+        assert_eq!(d.text(A), prior);
+    }
+}
+
+#[test]
+fn a_first_upload_waits_even_if_the_recovery_decision_cannot_be_saved() {
+    let mut n = first_upload("upload-interrupted");
+    n.lib.hold_back(Some(n.lib.doc().id.clone()));
+    n.lib.doc_mut().0.push_str(" partial");
+    n.lib.save_now(9);
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    n.settle(40.0);
+    assert!(!n.fake.files.lock().unwrap().contains_key(PLAN));
+    let block = n.dir.0.join("home").join(format!(".{}.tmp", n.lib.doc().id));
+    fs::create_dir(&block).unwrap();
+    n.lib.decide(true);
+    n.settle(70.0);
+    assert!(n.lib.problem.is_some());
+    assert!(!n.fake.files.lock().unwrap().contains_key(PLAN));
+    fs::remove_dir(block).unwrap();
+    n.lib = Net::open_library(&n.dir, &n.keys);
+    assert!(n.lib.doc().reviewing());
+    n.lib.decide(true);
+    n.settle(90.0);
+    assert_eq!(n.fake.text(PLAN), "new partial");
 }

@@ -100,6 +100,7 @@ pub(crate) enum Trouble {
     Missing,
     /// Лист переименовали или удалили.
     NoPlace,
+    Server(Refusal),
     Disk(String),
 }
 
@@ -107,6 +108,7 @@ impl Trouble {
     fn text(&self) -> String {
         match self {
             Self::Missing | Self::NoPlace => tr!("The file was moved, renamed or deleted.").into(),
+            Self::Server(e) => e.text(),
             Self::Disk(why) => why.clone(),
         }
     }
@@ -128,7 +130,9 @@ pub struct FileLink {
     /// Прочитать файл заново, даже если он не менялся.
     pub(crate) reread: bool,
     /// Версия документа, которая лежит в файле.
-    clean: Option<u64>,
+    pub(crate) clean: Option<u64>,
+    /// Отпечаток готовых байтов PUT относится только к этой правке существующего файла.
+    put: Option<(u64, String)>,
     busy: bool,
     first_edit: Option<f64>,
     last_edit: f64,
@@ -153,6 +157,7 @@ impl FileLink {
             stamp,
             reread: false,
             clean: None,
+            put: None,
             busy: false,
             first_edit: None,
             last_edit: f64::NEG_INFINITY,
@@ -166,7 +171,7 @@ impl FileLink {
     }
 
     pub(crate) fn save(&self, seen: u64) -> Value {
-        json!({
+        let mut v = json!({
             "path": self.path.clone(),
             "place": self.place.clone(),
             "name": self.name.clone(),
@@ -177,7 +182,11 @@ impl FileLink {
             "len": self.stamp.len.to_string(),
             "hash": format!("{:x}", self.stamp.hash),
             "pending": self.clean != Some(seen),
-        })
+        });
+        if let (Some(put), Some(fields)) = (self.sent(seen), v.as_object_mut()) {
+            fields.push(("put".into(), put.clone().into()));
+        }
+        v
     }
 
     pub(crate) fn load(v: &Value, seen: u64) -> Option<Self> {
@@ -192,7 +201,18 @@ impl FileLink {
         let mut link = Self::new(text("path")?, text("place")?, text("name")?, on("sole")?, stamp);
         link.kept = on("kept")?;
         link.clean = (!on("pending")?).then_some(seen);
+        if link.clean.is_none() && link.sole && link.spot() == Spot::Server {
+            link.put = text("put").map(|put| (seen, put));
+        }
         Some(link)
+    }
+
+    fn sent(&self, seen: u64) -> Option<&String> {
+        self.put.as_ref().filter(|(revision, _)| *revision == seen).map(|(_, put)| put)
+    }
+
+    pub(crate) fn forget_put(&mut self) {
+        self.put = None;
     }
 
     pub(crate) fn spot(&self) -> Spot {
@@ -205,13 +225,18 @@ impl FileLink {
     }
 
     pub(crate) fn edited(&mut self, t: f64) {
+        self.forget_put();
         self.first_edit.get_or_insert(t);
         self.last_edit = t;
     }
 
     fn fail(&mut self, why: Trouble, t: f64) {
         self.fails = (self.fails + 1).min(10);
-        self.next = t + (self.look() * f64::from(self.fails)).min(SLOWEST);
+        self.next = match why {
+            // Не повторяем отказанную запись по таймеру. Новый вход или явный повтор снимет паузу.
+            Trouble::Server(Refusal::SignIn | Refusal::Denied) => f64::INFINITY,
+            _ => t + (self.look() * f64::from(self.fails)).min(SLOWEST),
+        };
         self.trouble = Some(why);
     }
 }
@@ -247,7 +272,7 @@ enum Event {
     Opened { path: String, copy: bool, got: Result<Found, String> },
     Looked { doc: String, got: Result<Look, Trouble> },
     /// `shape` это строение документа, каким оно ушло в файл.
-    Saved { doc: String, path: String, seen: u64, shape: Option<Value>, old: Stamp, done: Result<Stamp, Fail> },
+    Saved { doc: String, path: String, seen: u64, shape: Option<Value>, old: Stamp, done: Result<Saved, Fail> },
     Renamed { doc: String, title: String, done: Result<String, String> },
     Joined(Result<Box<Server>, String>),
     /// Чем кончился вход в браузере. `None`, если его отменили.
@@ -274,7 +299,7 @@ pub(crate) struct Upload {
     number: Option<usize>,
     attempt: Option<usize>,
     next: f64,
-    trouble: Option<String>,
+    trouble: Option<Refusal>,
 }
 
 impl Upload {
@@ -388,6 +413,29 @@ impl PlaceName {
         match self.0 {
             Some(name) => crate::lang::fill(t(named), &[&name]),
             None => t(plain).into(),
+        }
+    }
+
+    fn status(self, error: &Refusal, ahead: bool) -> String {
+        match error {
+            Refusal::SignIn => self.words("Sign in to {} again", "Sign in to the server again"),
+            Refusal::Denied if ahead => tr!("No permission to edit").into(),
+            Refusal::Denied => tr!("No access to the file").into(),
+            Refusal::Offline => self.words("Can’t reach {}", "Can’t reach the server"),
+            Refusal::Busy => tr!("Server busy. Will retry").into(),
+            _ => tr!("Can’t reach the file").into(),
+        }
+    }
+
+    fn help(self, error: &Refusal, ahead: bool) -> String {
+        match error {
+            Refusal::SignIn => self.words(
+                "In Settings, choose Sign In next to {}. Follow the instructions in your browser.",
+                "In Settings, choose Change… next to WebDAV server and reconnect.",
+            ),
+            Refusal::Denied if ahead => tr!("Ask the owner for permission to edit or export a copy. Once you have access, select this status again to retry.").into(),
+            Refusal::Offline if ahead => tr!("Check your connection. The app will retry the upload automatically.").into(),
+            _ => error.text(),
         }
     }
 }
@@ -627,7 +675,7 @@ fn pack<B: Body>(docs: Vec<Imported<B>>) -> Vec<Sheet> {
 
 impl From<Refusal> for Trouble {
     fn from(r: Refusal) -> Self {
-        if r == Refusal::Missing { Self::Missing } else { Self::Disk(r.text()) }
+        if r == Refusal::Missing { Self::Missing } else { Self::Server(r) }
     }
 }
 
@@ -803,18 +851,38 @@ struct Save {
     body: Value,
     old: Stamp,
     kept: bool,
+    sole: bool,
+    sent: Option<String>,
 }
 
-fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
+enum Saved {
+    Done(Stamp),
+    /// Условная запись ещё не начата: сначала нужно запомнить её вместе с документом.
+    Ready { account: String, mark: Mark, bytes: Vec<u8>, proof: String },
+}
+
+fn put_proof(account: &str, bytes: &[u8]) -> String {
+    let hash = rune_base64::URL_SAFE_NO_PAD.encode(rune_sha::sha256(bytes));
+    format!("{account}:{}:{hash}", bytes.len())
+}
+
+fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
     let disk = |e: io::Error| Fail::Disk(trouble(&e));
     let (stamp, bytes, mark) = s.at.read(&s.path).map_err(Fail::Disk)?;
     if stamp.hash != s.old.hash || stamp.package != s.old.package {
+        // Ответ на PUT мог потеряться. Сверяем весь отправленный файл, а не только
+        // видимую часть: при импорте могут потеряться стили, формулы или кодировка.
+        if let (Place::Server(Some(server)), Some(sent)) = (&s.at, &s.sent)
+            && s.sole && *sent == put_proof(&server.to_text(), &bytes)
+        {
+            return Ok(Saved::Done(stamp));
+        }
         return Err(Fail::Changed);
     }
     let body = B::load(&s.body).ok_or_else(|| Fail::Refused(tr!("The document can’t be read back.").into()))?;
     let new = body.update(bytes.clone(), &s.place).map_err(Fail::Refused)?;
     if new == bytes {
-        return Ok(stamp);
+        return Ok(Saved::Done(stamp));
     }
     if let Place::Server(Some(server)) = &s.at {
         server.check_upload(new.len()).map_err(|e| Fail::Refused(e.text()))?;
@@ -833,7 +901,7 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
     if stamp.package {
         let Place::Disk(base) = &s.at else { return Err(Fail::Changed) };
         let path = disk_path(base, &s.path).map_err(disk)?;
-        return package::replace(&path, &s.home, &bytes, &new, s.kept);
+        return package::replace(&path, &s.home, &bytes, &new, s.kept).map(Saved::Done);
     }
     if !s.kept {
         let name = s.path.rsplit('/').next().unwrap_or_default();
@@ -845,7 +913,12 @@ fn save<B: Body>(s: &Save) -> Result<Stamp, Fail> {
             fs::write(copy, &bytes).map_err(disk)?;
         }
     }
-    s.at.write(&s.home, &s.path, stamp, &mark, &new)
+    if let Place::Server(Some(server)) = &s.at && s.sole {
+        let account = server.to_text();
+        let proof = put_proof(&account, &new);
+        return Ok(Saved::Ready { account, mark, bytes: new, proof });
+    }
+    s.at.write(&s.home, &s.path, stamp, &mark, &new).map(Saved::Done)
 }
 
 /// Подменяет файл целиком: сбой посреди записи оставит прежний. Готовим подмену из копии самого
@@ -1086,7 +1159,7 @@ impl<B: Body> Library<B> {
     fn tend(&mut self, c: &mut Icloud, i: usize, t: f64) -> f64 {
         const NEVER: f64 = f64::INFINITY;
         let Some(l) = &self.docs[i].file else { return NEVER };
-        if l.busy || l.held.is_some() || self.held.as_ref() == Some(&self.docs[i].id) {
+        if l.busy || l.held.is_some() || self.docs[i].held() {
             return NEVER;
         }
         let shared = self.docs.iter().any(|d| d.file.as_ref().is_some_and(|o| o.busy && o.path == l.path));
@@ -1109,7 +1182,10 @@ impl<B: Body> Library<B> {
             l.busy = true;
             l.first_edit = None;
             let (seen, old, shape) = (d.seen, l.stamp, d.body.shape());
-            let job = Save { at, path: path.clone(), home: c.home.clone(), place: l.place.clone(), body: d.body.save(), old, kept: l.kept };
+            let job = Save {
+                at, path: path.clone(), home: c.home.clone(), place: l.place.clone(), body: d.body.save(), old,
+                kept: l.kept, sole: l.sole, sent: l.sent(seen).cloned(),
+            };
             c.work(move || Event::Saved { doc: id, path, seen, shape, old, done: save::<B>(&job) });
             return NEVER;
         }
@@ -1211,9 +1287,36 @@ impl<B: Body> Library<B> {
                 l.trouble != was || !c.arrived.is_empty()
             }
             Event::Saved { doc, path, seen, shape, old, done } => {
+                let done = match done {
+                    Ok(Saved::Done(stamp)) => Ok(stamp),
+                    Err(why) => Err(why),
+                    Ok(Saved::Ready { account, mark, bytes, proof }) => {
+                        let Some(d) = self.docs.iter_mut().find(|d| d.id == doc) else { return false };
+                        let changed = d.held() || d.leaving || d.body.revision() != seen;
+                        let Some(l) = &mut d.file else { return false };
+                        if changed || l.path != path || l.stamp != old
+                            || !matches!(&c.place, Place::Server(Some(s)) if s.to_text() == account)
+                        {
+                            l.busy = false;
+                            return true;
+                        }
+                        // Только после атомарной записи на полку сервер может получить эти байты.
+                        l.put = Some((seen, proof));
+                        match d.store(&c.home) {
+                            Ok(()) => {
+                                let (at, home) = (c.place.clone(), c.home.clone());
+                                c.work(move || Event::Saved {
+                                    doc, seen, shape, old, done: at.write(&home, &path, old, &mark, &bytes).map(Saved::Done), path,
+                                });
+                                return false;
+                            }
+                            Err(e) => Err(Fail::Disk(Trouble::Disk(said(&e)))),
+                        }
+                    }
+                };
                 let mut fresh = None;
                 if let Some((d, shape)) = self.docs.iter_mut().find(|d| d.id == doc).zip(shape).filter(|_| done.is_ok()) {
-                    d.body.synced(&shape);
+                    d.synced(&shape);
                 }
                 if let Some(i) = self.position(&doc)
                     && let Some(l) = &mut self.docs[i].file
@@ -1227,16 +1330,26 @@ impl<B: Body> Library<B> {
                             l.refused = None;
                             l.kept |= stamp != old;
                             l.clean = Some(seen);
+                            l.forget_put();
                             fresh = Some(stamp);
                         }
                         Err(Fail::Changed) => {
+                            l.forget_put();
                             // Сначала узнаем, что там теперь, а решать будет пользователь.
                             l.busy = true;
                             let (at, path, old) = (c.place.clone(), l.path.clone(), l.stamp);
                             c.work(move || Event::Looked { doc, got: look::<B>(&at, &path, old) });
                         }
-                        Err(Fail::Refused(why)) => l.refused = Some((seen, why)),
-                        Err(Fail::Disk(why)) => l.fail(why, t),
+                        Err(Fail::Refused(why)) => {
+                            l.forget_put();
+                            l.refused = Some((seen, why));
+                        }
+                        Err(Fail::Disk(why)) => {
+                            if matches!(why, Trouble::Disk(_)) {
+                                l.forget_put();
+                            }
+                            l.fail(why, t);
+                        }
                     }
                     self.docs[i].dirty = true;
                     self.due.get_or_insert(t + 0.3);
@@ -1284,6 +1397,7 @@ impl<B: Body> Library<B> {
             Arrival::Changed { doc, found } => {
                 let Some(i) = self.position(&doc) else { return };
                 self.notice(t, now);
+                if self.docs[i].held() { return; }
                 let seen = self.docs[i].seen;
                 let Some(l) = &mut self.docs[i].file else { return };
                 if l.clean == Some(seen) {
@@ -1351,6 +1465,7 @@ impl<B: Body> Library<B> {
         let Some(body) = B::load(&s.body) else { return };
         let same = l.stamp.hash == found.stamp.hash;
         l.place = s.place;
+        l.forget_put();
         l.stamp = found.stamp;
         l.reread = false;
         l.trouble = None;
@@ -1371,7 +1486,7 @@ impl<B: Body> Library<B> {
             // Соседние листы того же файла уже внутри. Те, где есть неотправленные правки, сначала
             // отправят их и придут сюда сами.
             let twin = |d: &Doc<B>| {
-                d.id != id && d.file.as_ref().is_some_and(|l| l.path == path && l.clean == Some(d.seen))
+                d.id != id && !d.held() && d.file.as_ref().is_some_and(|l| l.path == path && l.clean == Some(d.seen))
             };
             let gone: Vec<String> = self.docs.iter().filter(|d| twin(d)).map(|d| d.id.clone()).collect();
             for id in gone {
@@ -1485,10 +1600,14 @@ impl<B: Body> Library<B> {
                     d.next = 0.0;
                 }
                 for u in self.docs.iter_mut().filter_map(|d| d.upload.as_mut()) {
+                    u.trouble = None;
                     u.next = 0.0;
                 }
                 // Документы, которые не пускал прежний пароль, можно сверить сразу.
                 for l in self.docs.iter_mut().filter_map(|d| d.file.as_mut()).filter(|l| l.spot() == Spot::Server) {
+                    if matches!(l.trouble, Some(Trouble::Server(Refusal::SignIn))) {
+                        l.trouble = None;
+                    }
                     (l.next, l.fails) = (0.0, 0);
                 }
                 self.sidebar = true;
@@ -1503,7 +1622,11 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn is_locked(&self, spot: Spot) -> bool {
-        self.files(spot).is_some_and(|c| c.locked && c.service.is_some())
+        // Список папок может открываться и после 401 при записи конкретного файла.
+        self.files(spot).is_some_and(|c| c.service.is_some() && (c.locked || self.docs.iter().any(|d| {
+            d.file.as_ref().is_some_and(|l| matches!(l.trouble, Some(Trouble::Server(Refusal::SignIn))))
+                || d.upload.as_ref().is_some_and(|u| u.trouble == Some(Refusal::SignIn))
+        })))
     }
 
     pub(crate) fn is_signing(&self) -> bool {
@@ -1542,8 +1665,8 @@ impl<B: Body> Library<B> {
 
     /// Есть ли сервер, на который можно сохранить документ `id`.
     pub(crate) fn can_put(&self, id: &str) -> bool {
-        let local = |d: &Doc<B>| d.link.is_none() && d.file.is_none() && d.upload.is_none();
-        self.server_tree().is_some() && self.held.as_deref() != Some(id) && !self.creating.iter().any(|c| c == id)
+        let local = |d: &Doc<B>| !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none();
+        self.server_tree().is_some() && !self.creating.iter().any(|c| c == id)
             && self.position(id).is_some_and(|i| local(&self.docs[i]))
     }
 
@@ -1630,6 +1753,7 @@ impl<B: Body> Library<B> {
 
     fn send_upload(&mut self, c: &mut Icloud, i: usize, t: f64) -> f64 {
         let d = &mut self.docs[i];
+        if d.held() { return f64::INFINITY; }
         let Some(u) = &mut d.upload else { return f64::INFINITY };
         let s = match &c.place {
             Place::Server(s) => s.as_ref(),
@@ -1639,7 +1763,7 @@ impl<B: Body> Library<B> {
             self.stop_upload(i, tr!("The server account changed. Choose where to save the document again.").into());
             return f64::INFINITY;
         };
-        if u.attempt.is_some() || d.leaving || self.held.as_ref() == Some(&d.id) {
+        if u.attempt.is_some() || d.leaving {
             return f64::INFINITY;
         }
         if t < u.next {
@@ -1666,9 +1790,6 @@ impl<B: Body> Library<B> {
         match done {
             Ok(p) => {
                 let name = stem(&u.path);
-                if let Some(shape) = p.shape {
-                    d.body.synced(&shape);
-                }
                 let mut link = FileLink::new(u.path.clone(), p.place, name.clone(), true, p.stamp);
                 // Не затираем переименование или новую правку, сделанные во время PUT.
                 link.kept = true;
@@ -1684,6 +1805,9 @@ impl<B: Body> Library<B> {
                     tree.unfold(folder);
                     tree.reveal(folder);
                 }
+                if let Some(shape) = p.shape {
+                    d.synced(&shape);
+                }
                 c.dirty = true;
             }
             Err(Refusal::Changed) if u.another_name() => {
@@ -1692,14 +1816,14 @@ impl<B: Body> Library<B> {
             }
             Err(e @ (Refusal::Busy | Refusal::Offline | Refusal::SignIn)) => {
                 u.number = None;
-                u.trouble = Some(e.text());
                 u.next = if e == Refusal::SignIn {
                     c.locked = true;
-                    c.trouble = u.trouble.clone();
+                    c.trouble = Some(e.text());
                     f64::INFINITY
                 } else {
                     t + LOOK_AFAR
                 };
+                u.trouble = Some(e);
                 return true;
             }
             Err(e) => {
@@ -1707,6 +1831,7 @@ impl<B: Body> Library<B> {
                 let why = match e {
                     Refusal::Changed if u.number.is_none() => tr!("Check “{}” on the server. The previous upload may have succeeded. No other copy was created.", u.path),
                     Refusal::Changed => tr!("There is already a file named “{}” in this folder.", u.path),
+                    Refusal::Denied => tr!("Ask for permission to save files in this folder or choose another folder.").into(),
                     e => e.text(),
                 };
                 self.stop_upload(i, format!("{why} {}", tr!("Your version is safe on this Mac.")));
@@ -1850,6 +1975,7 @@ impl<B: Body> Library<B> {
         let Some(found) = l.held.take() else { return };
         if side == Side::Mine {
             // Запись пойдёт поверх новой версии: из неё останется всё, чего здесь не видно.
+            l.forget_put();
             l.stamp = found.stamp;
             l.kept = false;
             l.fails = 0;
@@ -1868,6 +1994,7 @@ impl<B: Body> Library<B> {
 
     pub(crate) fn is_file_unsent(&self) -> bool {
         self.docs.iter().any(|d| {
+            if d.held() { return false; }
             // Ждём начатую отправку, но не таймер повтора и не новый вход.
             if let Some(u) = &d.upload {
                 return self.server.is_some() && (u.attempt.is_some() || u.next == 0.0);
@@ -1913,8 +2040,8 @@ impl<B: Body> Library<B> {
         let d = self.doc();
         if let Some(u) = &d.upload {
             let place = self.place_name(Spot::Server);
-            return if u.trouble.is_some() {
-                act(place.words("Change isn’t in {}", "Change isn’t on the server"))
+            return if let Some(error) = &u.trouble {
+                act(place.status(error, true))
             } else {
                 calm(place.words("Saving to {}…", "Saving to the server…"))
             };
@@ -1926,6 +2053,7 @@ impl<B: Body> Library<B> {
             _ if l.held.is_some() => act(tr!("Choose which changes to keep").into()),
             _ if l.refused.as_ref().is_some_and(|(seen, _)| *seen == d.seen) => act(place.words("Change isn’t in {}", "Change isn’t on the server")),
             Some(Trouble::Missing | Trouble::NoPlace) => act(place.words("Not found in {}", "Not found on the server")),
+            Some(Trouble::Server(error)) => act(place.status(error, ahead)),
             Some(Trouble::Disk(_)) => act(tr!("Can’t reach the file").into()),
             None if ahead => calm(place.words("Saving to {}…", "Saving to the server…")),
             None if self.upload_warning().is_some() => act(tr!("The file is too large for the server.").into()),
@@ -1935,10 +2063,13 @@ impl<B: Body> Library<B> {
 
     pub(crate) fn file_status_press(&mut self) {
         let i = self.current;
+        let server = self.place_name(Spot::Server);
         if let Some(u) = &mut self.docs[i].upload {
-            if let Some(why) = u.trouble.take() {
-                u.next = 0.0;
-                self.notice = notice(tr!("Can’t save the file"), format!("{why} {}", tr!("Your version is safe on this Mac.")));
+            if let Some(error) = &u.trouble {
+                if *error != Refusal::SignIn {
+                    u.next = 0.0;
+                }
+                self.notice = notice(&server.status(error, true), format!("{} {}", server.help(error, true), tr!("Your version is safe on this Mac.")));
             }
             return;
         }
@@ -1961,6 +2092,10 @@ impl<B: Body> Library<B> {
                 (place.words("Not found in {}", "Not found on the server"), tr!("The file “{}” was moved, renamed or deleted.", stem(&l.path)))
             }
             Some(Trouble::NoPlace) => (place.words("Not found in {}", "Not found on the server"), tr!("The sheet “{}” is no longer in the file.", l.place)),
+            Some(Trouble::Server(error)) => {
+                let ahead = l.clean != Some(seen);
+                (place.status(error, ahead), place.help(error, ahead))
+            }
             Some(Trouble::Disk(why)) => (tr!("Can’t reach the file").into(), why.clone()),
             None => {
                 if let Some(why) = self.upload_warning() {
@@ -1969,7 +2104,9 @@ impl<B: Body> Library<B> {
                 return;
             },
         };
-        l.next = 0.0;
+        if !matches!(l.trouble, Some(Trouble::Server(Refusal::SignIn))) {
+            l.next = 0.0;
+        }
         self.notice = notice(&title, format!("{line} {kept}"));
     }
 }

@@ -282,11 +282,17 @@ fn size(area: &str) -> Option<(usize, usize)> {
 
 /// Вносит в файл вставки и удаления одного листа. `now` подсказывает, у какого соседа новые строки взяли
 /// оформление.
-pub fn apply(bytes: Vec<u8>, now: &Page, was: &Page, ops: &[Op]) -> Result<Vec<u8>, String> {
+pub fn apply(bytes: Vec<u8>, now: &Page, was: &Page, ops: &[Op], old_palette: bool) -> Result<Vec<u8>, String> {
+    // В цепочке сдвигов сосед определяется уже на промежуточном листе, а старые цвета
+    // известны лишь для исходного: не заменяем их ошибочно явными RGB.
+    if old_palette && !was.old_colors.is_empty() && ops.len() > 1 && ops.iter().any(|op| op.insert) {
+        return Err(unknown());
+    }
     let mut bytes = bytes;
     for op in ops {
         let mut file = Opened::new(bytes)?;
-        let changes = one(&mut file, now, was, *op)?;
+        let like = neighbour(now, was, *op, old_palette);
+        let changes = one(&mut file, was, *op, like)?;
         let done = file.pkg.rebuild(changes)?;
         // Порядок расчёта и просьба о пересчёте лежат в уже изменённых частях.
         let mut file = Opened::new(done)?;
@@ -298,15 +304,22 @@ pub fn apply(bytes: Vec<u8>, now: &Page, was: &Page, ops: &[Op]) -> Result<Vec<u
 }
 
 /// Сосед, на которого похожи новые строки: тот, что выше, или тот, что ниже.
-fn neighbour(now: &Page, was: &Page, op: Op) -> usize {
+fn neighbour(now: &Page, was: &Page, op: Op, old_palette: bool) -> usize {
     let above = op.at.checked_sub(1);
+    let before = |p| {
+        let mut style = look(was, p);
+        if old_palette && let Some(old) = was.old_colors.get(&p) {
+            (style.fill, style.color, style.borders) = (old.fill, old.color, old.borders);
+        }
+        style
+    };
     let score = |i: usize| {
         let other = if op.axis == Axis::Rows { COLS } else { ROWS };
         // Дальше занятой области сравнивать нечего.
         let last = was.last_used();
         let other = other.min(if op.axis == Axis::Rows { last.col } else { last.row } + 1);
         let at = |i: usize, j: usize| if op.axis == Axis::Rows { Pos::new(i, j) } else { Pos::new(j, i) };
-        (0..other).filter(|j| look(now, at(op.at, *j)) == look(was, at(i, *j))).count()
+        (0..other).filter(|j| look(now, at(op.at, *j)) == before(at(i, *j))).count()
     };
     match above {
         Some(a) if score(a) >= score(op.at) => a,
@@ -314,11 +327,10 @@ fn neighbour(now: &Page, was: &Page, op: Op) -> usize {
     }
 }
 
-fn one(file: &mut Opened, now: &Page, was: &Page, op: Op) -> Result<Changes, String> {
+fn one(file: &mut Opened, was: &Page, op: Op, like: usize) -> Result<Changes, String> {
     let at = file.sheets(&mut Losses::default()).into_iter().find(|s| s.id == was.id).ok_or_else(unknown)?;
     let name = at.name.to_lowercase();
     let shift = |here: bool| Shift { sheet: &name, op, here };
-    let like = neighbour(now, was, op);
     let mut changes = Changes::new();
     let rels = file.pkg.rels(&at.path)?;
     let own = |kind: &str| rels.iter().filter(|r| r.kind == kind && !r.external).map(|r| r.target.clone()).collect::<Vec<_>>();

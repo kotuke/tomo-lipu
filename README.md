@@ -69,7 +69,8 @@ a sheet back as `.csv`.
   Settings. In Russian, numbers, dates and formulas are written the Russian way:
   `12 500,50 ₽`, `10.04.2027`, `=IF(A1>0,5;1;2)`. Files stay the same in both languages.
 - **Saves as you type.** Your documents are in the sidebar, with search across
-  all of them.
+  all of them. Local saves are scheduled after a 0.4-second pause or after two
+  seconds of continuous editing. A crash can still lose input since the last save.
 - **Find and replace.** `⌘F` in all three apps, `⌘G` for the next match and `⌥⌘F` to
   replace. Leko looks in every sheet of the workbook: at what cells show, and at
   formulas when you start with `=`. Replace All is undone in one step.
@@ -86,7 +87,12 @@ a sheet back as `.csv`.
   Before the first upload, the app saves the destination with the local document.
   If you quit, it retries at the same path when you reopen the app. If the server
   may already have received the file, check it there: the app keeps your local copy
-  rather than overwriting that file or making a duplicate.
+  rather than overwriting that file or making a duplicate. For an existing file
+  edited as a whole, the app records the account, size and SHA-256 of the outgoing
+  bytes before PUT. If the reply is lost, a matching download confirms the save
+  without a second PUT. A different revision still requires a choice. Sign in again
+  after an authentication failure. If you need write access, ask the owner, then
+  select the status to retry. Connection failures retry automatically.
 - **Google Docs and Google Sheets.** Choose files in Google's own window, and
   they appear in the sidebar. The apps can't see the rest of your Drive. Edits
   sync both ways, and those made offline are sent later. If the same place was
@@ -138,6 +144,11 @@ A workbook has as many sheets as you need, with tabs below the grid, and formula
 reach across them: `=SUM(Budget!B2:B9)`. Type `=` and click a cell on any sheet to
 put its address in. Rename a sheet, and the formulas follow.
 `⌃Page Up` and `⌃Page Down` move between sheets.
+
+Leko reads indexed colors from the workbook palette in Excel files. Older local
+copies linked to files refresh on opening. If an old copy has several pending row
+or column shifts including an insertion, and the affected sheet uses custom indexed
+colors, Leko can refuse the save rather than guess which colors to copy.
 
 Use **Cell Layout** to wrap text, draw borders, align text vertically or merge cells.
 In a narrow window the same menu also holds the buttons for bold and italic text, colors and alignment.
@@ -204,7 +215,8 @@ view (`⌘E`) tasks can be checked off.
 Plain text files open without Markdown and are saved in the encoding they came in:
 UTF-8, UTF-16, Windows-1251, Windows-1252, CP866 or KOI8-R. If Pona guessed the
 encoding wrong, pick another one in the toolbar. Even if you remove all non-ASCII
-characters, Pona remembers the encoding in the local document.
+characters, Pona remembers the encoding in the local document. When a short edit
+looks like another single-byte encoding, Pona checks the encoded bytes before saving.
 
 <p align="center">
   <picture>
@@ -300,8 +312,14 @@ program knows in advance can ask people to sign in with a browser instead of a p
 `None` if unknown. The app warns when opening a larger editable file and checks
 its actual size before sending it. Each editor also has commands for scripts and assistants, such as
 `read`, `replace` and `write`, with JSON schemas and one undo step per answer; see
-[commands.rs](shelf/src/commands.rs). Hold back sync during a multi-step edit and release it
-when the answer finishes or is stopped. Closing and restarting wait for that decision.
+[commands.rs](shelf/src/commands.rs). Start a multi-step edit only if
+`Library::hold_back(Some(id))` succeeds. Call `hold_back(None)` on success or
+`interrupt()` on an incomplete reply. Closing waits for a running edit. A checkpoint
+contains both the draft and the previous content in one atomic file (version 2,
+which older readers skip). After a crash the draft stays local until the person
+accepts it or restores the previous version. **Later** leaves sync paused for that
+document only. Select **Review unfinished changes** in the sidebar to decide.
+After the choice is saved, the ordinary format (version 1) and conflict checks resume.
 
 In [Nimi commands](nimi/src/commands.rs), `table` is the paragraph number returned
 by `read`. Use `read` with `table` for cells, or add `row` and `column` (both
