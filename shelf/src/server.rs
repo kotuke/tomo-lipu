@@ -386,11 +386,10 @@ fn read_file(reader: impl Read, size: Option<u64>, limit: u64) -> Result<Vec<u8>
 }
 
 /// Прежнее подключение: адрес лежит на полке, пароль в «Связке ключей».
-pub(crate) fn restore(text: &str, keys: &Keys) -> Option<Server> {
+pub(crate) fn restore(text: &str) -> Option<Server> {
     let v: Value = rune_json::parse_owned(text).ok()?;
     let part = |key: &str| Some(v.get(key)?.as_str()?.to_owned());
-    // Без пароля сервер откажет, и окно предложит войти снова.
-    Server::new(&part("address")?, &part("user")?, &keys.read().unwrap_or_default()).ok()
+    Server::new(&part("address")?, &part("user")?, "").ok()
 }
 
 /// Пароль от сервера в «Связке ключей».
@@ -403,6 +402,11 @@ pub(crate) struct Keys {
 impl Keys {
     pub fn new(store: Credentials, app: &str) -> Self {
         Self { store, service: format!("{app} – WebDAV") }
+    }
+
+    /// Не обращаемся за паролем до подключения WebDAV. Без него окно предложит войти снова.
+    pub fn unlock(&self, server: &mut Server) {
+        server.password = self.read().unwrap_or_default().trim().to_owned();
     }
 
     fn read(&self) -> Option<String> {

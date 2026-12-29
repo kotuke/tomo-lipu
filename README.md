@@ -345,6 +345,33 @@ x86_64-pc-windows-msvc`, given LLVM and lld from Homebrew. There are no Windows 
 windows with sample documents. It needs Pillow and ffmpeg. Quit the apps first, and run
 it again after visible changes to the interface.
 
+### Optional library storage for hosts
+
+Nimi, Leko and Pona still use `Library::open` and keep ordinary files.
+A host can instead call `Library::open_with_storage(folder, samples, storage)`
+with an `Arc<dyn shelf::LibraryStorage>`. The host supplies any encryption and
+key management. The library never falls back to ordinary writes in this mode.
+
+- `read` and `write` receive absolute paths for `*.json`, `google.state`,
+  `icloud.state`, `server.state` and `server-address.state`. Create missing
+  directories and replace files atomically, protecting temporary data too.
+  Keep the same filenames: `shelf` still lists, trashes and removes files directly.
+- Opening checks all four connection files, even before `with_google`,
+  `with_icloud` or `with_server`. Return `NotFound` only for a missing file.
+  Missing or empty state is optional. Other read errors, missing documents
+  found during enumeration, and invalid data stop opening without writes.
+- `backup(name, data)` receives the original filename (not a path) and bytes
+  before the first overwrite. Store the copy under a protected name in
+  `Originals`. Calls can run on worker threads and repeat after a failed save.
+  Numbers packages arrive as ZIP bytes. Use `shelf::read_numbers_package(path)`
+  for existing package directories. External files and exports remain in their
+  native formats. iCloud replacements are staged beside the external file.
+- `Body::prepare_save` runs before each local document serialization. Use it
+  to persist separate data before saving references to it. An error prevents
+  that write and leaves the previous version intact.
+
+Window placement, language, hidden offers and update flags remain ordinary files.
+
 ## Release
 
 1. `./release.sh` builds, signs and notarizes the apps into `dist/release`.

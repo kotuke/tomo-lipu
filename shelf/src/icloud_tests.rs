@@ -1074,7 +1074,7 @@ fn numbers_is_one_item_and_watches_inside_tables() {
     assert!(!place.is_same(&name, stamp).unwrap());
     assert_ne!(place.read(&name).unwrap().0.hash, stamp.hash);
     let job = Save {
-        at: place, path: name, home: dir.0.join("home"), place: String::new(), body: Value::Null, old: stamp, kept: false, sole: true, sent: None,
+        at: place, path: name, home: Home::plain(dir.0.join("home")), place: String::new(), body: Value::Null, old: stamp, kept: false, sole: true, sent: None,
     };
     assert!(matches!(save::<Note>(&job), Err(Fail::Changed)));
     assert!(job.at.read("../Many.numbers").is_err());
@@ -1123,7 +1123,7 @@ fn numbers_rejects_links_at_every_level() {
 #[test]
 fn numbers_exchanges_only_a_verified_package() {
     let dir = Temp::new("numbers-write");
-    let home = dir.0.join("home");
+    let home = Home::plain(dir.0.join("home"));
     let original = numbers(&dir, "Book.numbers", "old");
     let read = |file: &Path| read_disk(file).unwrap().1;
     let old = read(&original);
@@ -1215,4 +1215,121 @@ fn a_first_upload_waits_even_if_the_recovery_decision_cannot_be_saved() {
     n.lib.decide(true);
     n.settle(90.0);
     assert_eq!(n.fake.text(PLAN), "new partial");
+}
+
+use crate::storage::tests::Backend;
+use std::sync::Arc;
+
+#[test]
+fn storage_keeps_icloud_copies_out_of_the_library_and_retries_the_tree() {
+    let dir = Temp::new("storage-cloud");
+    let backend = Arc::new(Backend::default());
+    let home = dir.0.join("home");
+    let base = dir.0.join("Mobile");
+    let file = base.join(A);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"one").unwrap();
+    let open = || Library::open_with_storage(home.clone(), Vec::new, backend.clone()).unwrap().with_icloud(Some(base.clone()));
+    let mut d = Disk { dir, lib: open() };
+    d.lib.connect_icloud();
+    backend.fail_write.store(true, Ordering::Relaxed);
+    d.settle(0.0);
+    assert!(d.lib.problem.is_some() && !home.join(STATE_FILE).exists());
+    backend.fail_write.store(false, Ordering::Relaxed);
+    d.lib.save_now(9);
+    assert!(open().icloud_tree().unwrap().has(A));
+    d.open(A);
+    d.lib.doc_mut().0.push_str(" two");
+    backend.fail_backup.store(true, Ordering::Relaxed);
+    d.settle(1.0);
+    d.settle(1.0 + IDLE);
+    assert_eq!(d.text(A), "one");
+    backend.fail_backup.store(false, Ordering::Relaxed);
+    d.settle(100.0);
+    assert_eq!(d.text(A), "one two");
+    assert_eq!(*backend.backups.lock().unwrap(), [("a.txt".into(), b"one".to_vec())]);
+    assert!(!home.join(ORIGINALS).exists());
+    assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    let stage = Staging::beside(&file, d.lib.folder.as_ref().unwrap()).unwrap().unwrap();
+    assert_eq!(stage.0.parent(), file.parent());
+    let other = stage.0.join("other");
+    fs::write(&other, "not ours").unwrap();
+    drop(stage);
+    assert_eq!(fs::read_to_string(other).unwrap(), "not ours");
+}
+
+#[test]
+fn storage_records_webdav_intent_and_proof_before_sending() {
+    let dir = Temp::new("storage-server");
+    let backend = Arc::new(Backend::default());
+    let home = dir.0.join("home");
+    let keys = Credentials::memory();
+    let open = || Library::open_with_storage(home.clone(), Vec::new, backend.clone()).unwrap().with_server_keys("Test", keys.clone());
+    let mut n = Net { dir, fake: Fake::new(&[(REMOTE, "one")], true), keys: keys.clone(), lib: open() };
+    n.join("secret");
+    n.lib = open();
+    assert!(n.lib.server_tree().unwrap().has(REMOTE));
+    n.open();
+    n.lib.doc_mut().0.push_str(" two");
+    n.settle(1.0);
+    backend.fail_write.store(true, Ordering::Relaxed);
+    n.settle(1.0 + IDLE);
+    assert_eq!(n.fake.text(REMOTE), "one");
+    assert!(!n.fake.log.lock().unwrap().iter().any(|s| s == "PUT"));
+    backend.fail_write.store(false, Ordering::Relaxed);
+    n.settle(100.0);
+    assert_eq!(n.fake.text(REMOTE), "one two");
+    assert!(backend.backups.lock().unwrap().contains(&("a.txt".into(), b"one".to_vec())));
+    assert!(!home.join(ORIGINALS).exists());
+    n.lib.insert("Plan".into(), Note("new".into()), 15);
+    n.lib.put(&n.lib.doc().id.clone(), "/dav/Work/");
+    n.lib = open();
+    assert!(n.lib.doc().upload.is_some());
+    n.settle(101.0);
+    assert_eq!(n.fake.text(PLAN), "new");
+    for entry in fs::read_dir(home).unwrap() {
+        assert_eq!(fs::read(entry.unwrap().path()).unwrap(), b"stored");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn storage_backs_up_the_numbers_zip_before_swapping_and_preserves_concurrent_edits() {
+    let dir = Temp::new("storage-package");
+    let backend = Arc::new(Backend::default());
+    let home = Home { path: dir.0.join("home"), storage: Some(backend.clone()) };
+    fs::create_dir_all(&home.path).unwrap();
+    let original = numbers(&dir, "Mobile/Book.numbers", "old");
+    let old = crate::read_numbers_package(&original).unwrap();
+    let new = crate::read_numbers_package(&numbers(&dir, "New.numbers", "edited")).unwrap();
+    backend.fail_backup.store(true, Ordering::Relaxed);
+    assert!(matches!(package::replace(&original, &home, &old, &new, false), Err(Fail::Disk(_))));
+    assert_eq!(crate::read_numbers_package(&original).unwrap(), old);
+    backend.fail_backup.store(false, Ordering::Relaxed);
+    assert!(package::replace(&original, &home, &old, &new, false).is_ok());
+    assert_eq!(*backend.backups.lock().unwrap(), [("Book.numbers".into(), old.clone())]);
+    assert_eq!(crate::read_numbers_package(&original).unwrap(), new);
+    let tile = original.join("Index/Tables/Tile.iwa");
+    let edit = tile.clone();
+    *backend.during_backup.lock().unwrap() = Some(Box::new(move || fs::write(edit, b"theirs").unwrap()));
+    assert!(matches!(package::replace(&original, &home, &new, &old, false), Err(Fail::Changed)));
+    assert_eq!(fs::read(tile).unwrap(), b"theirs");
+    assert_eq!(fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&home.path).unwrap().count(), 0);
+
+    // Даже если кто-то подменил сам временный каталог, уборка не должна удалить его.
+    let parent = original.parent().unwrap().to_owned();
+    let foreign = numbers(&dir, "Their.numbers", "unrelated");
+    *backend.during_backup.lock().unwrap() = Some(Box::new(move || {
+        let staging = fs::read_dir(parent).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with(".tomo-lipu-")).unwrap();
+        let copy = fs::read_dir(staging.path()).unwrap().next().unwrap().unwrap().path();
+        fs::rename(&copy, staging.path().join("moved")).unwrap();
+        fs::rename(foreign, copy).unwrap();
+    }));
+    let latest = crate::read_numbers_package(&original).unwrap();
+    assert!(matches!(package::replace(&original, &home, &latest, &old, false), Err(Fail::Changed)));
+    assert_eq!(crate::read_numbers_package(&original).unwrap(), latest);
+    let staging = fs::read_dir(original.parent().unwrap()).unwrap().flatten().find(|e| e.path() != original).unwrap();
+    let kept = fs::read_dir(staging.path()).unwrap().flatten().find(|e| e.file_name() != "moved").unwrap();
+    assert_eq!(fs::read(kept.path().join("Index/Tables/Tile.iwa")).unwrap(), b"unrelated");
 }

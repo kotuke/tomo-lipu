@@ -472,6 +472,10 @@ pub static WORDS: &[(&str, &str)] = &[
         "The file changed during saving. Check the version in Originals before continuing.",
         "Во время сохранения файл изменился. Перед продолжением проверьте версию в папке Originals.",
     ),
+    (
+        "The file changed during saving. Check the other version here: {}",
+        "Во время сохранения файл изменился. Проверьте другую версию: {}",
+    ),
     ("The Numbers file can’t be read: {}", "Не удалось прочитать файл Numbers: {}"),
     ("The file isn’t a Numbers spreadsheet.", "Это не таблица Numbers."),
     ("There are no tables to open in this file.", "В этом файле нет ни одной таблицы."),

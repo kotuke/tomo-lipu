@@ -1,9 +1,10 @@
-//! Подмена всего пакета одним действием. Старый каталог сам становится резервной копией.
+//! Подмена всего пакета одним действием. В обычном режиме старый каталог сам становится резервной копией.
 
 use super::*;
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use zip::ZipArchive;
 
 /// Нельзя заменять соседний пакет, даже если он появился уже после проверки имени.
@@ -64,14 +65,29 @@ fn update(root: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::icloud) fn replace(path: &Path, home: &Path, old: &[u8], new: &[u8], kept: bool) -> Result<Stamp, Fail> {
-    let folder = home.join(ORIGINALS);
-    if let Some(parent) = home.ancestors().find(|p| p.symlink_metadata().is_ok()) {
-        check_path(parent).map_err(disk)?;
-    }
-    fs::create_dir_all(&folder).map_err(disk)?;
-    check_path(&folder).map_err(disk)?;
+/// Даже при совпадении байтов не удаляем подменённый каталог. Открытый
+/// дескриптор не даёт системе переиспользовать его inode до конца уборки.
+fn same_directory(path: &Path, expected: &fs::File) -> bool {
+    let Ok(a) = expected.metadata() else { return false };
+    let Ok(b) = open(path, false).and_then(|f| f.metadata()) else { return false };
+    a.is_dir() && (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+pub(in crate::icloud) fn replace(path: &Path, home: &Home, old: &[u8], new: &[u8], kept: bool) -> Result<Stamp, Fail> {
     check_path(path).map_err(disk)?;
+    let staging = Staging::beside(path, home).map_err(disk)?;
+    let folder = if let Some(dir) = &staging {
+        dir.0.clone()
+    } else {
+        if let Some(parent) = home.ancestors().find(|p| p.symlink_metadata().is_ok()) {
+            check_path(parent).map_err(disk)?;
+        }
+        let folder = home.join(ORIGINALS);
+        fs::create_dir_all(&folder).map_err(disk)?;
+        folder
+    };
+    check_path(&folder).map_err(disk)?;
+    let original = open(path, false).map_err(disk)?;
     let from = open(path.parent().ok_or_else(refused)?, false).map_err(disk)?;
     let to = open(&folder, false).map_err(disk)?;
     let mut nonce = [0_u8; 12];
@@ -89,6 +105,7 @@ pub(in crate::icloud) fn replace(path: &Path, home: &Path, old: &[u8], new: &[u8
     if unsafe { libc::clonefileat(src, a.as_ptr(), dst, b.as_ptr(), CLONE_NOFOLLOW | CLONE_ACL) } != 0 {
         return Err(refused());
     }
+    let cloned = open(&copy, false).map_err(disk)?;
     let exchange = || {
         // SAFETY: те же дескрипторы и имена. Без поддержки обмена не делаем два rename.
         unsafe { libc::renameatx_np(src, a.as_ptr(), dst, b.as_ptr(), libc::RENAME_SWAP) == 0 }
@@ -102,9 +119,13 @@ pub(in crate::icloud) fn replace(path: &Path, home: &Path, old: &[u8], new: &[u8
             return Err(Fail::Changed);
         }
         update(&copy, new).map_err(|_| refused())?;
+        if !kept && let Some(storage) = &home.storage {
+            let filename = path.file_name().and_then(|n| n.to_str()).ok_or_else(refused)?;
+            storage.backup(filename, old).map_err(backup_error)?;
+        }
         let (stamp, _) = read(&copy).map_err(disk)?;
         // Время папки не меняется при записи внутри Index/Tables.
-        if !unchanged(path)? {
+        if !unchanged(path)? || !same_directory(path, &original) || !same_directory(&copy, &cloned) {
             return Err(Fail::Changed);
         }
         if !exchange() {
@@ -115,18 +136,22 @@ pub(in crate::icloud) fn replace(path: &Path, home: &Path, old: &[u8], new: &[u8
     let result = prepare();
     if let Ok(stamp) = &result {
         // Кто-то успел записать между сверкой и обменом. Чужую версию не удаляем
-        // даже при неудаче отката: тогда она останется в Originals.
-        if !matches!(unchanged(&copy), Ok(true)) {
-            if matches!(read(path), Ok((s, _)) if s == *stamp) && exchange() {
+        // даже при неудаче отката: сообщаем, где она осталась.
+        if !matches!(unchanged(&copy), Ok(true)) || !same_directory(&copy, &original) {
+            if matches!(read(path), Ok((s, _)) if s == *stamp) && same_directory(path, &cloned) && exchange() {
                 return Err(Fail::Changed);
+            }
+            if staging.is_some() {
+                return Err(Fail::Refused(tr!("The file changed during saving. Check the other version here: {}", copy.display())));
             }
             return Err(Fail::Refused(tr!("The file changed during saving. Check the version in Originals before continuing.").into()));
         }
-        if !kept {
+        if !kept && staging.is_none() {
             return result;
         }
     }
-    if check_path(&copy).is_ok() {
+    let expected = if result.is_ok() { &original } else { &cloned };
+    if check_path(&copy).is_ok() && same_directory(&copy, expected) {
         let _ = fs::remove_dir_all(copy);
     }
     result

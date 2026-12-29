@@ -27,6 +27,7 @@ use crate::ooxml::Losses;
 use crate::server::{self, ADDRESS_FILE, Keys, Mark, Refusal, Server};
 use crate::shell::file_name;
 use crate::lang::t;
+use crate::storage::{Home, LibraryStorage, optional};
 use crate::tr;
 
 mod package;
@@ -453,8 +454,8 @@ pub(crate) struct Icloud {
     place: Place,
     /// Пароль от сервера.
     keys: Option<Keys>,
-    /// Папка полки: там временные файлы и прежние версии.
-    home: PathBuf,
+    /// Хранилище полки для списка файлов и резервных копий.
+    home: Home,
     /// `None`, пока iCloud не подключили.
     tree: Option<Drive>,
     /// Папки, в которые не заглянули при обновлении. Раскрытия во время запроса ждут своей очереди.
@@ -478,15 +479,37 @@ pub(crate) struct Icloud {
     running: usize,
 }
 
-impl Icloud {
-    fn new(base: PathBuf, home: PathBuf) -> Self {
-        Self::at(Place::Disk(base), None, home)
-    }
+/// Внешнее хранилище может отказать в доступе. Проверяем его ещё при открытии
+/// полки, а за паролем обращаемся только если приложение включает WebDAV.
+#[derive(Default)]
+pub(crate) struct Connections {
+    icloud: Option<Drive>,
+    server: Option<Drive>,
+    address: Option<Server>,
+}
 
-    fn server(keys: Keys, home: PathBuf) -> Self {
-        let known = fs::read_to_string(home.join(ADDRESS_FILE)).ok().and_then(|t| server::restore(&t, &keys));
+impl Connections {
+    pub fn read(storage: &dyn LibraryStorage, folder: &Path) -> io::Result<Self> {
+        Ok(Self {
+            icloud: optional(storage, &folder.join(STATE_FILE), Drive::from_text)?,
+            server: optional(storage, &folder.join(SERVER_FILE), Drive::from_text)?,
+            address: optional(storage, &folder.join(ADDRESS_FILE), server::restore)?,
+        })
+    }
+}
+
+impl Icloud {
+    fn server(keys: Keys, home: Home, initial: &mut Connections) -> Self {
+        let mut known = if home.storage.is_some() {
+            initial.address.take()
+        } else {
+            fs::read_to_string(home.join(ADDRESS_FILE)).ok().and_then(|t| server::restore(&t))
+        };
+        if let Some(s) = &mut known {
+            keys.unlock(s);
+        }
         let found = known.is_some();
-        let mut c = Self::at(Place::Server(known), Some(keys), home);
+        let mut c = Self::at(Place::Server(known), Some(keys), home, initial.server.take());
         if !found {
             c.tree = None;
         } else if c.tree.is_none() {
@@ -495,9 +518,13 @@ impl Icloud {
         c
     }
 
-    fn at(place: Place, keys: Option<Keys>, home: PathBuf) -> Self {
+    fn at(place: Place, keys: Option<Keys>, home: Home, initial: Option<Drive>) -> Self {
         let (send, events) = channel();
-        let tree = fs::read_to_string(home.join(place.state_file())).ok().and_then(|t| Drive::from_text(&t));
+        let tree = if home.storage.is_some() {
+            initial
+        } else {
+            fs::read_to_string(home.join(place.state_file())).ok().and_then(|t| Drive::from_text(&t))
+        };
         Self {
             place,
             keys,
@@ -548,15 +575,26 @@ impl Icloud {
         }
     }
 
-    pub(crate) fn keep(&mut self) {
-        if std::mem::take(&mut self.dirty) {
-            let path = self.home.join(self.place.state_file());
-            // Неудача не страшна: список собирается заново.
-            let _ = match &self.tree {
-                Some(d) => fs::write(path, d.to_text()),
-                None => fs::remove_file(path),
-            };
+    pub(crate) fn keep(&mut self) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
         }
+        let name = self.place.state_file();
+        let path = self.home.join(name);
+        let result = match &self.tree {
+            Some(d) if self.home.storage.is_some() => self.home.write(name, &d.to_text()),
+            Some(d) => fs::write(path, d.to_text()),
+            None => match fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        // В обычном режиме список, как и раньше, можно собрать заново.
+        if self.home.storage.is_some() {
+            result?;
+        }
+        self.dirty = false;
+        Ok(())
     }
 }
 
@@ -633,10 +671,15 @@ fn list(base: &Path, takes: &dyn Fn(&str) -> bool, foreign: &[Foreign]) -> Resul
     Ok(out)
 }
 
+/// Читает пакет Numbers как ZIP без сжатия, проверяя полноту, ссылки и ограничения размера.
+pub fn read_numbers_package(path: &Path) -> io::Result<Vec<u8>> {
+    package::read(path).map(|(_, bytes)| bytes)
+}
+
 /// Локальный импорт и iCloud передают редактору один и тот же образ документа.
 pub(crate) fn import_bytes(path: &Path) -> io::Result<Vec<u8>> {
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("numbers")) {
-        return package::read(path).map(|(_, bytes)| bytes);
+        return read_numbers_package(path);
     }
     fs::read(path)
 }
@@ -725,7 +768,7 @@ impl Place {
     }
 
     /// Пишет поверх версии `was`, которую только что прочитали.
-    fn write(&self, home: &Path, path: &str, was: Stamp, mark: &Mark, bytes: &[u8]) -> Result<Stamp, Fail> {
+    fn write(&self, home: &Home, path: &str, was: Stamp, mark: &Mark, bytes: &[u8]) -> Result<Stamp, Fail> {
         match self {
             Self::Disk(base) => {
                 let disk = |e: io::Error| Fail::Disk(trouble(&e));
@@ -733,7 +776,8 @@ impl Place {
                 if !was.is_quick(&fs::metadata(&file).map_err(disk)?) {
                     return Err(Fail::Changed);
                 }
-                replace(&file, home, bytes).map_err(disk)?;
+                let staging = Staging::beside(&file, home).map_err(disk)?;
+                replace(&file, staging.as_ref().map_or(home, |s| &s.0), bytes).map_err(disk)?;
                 Ok(Stamp::new(&fs::metadata(&file).map_err(disk)?, bytes))
             }
             Self::Server(Some(s)) => match s.write(path, mark, bytes) {
@@ -846,7 +890,7 @@ fn look<B: Body>(place: &Place, path: &str, old: Stamp) -> Result<Look, Trouble>
 struct Save {
     at: Place,
     path: String,
-    home: PathBuf,
+    home: Home,
     place: String,
     body: Value,
     old: Stamp,
@@ -864,6 +908,11 @@ enum Saved {
 fn put_proof(account: &str, bytes: &[u8]) -> String {
     let hash = rune_base64::URL_SAFE_NO_PAD.encode(rune_sha::sha256(bytes));
     format!("{account}:{}:{hash}", bytes.len())
+}
+
+// Даже NotFound от хранилища копий не означает исчезновения внешнего оригинала.
+fn backup_error(e: io::Error) -> Fail {
+    Fail::Disk(Trouble::Disk(e.to_string()))
 }
 
 fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
@@ -903,14 +952,18 @@ fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
         let path = disk_path(base, &s.path).map_err(disk)?;
         return package::replace(&path, &s.home, &bytes, &new, s.kept).map(Saved::Done);
     }
+    let name = s.path.rsplit('/').next().unwrap_or_default();
     if !s.kept {
-        let name = s.path.rsplit('/').next().unwrap_or_default();
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-        let folder = s.home.join(ORIGINALS);
-        fs::create_dir_all(&folder).map_err(disk)?;
-        let copy = folder.join(format!("{stem} {:08x}.{ext}", stamp.hash as u32));
-        if !copy.exists() {
-            fs::write(copy, &bytes).map_err(disk)?;
+        if let Some(storage) = &s.home.storage {
+            storage.backup(name, &bytes).map_err(backup_error)?;
+        } else {
+            let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+            let folder = s.home.join(ORIGINALS);
+            fs::create_dir_all(&folder).map_err(disk)?;
+            let copy = folder.join(format!("{stem} {:08x}.{ext}", stamp.hash as u32));
+            if !copy.exists() {
+                fs::write(copy, &bytes).map_err(disk)?;
+            }
         }
     }
     if let Place::Server(Some(server)) = &s.at && s.sole {
@@ -919,6 +972,36 @@ fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
         return Ok(Saved::Ready { account, mark, bytes: new, proof });
     }
     s.at.write(&s.home, &s.path, stamp, &mark, &new).map(Saved::Done)
+}
+
+/// Только для подмены внешнего оригинала. Временная копия не должна попасть
+/// в хранилище полки. При неудаче обмена не убираем каталог с чужой версией.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn beside(file: &Path, home: &Home) -> io::Result<Option<Self>> {
+        if home.storage.is_none() {
+            return Ok(None);
+        }
+        let folder = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if folder.canonicalize()?.starts_with(home.canonicalize()?) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut nonce = [0_u8; 12];
+        rune_rand::fill_os_random(&mut nonce).map_err(|_| io::ErrorKind::Other)?;
+        let path = folder.join(format!(".tomo-lipu-{}", rune_base64::URL_SAFE_NO_PAD.encode(nonce)));
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&path)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&path)?;
+        Ok(Some(Self(path)))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
 }
 
 /// Подменяет файл целиком: сбой посреди записи оставит прежний. Готовим подмену из копии самого
@@ -1057,7 +1140,9 @@ impl<B: Body> Library<B> {
             Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Mobile Documents"))
         };
         let base = base.or_else(|| std::env::var_os("SHELF_ICLOUD").map(Into::into)).or_else(usual);
-        self.icloud = self.folder.clone().zip(base).map(|(home, base)| Icloud::new(base, home));
+        self.icloud = self.folder.clone().zip(base).map(|(home, base)| {
+            Icloud::at(Place::Disk(base), None, home, self.connections.icloud.take())
+        });
         self
     }
 
@@ -1069,7 +1154,7 @@ impl<B: Body> Library<B> {
     }
 
     fn with_server_keys(mut self, app: &str, store: Credentials) -> Self {
-        self.server = self.folder.clone().map(|home| Icloud::server(Keys::new(store, app), home));
+        self.server = self.folder.clone().map(|home| Icloud::server(Keys::new(store, app), home, &mut self.connections));
         self
     }
 
@@ -1584,7 +1669,11 @@ impl<B: Body> Library<B> {
             if let Some(k) = &c.keys {
                 k.write(&s).map_err(|e| tr!("Can’t save the password to the Keychain: {}", e))?;
             }
-            fs::create_dir_all(&c.home).and_then(|()| fs::write(c.home.join(ADDRESS_FILE), s.to_text())).map_err(|e| said(&e))?;
+            if c.home.storage.is_some() {
+                c.home.write(ADDRESS_FILE, &s.to_text())
+            } else {
+                fs::create_dir_all(&*c.home).and_then(|()| fs::write(c.home.join(ADDRESS_FILE), s.to_text()))
+            }.map_err(|e| said(&e))?;
                 let other = !matches!(&c.place, Place::Server(Some(old)) if old.address() == s.address() && old.user == s.user);
                 c.place = Place::Server(Some(s));
                 (c.trouble, c.locked) = (None, false);
@@ -1736,7 +1825,7 @@ impl<B: Body> Library<B> {
     }
 
     fn keep_upload(&mut self, i: usize) {
-        let saved = self.folder.as_deref().ok_or(io::ErrorKind::NotFound.into()).and_then(|home| self.docs[i].store(home));
+        let saved = self.folder.as_ref().ok_or(io::ErrorKind::NotFound.into()).and_then(|home| self.docs[i].store(home));
         if let Err(e) = saved {
             self.stop_upload(i, e.to_string());
         }
