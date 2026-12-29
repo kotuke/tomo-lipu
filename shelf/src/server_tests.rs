@@ -13,7 +13,7 @@ pub(crate) struct Fake {
     pub files: Arc<Mutex<BTreeMap<String, (String, u32)>>>,
     /// Методы в том порядке, в котором их просили.
     pub log: Arc<Mutex<Vec<String>>>,
-    /// Ответ вместо настоящего на все запросы этим методом.
+    /// Ответ вместо настоящего на все запросы этим методом. Ноль обрывает соединение.
     pub broken: Arc<Mutex<Option<(&'static str, u16)>>>,
     /// Отдавать ли `ETag`.
     pub tags: bool,
@@ -74,6 +74,9 @@ impl Fake {
         let path = decode(path);
         self.log.lock().unwrap().push(method.to_owned());
         let (status, headers, body) = self.act(method, &path, query, &head, body);
+        if status == 0 {
+            return None;
+        }
         let size = if method == "HEAD" { headers.contains("Content-Length").then_some(String::new()) } else { None };
         let size = size.unwrap_or_else(|| format!("Content-Length: {}\r\n", body.len()));
         let mut out = stream;
@@ -232,7 +235,7 @@ fn refusals_say_what_happened() {
     let f = Fake::new(&[(FILE, "one")], true);
     let s = server(&f);
     assert_eq!(s.read("/dav/none.txt").unwrap_err(), Refusal::Missing);
-    for (status, want) in [(403, Refusal::Said("Так нельзя".into())), (503, Refusal::Busy), (401, Refusal::SignIn)] {
+    for (status, want) in [(403, Refusal::Denied), (409, Refusal::Said("Так нельзя".into())), (503, Refusal::Busy), (401, Refusal::SignIn)] {
         *f.broken.lock().unwrap() = Some(("GET", status));
         assert_eq!(s.read(FILE).unwrap_err(), want);
     }

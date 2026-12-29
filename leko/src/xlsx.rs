@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use shelf::Imported;
 use shelf::ooxml::{self, Losses, Node, Package, Part, RELS, Rel, esc, hex_color};
@@ -242,24 +243,50 @@ fn theme_colors(theme: &Node) -> Vec<u32> {
     out
 }
 
-fn color(n: Option<&Node>, theme: &[u32]) -> Option<u32> {
-    let n = n?;
-    let base = if let Some(rgb) = n.attr("rgb") {
-        hex_color(rgb)?
-    } else if let Some(i) = n.attr_as::<usize>("theme") {
-        *theme.get(i)?
-    } else {
-        // Номера 64 и 65 это системные цвета текста и фона, то есть цвета по умолчанию.
-        let i = n.attr_as::<usize>("indexed")?;
-        *INDEXED.get(if i < 8 { i } else { i - 8 })?
-    };
-    Some(tinted(base, n.attr_as("tint").unwrap_or(0.0)))
+struct Palette<'a> {
+    theme: &'a [u32],
+    indexed: [u32; 64],
+}
+
+impl<'a> Palette<'a> {
+    fn standard(theme: &'a [u32]) -> Self {
+        // В XLSX нумерация с нуля: по умолчанию цвета 0–7 повторяют 8–15.
+        // Номера 64 и 65 системные, книга их не переопределяет.
+        let mut indexed = [0; 64];
+        indexed[..8].copy_from_slice(&INDEXED[..8]);
+        indexed[8..].copy_from_slice(&INDEXED);
+        Self { theme, indexed }
+    }
+
+    fn read(root: &Node, theme: &'a [u32]) -> Self {
+        let mut palette = Self::standard(theme);
+        if let Some(colors) = root.find(&["colors", "indexedColors"]) {
+            for (slot, n) in palette.indexed.iter_mut().zip(colors.all("rgbColor")) {
+                if let Some(rgb) = n.attr("rgb").filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit())).and_then(hex_color) {
+                    *slot = rgb;
+                }
+            }
+        }
+        palette
+    }
+
+    fn color(&self, n: Option<&Node>) -> Option<u32> {
+        let n = n?;
+        let base = if let Some(rgb) = n.attr("rgb") {
+            hex_color(rgb)?
+        } else if let Some(i) = n.attr_as::<usize>("theme") {
+            *self.theme.get(i)?
+        } else {
+            *self.indexed.get(n.attr_as::<usize>("indexed")?)?
+        };
+        Some(tinted(base, n.attr_as("tint").unwrap_or(0.0)))
+    }
 }
 
 /// В XML стороны идут в этом порядке; в модели — по часовой стрелке.
 const SIDES: [(usize, &str); 4] = [(LEFT, "left"), (RIGHT, "right"), (TOP, "top"), (BOTTOM, "bottom")];
 
-fn line(n: &Node, theme: &[u32]) -> Option<Line> {
+fn line(n: &Node, palette: &Palette<'_>) -> Option<Line> {
     let kind = match n.attr("style")? {
         "thin" | "hair" => LineKind::Thin,
         "medium" => LineKind::Medium,
@@ -269,7 +296,7 @@ fn line(n: &Node, theme: &[u32]) -> Option<Line> {
         "double" => LineKind::Double,
         _ => return None,
     };
-    Some(Line { kind, color: color(n.child("color"), theme) })
+    Some(Line { kind, color: palette.color(n.child("color")) })
 }
 
 fn line_style(kind: LineKind) -> &'static str {
@@ -325,6 +352,8 @@ fn alignment(from: Style, to: Style) -> Vec<(&'static str, Option<&'static str>)
 #[derive(Default)]
 struct Styles {
     cells: Vec<(Style, Kind)>,
+    /// Только стили, которые до GRADE 4 читались иначе.
+    old_colors: HashMap<usize, Rc<Style>>,
     /// Цвет текста в правилах условного форматирования.
     rules: Vec<Option<u32>>,
 }
@@ -337,6 +366,21 @@ impl Default for Kind {
 
 impl Styles {
     fn read(root: &Node, theme: &[u32]) -> Self {
+        let palette = Palette::read(root, theme);
+        let mut styles = Self::with_palette(root, &palette);
+        let standard = Palette::standard(theme);
+        if palette.indexed != standard.indexed {
+            let old = Self::with_palette(root, &standard);
+            for (i, ((before, _), (after, _))) in old.cells.into_iter().zip(&styles.cells).enumerate() {
+                if before != *after {
+                    styles.old_colors.insert(i, Rc::new(before));
+                }
+            }
+        }
+        styles
+    }
+
+    fn with_palette(root: &Node, palette: &Palette<'_>) -> Self {
         let list = |group: &str, item: &'static str| -> Vec<&Node> {
             root.child(group).map(|g| g.nodes().filter(|n| n.name == item).collect()).unwrap_or_default()
         };
@@ -357,11 +401,11 @@ impl Styles {
                 if let Some(font) = fonts.get(id("fontId")) {
                     st.bold = font.flag("b").unwrap_or(false);
                     st.italic = font.flag("i").unwrap_or(false);
-                    st.color = color(font.child("color"), theme).filter(|c| *c != BLACK);
+                    st.color = palette.color(font.child("color")).filter(|c| *c != BLACK);
                 }
                 let pattern = fills.get(id("fillId")).and_then(|f| f.child("patternFill"));
                 if let Some(p) = pattern.filter(|p| p.attr("patternType") == Some("solid")) {
-                    st.fill = color(p.child("fgColor"), theme);
+                    st.fill = palette.color(p.child("fgColor"));
                 }
                 if let Some(a) = xf.child("alignment") {
                     st.align = match a.attr("horizontal") {
@@ -380,19 +424,14 @@ impl Styles {
                 }
                 if let Some(border) = borders.get(id("borderId")) {
                     for (i, name) in SIDES {
-                        st.borders[i] = border.child(name).and_then(|n| line(n, theme));
+                        st.borders[i] = border.child(name).and_then(|n| line(n, palette));
                     }
                 }
                 (st, kind)
             })
             .collect();
-        let rules =
-            list("dxfs", "dxf").into_iter().map(|d| color(d.find(&["font", "color"]), theme)).collect();
-        Self { cells, rules }
-    }
-
-    fn cell(&self, n: &Node) -> (Style, Kind) {
-        n.attr_as::<usize>("s").and_then(|i| self.cells.get(i)).copied().unwrap_or_default()
+        let rules = list("dxfs", "dxf").into_iter().map(|d| palette.color(d.find(&["font", "color"]))).collect();
+        Self { cells, rules, ..Self::default() }
     }
 }
 
@@ -557,15 +596,14 @@ impl Opened {
     fn read(&mut self, lost: &mut Losses) -> Result<Sheet, String> {
         let mut pages = Vec::new();
         let mut layouts = Vec::new();
-        let mut charts = Vec::new();
+        let mut extras = Vec::new();
         for s in self.sheets(lost) {
-            let (widths, cells, layout, root) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost)?;
             let mut page = Page::new(s.id, &s.name);
-            page.widths = widths;
-            page.layout = layout;
-            charts.push(drawing::read(&mut self.pkg, &s.path, &root, &page, &self.theme, lost)?);
+            let (cells, root) = read_sheet(&mut self.pkg, &s.path, &self.cx, lost, &mut page)?;
+            let charts = drawing::read(&mut self.pkg, &s.path, &root, &page, &self.theme, lost)?;
+            extras.push((charts, page.old_colors));
             layouts.push(page.layout);
-            pages.push(Raw { id: s.id, name: s.name, widths, cells });
+            pages.push(Raw { id: s.id, name: s.name, widths: page.widths, cells });
         }
         if pages.is_empty() {
             return Err(tr!("There are no sheets to open in this file.").into());
@@ -575,8 +613,9 @@ impl Opened {
         let listed: Vec<&str> = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr("name")).collect();
         let open = listed.get(open).and_then(|name| pages.iter().position(|p| p.name == *name)).unwrap_or(0);
         let mut sheet = settle_with_layout(pages, layouts, &self.cx, lost);
-        for (i, list) in charts.into_iter().enumerate() {
-            sheet.adopt_charts(i, list);
+        for (i, (charts, old_colors)) in extras.into_iter().enumerate() {
+            sheet.adopt_charts(i, charts);
+            sheet.remember_colors(i, old_colors);
         }
         sheet.open(open);
         let ids = self.book.child("sheets").iter().flat_map(|s| s.all("sheet")).filter_map(|s| s.attr_as("sheetId")).max();
@@ -603,7 +642,7 @@ fn saved_by(pkg: &mut Package) -> Result<Option<(String, String, String)>, Strin
 
 type Cells = BTreeMap<Pos, Cell>;
 
-fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) -> Result<([f32; COLS], Cells, Layout, Node), String> {
+fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses, page: &mut Page) -> Result<(Cells, Node), String> {
     let xml = pkg.text(path)?.ok_or(tr!("A sheet is missing from the file."))?;
     let mut outside = 0;
     // Лист Excel бывает в миллион строк, поэтому лишнее отбрасывается ещё при разборе.
@@ -620,10 +659,9 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
     })?;
     drop(xml);
     lost.add(OUTSIDE.0, OUTSIDE.1, outside);
-    let mut layout = layout::read(&root);
-    let mut cells = read_cells(&root, cx, &mut layout);
+    page.layout = layout::read(&root);
+    let mut cells = read_cells(&root, cx, page);
     read_rules(&root, &cx.styles, &mut cells, lost);
-    let mut widths = [WIDTH; COLS];
 
     let mut hidden = 0;
     for c in root.child("cols").iter().flat_map(|c| c.all("col")) {
@@ -634,7 +672,7 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
         }
         let Some(width) = c.attr_as::<f32>("width").filter(|w| w.is_finite()) else { continue };
         for col in min.max(1)..=max.min(COLS) {
-            widths[col - 1] = (width * DIGIT).round().clamp(MIN_COL, 255.0 * DIGIT);
+            page.widths[col - 1] = (width * DIGIT).round().clamp(MIN_COL, 255.0 * DIGIT);
         }
     }
     lost.add("hidden row or column is now visible.", "hidden rows or columns are now visible.", hidden);
@@ -649,14 +687,14 @@ fn read_sheet(pkg: &mut Package, path: &str, cx: &Context, lost: &mut Losses) ->
         };
         lost.add("comment was left out.", "comments were left out.", n);
     }
-    Ok((widths, cells, layout, root))
+    Ok((cells, root))
 }
 
 fn is_on(n: &Node, attr: &str) -> bool {
     matches!(n.attr(attr), Some("1" | "true"))
 }
 
-fn read_cells(root: &Node, cx: &Context, layout: &mut Layout) -> Cells {
+fn read_cells(root: &Node, cx: &Context, page: &mut Page) -> Cells {
     let mut cells = BTreeMap::new();
     // Общая формула записана целиком только в первой ячейке, остальные ссылаются на неё номером.
     let mut shared: HashMap<&str, (Pos, String)> = HashMap::new();
@@ -665,7 +703,7 @@ fn read_cells(root: &Node, cx: &Context, layout: &mut Layout) -> Cells {
         // Номера строк и ячеек необязательны: без них содержимое идёт подряд.
         row = r.attr_as::<usize>("r").unwrap_or(row + 1);
         if (1..=ROWS).contains(&row) {
-            layout::read_row(layout, row - 1, r);
+            layout::read_row(&mut page.layout, row - 1, r);
         }
         let mut col = 0;
         for c in r.all("c") {
@@ -707,7 +745,11 @@ fn read_cells(root: &Node, cx: &Context, layout: &mut Layout) -> Cells {
                     (None, false) => Some(whole_columns(src.trim_start_matches('='))),
                 }
             });
-            let (style, kind) = cx.styles.cell(c);
+            let id = c.attr_as::<usize>("s");
+            if let Some(old) = id.and_then(|i| cx.styles.old_colors.get(&i)) {
+                page.old_colors.insert(p, old.clone());
+            }
+            let (style, kind) = id.and_then(|i| cx.styles.cells.get(i)).copied().unwrap_or_default();
             if formula.is_some() || saved != Saved::Nothing || style != Style::default() {
                 cells.insert(p, Cell { style, kind, formula, saved });
             }

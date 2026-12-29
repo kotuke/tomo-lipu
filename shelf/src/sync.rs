@@ -97,6 +97,7 @@ impl<B: Body> Library<B> {
         const NEVER: f64 = f64::INFINITY;
         let current = i == self.current;
         let d = &mut self.docs[i];
+        if d.held() { return NEVER; }
         let Some(l) = &mut d.link else { return NEVER };
         if !l.account.is_empty() && self.drive.as_ref().is_none_or(|drive| !drive.account.eq_ignore_ascii_case(&l.account)) {
             l.trouble = Some(Trouble::SignIn);
@@ -104,10 +105,6 @@ impl<B: Body> Library<B> {
         }
         if l.busy || l.held.is_some() || l.trouble == Some(Trouble::SignIn) {
             return NEVER;
-        }
-        // Документ правит помощник: в Google уйдёт только готовое.
-        if self.held.as_ref() == Some(&d.id) {
-            return t + 1.0;
         }
         let quiet = (l.last_edit + IDLE).min(l.first_edit.unwrap_or(l.last_edit) + LONGEST);
         let catalog = self.drive.as_ref().filter(|drive| drive.catalog);
@@ -307,7 +304,7 @@ impl<B: Body> Library<B> {
             Event::Pushed { doc, after, shape, done } => {
                 let Some(i) = self.position(&doc) else { return };
                 if let Some(shape) = shape.filter(|_| done.is_ok()) {
-                    self.docs[i].body.synced(&shape);
+                    self.docs[i].synced(&shape);
                 }
                 let seen = self.docs[i].seen;
                 let Some(l) = &mut self.docs[i].link else { return };
@@ -371,7 +368,7 @@ impl<B: Body> Library<B> {
         d.title.clone_from(&l.name);
         let (id, file) = (d.id.clone(), l.file.clone());
         // Те, где есть неотправленные правки, сначала отправят их и придут сюда сами.
-        let twin = |d: &Doc<B>| d.id != id && d.link.as_ref().is_some_and(|l| l.file == file && !l.busy && l.clean == Some(d.seen));
+        let twin = |d: &Doc<B>| d.id != id && !d.held() && d.link.as_ref().is_some_and(|l| l.file == file && !l.busy && l.clean == Some(d.seen));
         let gone: Vec<String> = self.docs.iter().filter(|d| twin(d)).map(|d| d.id.clone()).collect();
         for id in gone {
             self.discard(&id, now);
@@ -406,8 +403,9 @@ impl<B: Body> Library<B> {
     fn take_in(&mut self, i: usize, state: Cl<B>, side: Option<Side>, t: f64, now: i64) {
         let current = i == self.current;
         let d = &mut self.docs[i];
+        let held = d.held();
         let Some(l) = &mut d.link else { return };
-        if Cl::<B>::is_busy(&d.body) {
+        if held || Cl::<B>::is_busy(&d.body) {
             // `base` прежний, поэтому следующий взгляд вернёт то же самое.
             l.pulled = None;
             l.next = t + 1.0;
@@ -465,7 +463,7 @@ impl<B: Body> Library<B> {
     }
 
     fn create(&mut self, g: &mut Google<Cl<B>>, id: &str) {
-        let Some(d) = self.docs.iter().find(|d| d.id == id && d.link.is_none() && d.file.is_none() && d.upload.is_none()) else { return };
+        let Some(d) = self.docs.iter().find(|d| d.id == id && !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none()) else { return };
         if !self.creating.iter().any(|c| c == id) {
             self.creating.push(id.to_owned());
             g.send::<B>(Job::Create { doc: id.to_owned(), title: d.title.clone(), kind: d.body.kind() });
@@ -705,7 +703,7 @@ impl<B: Body> Library<B> {
     pub(crate) fn is_unsent(&self) -> bool {
         self.is_file_unsent() || (0..self.docs.len()).any(|i| {
             let l = self.docs[i].link.as_ref();
-            self.is_ahead(i) && !self.google_read_only(i) && l.is_some_and(|l| l.trouble.is_none() && l.fails == 0 && l.held.is_none())
+            !self.docs[i].held() && self.is_ahead(i) && !self.google_read_only(i) && l.is_some_and(|l| l.trouble.is_none() && l.fails == 0 && l.held.is_none())
         })
     }
 
@@ -728,6 +726,9 @@ impl<B: Body> Library<B> {
     pub(crate) fn status(&self) -> Option<Status> {
         let calm = |text: String| Some(Status { text, bad: false, more: false });
         let act = |text: &str, bad: bool| Some(Status { text: text.into(), bad, more: true });
+        if self.doc().needs_review() {
+            return act(tr!("Review unfinished changes"), true);
+        }
         if self.google.as_ref().is_some_and(Google::is_signing) {
             return act(tr!("Finish in your browser. Cancel"), false);
         }
@@ -752,6 +753,9 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn status_press(&mut self) {
+        if self.doc().needs_review() {
+            return self.doc_mut().show_review(true);
+        }
         if let Some(g) = self.google.as_mut().filter(|g| g.is_signing()) {
             return g.cancel_sign_in();
         }
@@ -935,6 +939,31 @@ pub(crate) mod tests {
         assert_eq!(server(|s| s.pushes["both"]), 1, "чужую правку назад не отправляем");
         // Со своим названием ничего не случилось: переименование ушло бы запросом к Drive.
         assert!(says(&lib, "Saved"));
+    }
+
+    #[test]
+    fn google_waits_for_an_explicit_choice_after_a_crash() {
+        let dir = Temp::new("sync-interrupted");
+        let mut lib = linked(&dir, "interrupted", "one");
+        lib.hold_back(Some(lib.doc().id.clone()));
+        lib.doc_mut().0.push_str(" partial");
+        lib.save_now(9);
+        drop(lib);
+        let mut lib = dir.open();
+        connect(&mut lib);
+        let id = lib.current;
+        lib.current = lib.position("other").unwrap();
+        for t in 1..30 {
+            pass(&mut lib, f64::from(t));
+        }
+        assert!(!lib.is_unsent());
+        assert_eq!(text("interrupted"), "one");
+        lib.current = id;
+        assert!(lib.doc().reviewing());
+        lib.decide(true);
+        let mut t = 30.0;
+        run(&mut lib, &mut t, |l| !l.is_ahead(id));
+        assert_eq!(text("interrupted"), "one partial");
     }
 
     #[test]

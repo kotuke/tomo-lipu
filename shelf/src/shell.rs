@@ -685,11 +685,10 @@ pub trait Shell: Sized + 'static {
         changed
     }
 
-    /// Пока выполняется составная правка, обычное закрытие и перезапуск одинаково опасны:
-    /// при следующем запуске полка отправила бы незаконченный документ как готовый.
+    /// При обычном выходе даём помощнику закончить, чтобы не пришлось выбирать версию.
     fn editing_on_exit(&mut self, tx: &mut Tx) -> bool {
         let lib = self.library_mut();
-        if lib.held.is_none() {
+        if !lib.editing() {
             return false;
         }
         if let Some(u) = &mut lib.updates {

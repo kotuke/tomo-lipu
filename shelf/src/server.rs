@@ -33,6 +33,7 @@ const WANTED: &str = r#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="D
 pub(crate) enum Refusal {
     Offline,
     SignIn,
+    Denied,
     Missing,
     /// Файл успели изменить.
     Changed,
@@ -44,7 +45,8 @@ impl Refusal {
     pub fn text(&self) -> String {
         match self {
             Self::Offline => tr!("Can’t reach the server. Check the address and the internet connection.").into(),
-            Self::SignIn => tr!("The server didn’t accept the name or password.").into(),
+            Self::SignIn => tr!("Sign in again in Settings.").into(),
+            Self::Denied => tr!("Access denied. Ask the owner for permission.").into(),
             Self::Missing => tr!("There is nothing at this address.").into(),
             Self::Changed => tr!("The file has changed on the server.").into(),
             Self::Busy => tr!("The server is busy. Try again in a minute.").into(),
@@ -184,6 +186,7 @@ impl Server {
         }
         Err(match status {
             401 => Refusal::SignIn,
+            403 => Refusal::Denied,
             404 | 410 => Refusal::Missing,
             412 => Refusal::Changed,
             429 | 500 | 502..=504 => Refusal::Busy,
@@ -191,7 +194,6 @@ impl Server {
                 let said = answer.body_mut().with_config().limit(1 << 16).read_to_string().unwrap_or_default();
                 let said = rune_json::parse_owned(&said).ok().and_then(|v| Some(v.get("error")?.as_str()?.to_owned()));
                 Refusal::Said(said.unwrap_or_else(|| match status {
-                    403 => tr!("The server doesn’t allow this.").into(),
                     409 => tr!("The folder is no longer on the server.").into(),
                     413 => tr!("The file is too large for the server.").into(),
                     423 => tr!("The file is locked by another app.").into(),
@@ -216,6 +218,7 @@ impl Server {
             }
         }
         Err(match first {
+            Err(Refusal::SignIn) => tr!("The server didn’t accept the name or password.").into(),
             Err(Refusal::Said(_)) => tr!("This address isn’t a WebDAV server.").into(),
             Err(e) => e.text(),
             Ok(_) => String::new(),

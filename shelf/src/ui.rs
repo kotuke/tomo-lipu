@@ -147,6 +147,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(settings_dialog(s))
         .children(delete_dialog(s))
         .children(clash_dialog(s))
+        .children(review_dialog(s))
         .children(google_dialog(s))
         .children(server_dialog(s))
         .children(folder_dialog(s, cx.window_size().1))
@@ -1054,6 +1055,43 @@ fn delete_dialog<S: Shell>(s: &S) -> Option<El> {
                 s.library_mut().confirm_delete = None;
             }),
             dialog_button::<S>("confirm-delete", "Move to Trash", red(), white(), S::delete_doc),
+        ],
+    ))
+}
+
+/// Закрытие вопроса ничего не решает: можно сначала прочитать правки,
+/// а потом вернуться к выбору через строку состояния.
+fn review_dialog<S: Shell>(s: &S) -> Option<El> {
+    let d = s.library().doc();
+    if !d.reviewing() { return None; }
+    let line = |t: String| text(t).font(font(13.0, 400.0)).color(muted()).w_full().wrap_anywhere();
+    let detail = if d.file.is_some() || d.link.is_some() || d.upload.is_some() {
+        tr!("Sync is paused. Accept to resume with these changes. Restoring the previous version also undoes your edits since the reply began.")
+    } else {
+        tr!("Restoring the previous version also undoes your edits since the reply began.")
+    };
+    let body = col().w_full().gap(8.0).max_h(210.0).scroll(rune::ScrollSpec::default())
+        .child(line(tr!("“{}” has unfinished changes. They’re only on this computer.", d.title)))
+        .child(line(detail.into()))
+        .child(line(tr!("To decide later, choose Review unfinished changes at the bottom of the sidebar.").into()));
+    Some(modal(
+        "review", 430.0, tr!("The assistant didn’t finish").into(),
+        |s: &mut S| s.library_mut().doc_mut().show_review(false), vec![body],
+        vec![
+            dialog_button::<S>("review-later", "Later", Color::srgb(0xEDEDF0), ink(), |s, _| {
+                s.library_mut().doc_mut().show_review(false);
+            }),
+            dialog_button::<S>("review-restore", "Restore Previous", Color::srgb(0xEDEDF0), ink(), |s, tx| {
+                s.settle(tx);
+                s.library_mut().decide(false);
+                s.enter(tx);
+                tx.request_poll();
+            }),
+            dialog_button::<S>("review-accept", "Accept Changes", S::theme().accent, white(), |s, tx| {
+                s.settle(tx);
+                s.library_mut().decide(true);
+                tx.request_poll();
+            }),
         ],
     ))
 }
