@@ -131,7 +131,8 @@ fn receive(mut stream: TcpStream, state: &str, app: &str, who: &str) -> Option<R
     let head = String::from_utf8_lossy(&head);
     let answer = parse(head.lines().next().unwrap_or_default(), state, who);
     let (status, title, text) = match &answer {
-        Some(Ok(_)) => ("200 OK", tr!("You’re connected").to_owned(), tr!("You can close this page and return to {}.", app)),
+        // Ещё не проверены разрешения и аккаунт. Только приложение знает итог входа.
+        Some(Ok(_)) => ("200 OK", tr!("Response received").to_owned(), tr!("Return to {} to check the connection.", app)),
         Some(Err(why)) => ("200 OK", tr!("{} wasn’t connected", who), format!("{why} {}", tr!("Return to {} to try again.", app))),
         None => ("404 Not Found", tr!("Nothing here").to_owned(), String::new()),
     };

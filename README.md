@@ -248,6 +248,16 @@ the gear in the sidebar or Cmd+,.
 
 ## Google
 
+Choose **Connect Google Drive™** in the sidebar or use the File menu.
+The browser confirms receipt of a response, not a successful connection.
+Return to the app to check the result, including any missing permissions.
+See [Google API response fields](docs/google-fields.md) for what each editor reads.
+
+Google Drive is a trademark of Google LLC. The [product logo](https://www.gstatic.com/images/branding/productlogos/drive_2026/v2/web-64dp/logo_drive_2026_color_2x_web_64dp.png)
+in `shelf/assets/google-drive.png` is used unchanged under the
+[Google Drive brand guidelines](https://developers.google.com/workspace/drive/api/guides/branding).
+The former `shelf::icons::GOOGLE` and `FILE_GOOGLE` SVGs are no longer provided.
+
 Nimi edits Google Docs and Leko edits Google Sheets. Choose File → **Open from Google
 Drive…**, sign in and pick your files. The apps get access only to the files you pick
 and the ones they create ([`drive.file`](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)).

@@ -640,9 +640,16 @@ fn tabs<'a>(v: &'a Json, key: &str, out: &mut Vec<&'a Json>) {
 }
 
 fn fetch(api: &Api, file: &str) -> Result<Json, ApiError> {
+    // В content нужны и незнакомые элементы: метки сохраняют их длину в UTF-16.
+    // lists — словарь по произвольным идентификаторам, а не массив List.
+    const TAB: &str = "tabProperties(tabId,title),documentTab(body.content,lists,\
+                       namedStyles.styles(namedStyleType,textStyle(weightedFontFamily.fontFamily,fontSize.magnitude)))";
+    // В интерфейсе Docs три уровня. Рекурсивной маски нет: оставляем последнюю
+    // ветку childTabs целиком, чтобы не потерять более глубокие вкладки из API.
+    let mask = format!("title,revisionId,tabs({TAB},childTabs({TAB},childTabs({TAB},childTabs)))");
     // Индексы для правок верны только в виде с предложениями внутри текста.
-    let query = "includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE&fields=title,revisionId,tabs";
-    api.get(&format!("{}/v1/documents/{}?{query}", api.hosts.docs, escape(file)))
+    let query = "includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE";
+    api.get(&format!("{}/v1/documents/{}?{query}&fields={}", api.hosts.docs, escape(file), escape(&mask)))
 }
 
 // --- Слияние ------------------------------------------------------------------------------------
@@ -1412,6 +1419,47 @@ mod tests {
 
     fn seen(google: &fake_google::Server) -> String {
         google.lock(|g| g.docs["brief"].text())
+    }
+
+    #[test]
+    fn narrow_tab_fields_keep_deep_children_and_their_suggestions() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::fill_with_samples);
+        let mut children = Vec::<Json>::new();
+        for level in (1..=4).rev() {
+            children = vec![json!({
+                "tabProperties": { "tabId": format!("t.{level}"), "title": format!("Level {level}") },
+                "documentTab": {
+                    "namedStyles": { "styles": [{ "namedStyleType": "NORMAL_TEXT", "textStyle": {
+                        "weightedFontFamily": { "fontFamily": "Georgia" }, "fontSize": { "magnitude": 13 }
+                    }}] },
+                    "body": { "content": [{ "paragraph": { "elements": [
+                        { "textRun": { "content": format!("Text {level} ") } },
+                        { "textRun": { "content": "old\n", "suggestedDeletionIds": ["change"] } }
+                    ] } }] }
+                },
+                "childTabs": children,
+            })];
+        }
+        change(&google, |f| f.child_tabs = children);
+        let api = Api::local(google.port);
+        let opened = Paper::open(&api, "brief").unwrap();
+        let tab = "tabProperties(tabId,title),documentTab(body.content,lists,\
+                   namedStyles.styles(namedStyleType,textStyle(weightedFontFamily.fontFamily,fontSize.magnitude)))";
+        assert_eq!(
+            google.lock(|g| g.read_fields["documents.get"].clone()),
+            format!("title,revisionId,tabs({tab},childTabs({tab},childTabs({tab},childTabs)))")
+        );
+        assert_eq!(opened.tabs.len(), 5);
+        for (level, child) in opened.tabs.iter().enumerate().skip(1) {
+            assert_eq!(child.id, format!("t.{level}"));
+            assert_eq!(child.title, format!("Level {level}"));
+            assert_eq!(child.state.body().edit.text, format!("Text {level} Suggestion: old"));
+            let style = child.state.styles.of(Block::Paragraph);
+            assert_eq!((style.font.as_str(), style.size), ("Georgia", 26));
+        }
+        let pulled = Paper::pull(&api, "brief", "t.4", &opened.tabs[0].state).unwrap();
+        assert_eq!(pulled.state.as_ref(), Some(&opened.tabs[4].state));
     }
 
     #[test]

@@ -242,7 +242,7 @@ pub trait Shell: Sized + 'static {
             menu = menu.separator();
             menu = if d.link.is_some() {
                 menu.item(PopupItem::new("browse", tr!("Open in {}", name)))
-                    .item(PopupItem::new("unlink", tr!("Disconnect from Google")))
+                    .item(PopupItem::new("unlink", tr!("Disconnect from Google Drive")))
             } else {
                 menu.item(PopupItem::new("upload", tr!("Save to {}", name)))
             };
@@ -569,11 +569,11 @@ pub trait Shell: Sized + 'static {
             let (title, line) = match l.spot() {
                 Spot::Icloud => (
                     tr!("Already in iCloud"),
-                    tr!("Changes are saved there on their own. To put a copy in Google, choose Disconnect from iCloud first."),
+                    tr!("Changes are saved there on their own. To put a copy in Google Drive, choose Disconnect from iCloud first."),
                 ),
                 Spot::Server => (
                     tr!("Already on the server"),
-                    tr!("Changes are saved there on their own. To put a copy in Google, choose Disconnect from the Server first."),
+                    tr!("Changes are saved there on their own. To put a copy in Google Drive, choose Disconnect from the Server first."),
                 ),
             };
             lib.notice = Some(failure(title, line));
@@ -582,7 +582,7 @@ pub trait Shell: Sized + 'static {
         let Some(d) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
         let Some(name) = d.product().map(t) else {
             let line = tr!("Only documents and sheets can be kept there.");
-            lib.notice = Some(failure(tr!("Can’t save to Google"), line));
+            lib.notice = Some(failure(tr!("Can’t save to Google Drive"), line));
             return;
         };
         if d.link.is_some() {
@@ -604,7 +604,7 @@ pub trait Shell: Sized + 'static {
         let link = lib.position(id).and_then(|i| lib.docs[i].link.as_ref());
         let Some(l) = link else {
             let line = tr!("Choose Save to {} first.", lib.doc().product().map_or(product::<Self>(), t));
-            lib.notice = Some(failure(&tr!("This {} isn’t in Google", Self::NOUN.to_lowercase()), &line));
+            lib.notice = Some(failure(&tr!("This {} isn’t in Google Drive", Self::NOUN.to_lowercase()), &line));
             return;
         };
         let url = l.base.address(&l.file, &l.tab);
@@ -648,7 +648,7 @@ pub trait Shell: Sized + 'static {
         if lib.doc().link.is_some() {
             items.push(("Open in Browser", Self::open_in_browser));
         } else if lib.has_google() && lib.doc().file.is_none() && lib.doc().upload.is_none() && lib.doc().product().is_some() {
-            items.push(("Save to Google", Self::save_to_google));
+            items.push(("Save to Google Drive", Self::save_to_google));
         }
         items
     }
@@ -979,7 +979,7 @@ fn menu<S: Shell>() -> Vec<MenuItem<S>> {
     if !product::<S>().is_empty() {
         items.extend([
             file("Open from Google Drive…", "open-google", S::pick_google).key_equivalent(key("mod+shift+o")),
-            file("Save to Google", "save-google", S::save_to_google),
+            file("Save to Google Drive", "save-google", S::save_to_google),
             file("Open in Browser", "browse", S::open_in_browser),
             file("Sign Out of Google", "sign-out", S::sign_out),
         ]);

@@ -98,15 +98,10 @@ impl Tab {
         self.cells.entry((row, col)).or_default().value = Some(value);
     }
 
-    fn head(&self) -> Value {
+    fn grid_properties(&self) -> Value {
         json!({
-            "sheetId": self.id,
-            "title": self.title.clone(),
-            "sheetType": "GRID",
-            "gridProperties": {
-                "rowCount": self.rows as i64, "columnCount": self.cols as i64,
-                "frozenRowCount": self.frozen.0 as i64, "frozenColumnCount": self.frozen.1 as i64,
-            },
+            "rowCount": self.rows as i64, "columnCount": self.cols as i64,
+            "frozenRowCount": self.frozen.0 as i64, "frozenColumnCount": self.frozen.1 as i64,
         })
     }
 }
@@ -152,8 +147,15 @@ impl Book {
     }
 
     pub fn outline(&self) -> Value {
-        let sheets: Vec<Value> = self.tabs.iter().map(|t| json!({ "properties": t.head(), "charts": t.charts.clone() })).collect();
-        json!({ "properties": { "title": self.title.clone() }, "sheets": sheets })
+        // Названия листов есть только в outline, название книги — только в read.
+        let sheets: Vec<Value> = self.tabs.iter().map(|t| json!({
+            "properties": {
+                "sheetId": t.id, "title": t.title.clone(), "sheetType": "GRID",
+                "gridProperties": { "rowCount": t.rows as i64, "columnCount": t.cols as i64 },
+            },
+            "charts": t.charts.clone(),
+        })).collect();
+        json!({ "sheets": sheets })
     }
 
     pub fn read(&mut self, body: &Value) -> Result<Value, Refusal> {
@@ -206,7 +208,7 @@ impl Book {
         for t in &self.tabs {
             let Some(data) = grids.remove(&t.id) else { continue };
             sheets.push(json!({
-                "properties": t.head(),
+                "properties": { "sheetId": t.id, "gridProperties": t.grid_properties() },
                 "merges": t.merges.iter().map(|m| m.json(t.id)).collect::<Vec<_>>(),
                 "data": data,
             }));

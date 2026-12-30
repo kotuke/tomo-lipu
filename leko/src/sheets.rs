@@ -416,7 +416,7 @@ fn book_url(api: &Api, file: &str) -> String {
 /// Читает листы вместе с ячейками. Просим только то, что есть: за краем листа Google отвечает ошибкой.
 fn fetch(api: &Api, file: &str, sheets: &[(i64, usize, usize)]) -> Result<Json, ApiError> {
     let mask = format!(
-        "properties.title,sheets(properties(sheetId,title,\
+        "properties.title,sheets(properties(sheetId,\
          gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount)),merges,\
          data(startRow,startColumn,rowData.values({CELL_MASK}),columnMetadata.pixelSize,\
          rowMetadata(pixelSize,hiddenByUser)))"
@@ -438,13 +438,19 @@ fn fetch(api: &Api, file: &str, sheets: &[(i64, usize, usize)]) -> Result<Json, 
 
 fn filtered(api: &Api, file: &str, filters: Vec<Json>, mask: &str) -> Result<Json, ApiError> {
     let url = format!("{}:getByDataFilter?fields={}", book_url(api, file), escape(mask));
-    api.post(&url, &json!({ "dataFilters": filters, "includeGridData": true }))
+    // При наличии fields Google берёт состав сетки из маски, а не из includeGridData.
+    api.post(&url, &json!({ "dataFilters": filters }))
 }
 
 /// Свойства листов без ячеек.
 fn outline(api: &Api, file: &str) -> Result<Json, ApiError> {
-    let mask = "properties.title,sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)),\
-                charts(chartId,spec,position))";
+    // Названия листов нужны здесь для ссылок диаграмм, название книги — только в fetch.
+    // Размеры нужны дважды: сначала для фильтров, затем вместе с прочитанными ячейками.
+    let mask = "sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)),\
+                charts(chartId,position.overlayPosition,spec(title,altText,\
+                basicChart(chartType,legendPosition,stackedType,headerCount,domains.domain.sourceRange.sources,\
+                series(series.sourceRange.sources,colorStyle)),\
+                pieChart(legendPosition,pieHole,domain.sourceRange.sources,series.sourceRange.sources))))";
     api.get(&format!("{}?fields={}", book_url(api, file), escape(mask)))
 }
 
@@ -1374,6 +1380,17 @@ impl Cloud<Book> for Grids {
     }
 }
 
+fn read_chart(chart: &Json, sheets: &[&Json]) -> Option<Chart> {
+    // Для неизвестной диаграммы без подписей в spec может не остаться ни одного
+    // запрошенного поля. Даже если Google опустит сам spec, сохраняем рамку.
+    if chart.get("spec").is_none() {
+        let mut fields = chart.as_object()?.to_vec();
+        fields.push(("spec".into(), json!({})));
+        return other::google(&Json::Object(fields), sheets);
+    }
+    other::google(chart, sheets)
+}
+
 /// Название файла, его листы и то, чего здесь не видно.
 fn read_all(api: &Api, file: &str) -> Result<(String, Grids, Vec<String>), ApiError> {
     let book = outline(api, file)?;
@@ -1388,7 +1405,7 @@ fn read_all(api: &Api, file: &str) -> Result<(String, Grids, Vec<String>), ApiEr
     let leaf = |s: &&Json| {
         let id = sheet_id(s);
         let mut grid = read_grid(find(&full, id)?);
-        grid.charts = list(s, "charts").filter_map(|c| other::google(c, &sheets)).map(|c| c.save()).collect();
+        grid.charts = list(s, "charts").filter_map(|c| read_chart(c, &sheets)).map(|c| c.save()).collect();
         Some(Leaf { id, title: string(s, &["properties", "title"]), grid })
     };
     let mut seen = Vec::new();
@@ -1476,6 +1493,42 @@ mod tests {
         let grid = Grid::load(&old).unwrap();
         assert!(grid.look.is_none() && grid.charts.is_empty());
         assert!(grid == Grid::load(&grid.save()).unwrap());
+    }
+
+    #[test]
+    fn each_title_is_requested_once_and_charts_survive_an_omitted_spec() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            g.fill_with_samples();
+            let sheet = &mut g.sheets.get_mut("budget").unwrap().tabs[0];
+            sheet.charts.push(json!({
+                "chartId": 9,
+                "position": { "overlayPosition": { "anchorCell": { "rowIndex": 3, "columnIndex": 2 } } }
+            }));
+        });
+        let opened = Grids::open(&Api::local(google.port), "budget").unwrap();
+        let masks = google.lock(|g| g.read_fields.clone());
+        assert_eq!(
+            masks["spreadsheets.get"],
+            "sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)),\
+             charts(chartId,position.overlayPosition,spec(title,altText,\
+             basicChart(chartType,legendPosition,stackedType,headerCount,domains.domain.sourceRange.sources,\
+             series(series.sourceRange.sources,colorStyle)),\
+             pieChart(legendPosition,pieHole,domain.sourceRange.sources,series.sourceRange.sources))))"
+        );
+        assert_eq!(
+            masks["spreadsheets.getByDataFilter"],
+            format!("properties.title,sheets(properties(sheetId,gridProperties(rowCount,columnCount,frozenRowCount,\
+                     frozenColumnCount)),merges,data(startRow,startColumn,rowData.values({CELL_MASK}),\
+                     columnMetadata.pixelSize,rowMetadata(pixelSize,hiddenByUser)))")
+        );
+        assert_eq!(opened.title, "Studio budget");
+        let book = opened.tabs[0].state.body();
+        assert_eq!(book.sheet.pages()[0].name, "Sheet1");
+        let chart = &book.sheet.charts()[0];
+        assert_eq!(chart.key, "google:9");
+        assert_eq!(chart.place.from.at, p("C4"));
+        assert!(chart.spec().other.is_some());
     }
 
     #[test]

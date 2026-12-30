@@ -399,7 +399,7 @@ fn the_browser_opens_only_after_an_explanation() {
     ui.settle();
     ui.click_key("doc-reading-notes");
     ui.click_key("menu-more");
-    ui.click_key("item-Save to Google");
+    ui.click_key("item-Save to Google Drive");
     ui.wait("google-dialog");
     ui.click_key("open-google");
     browse(&mut ui);

@@ -573,7 +573,7 @@ fn google_documents_and_sheets_share_one_window() {
     ui.click("doc-note");
     send(&mut ui);
     let said = ui.0.state.library.notice.take().unwrap();
-    assert_eq!(said.title, "Can’t save to Google");
+    assert_eq!(said.title, "Can’t save to Google Drive");
 
     // Пока документ правит помощник, в Google ничего не уходит.
     ui.click("doc-text");
