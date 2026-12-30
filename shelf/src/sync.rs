@@ -483,7 +483,7 @@ impl<B: Body> Library<B> {
             Err(ApiError::SignIn) => {
                 self.asking = Some(Wish::Upload(doc.to_owned()));
             }
-            Err(e) => self.notice = notice(tr!("Can’t save to Google"), explain::<B, Cl<B>>(&e)),
+            Err(e) => self.notice = notice(tr!("Can’t save to Google Drive"), explain::<B, Cl<B>>(&e)),
         }
     }
 
@@ -609,7 +609,7 @@ impl<B: Body> Library<B> {
 
     pub(crate) fn drive_trouble(&mut self) {
         if let Some(e) = self.drive.as_ref().and_then(|d| d.trouble.as_ref()) {
-            self.notice = notice(tr!("Can’t list the files in Google"), explain::<B, Cl<B>>(e));
+            self.notice = notice(tr!("Can’t list the files in Google Drive"), explain::<B, Cl<B>>(e));
             self.refresh_drive();
         }
     }
@@ -765,7 +765,7 @@ impl<B: Body> Library<B> {
         }
         let d = self.doc();
         if self.creating.contains(&d.id) {
-            return calm(tr!("Saving to Google…").into());
+            return calm(tr!("Saving to Google Drive…").into());
         }
         let Some(l) = &d.link else { return self.file_status() };
         let ahead = self.is_ahead(self.current);
@@ -774,11 +774,11 @@ impl<B: Body> Library<B> {
             Some(Trouble::SignIn) => act(tr!("Sign in to Google again"), true),
             Some(Trouble::Offline) if ahead => act(tr!("Offline. Changes are kept here"), false),
             Some(Trouble::Offline) => act(tr!("Offline"), false),
-            Some(Trouble::Missing) => act(tr!("Not found in Google"), true),
+            Some(Trouble::Missing) => act(tr!("Not found in Google Drive"), true),
             Some(Trouble::Denied(_)) => act(tr!("Google denied access"), true),
             Some(Trouble::Refused(_)) => act(tr!("Changes weren’t accepted"), true),
-            None if self.google_read_only(self.current) => calm(tr!("Google: read only").into()),
-            None if ahead => calm(tr!("Saving to Google…").into()),
+            None if self.google_read_only(self.current) => calm(tr!("Google Drive: read only").into()),
+            None if ahead => calm(tr!("Saving to Google Drive…").into()),
             None => calm(tr!("Saved in {}", d.product().unwrap_or(Cl::<B>::PRODUCT))),
         }
     }
@@ -800,7 +800,7 @@ impl<B: Body> Library<B> {
         let said = |e: ApiError| explain::<B, Cl<B>>(&e);
         let (title, line) = match l.trouble.clone() {
             Some(Trouble::SignIn) => return self.wish(Wish::SignIn),
-            Some(Trouble::Missing) if catalog => (tr!("Not found in Google"), said(ApiError::Missing)),
+            Some(Trouble::Missing) if catalog => (tr!("Not found in Google Drive"), said(ApiError::Missing)),
             Some(Trouble::Missing) => {
                 let file = l.file.clone();
                 return self.wish(Wish::Again(file));
@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
                 }
             });
             lib.refresh_drive();
-            run(&mut lib, &mut t, |l| says(l, "Google: read only"));
+            run(&mut lib, &mut t, |l| says(l, "Google Drive: read only"));
             assert!(lib.doc().link.is_some(), "одна потеря доступа не разрывает связь");
             lib.doc_mut().0.push_str(" local");
             lib.save_now(2);
@@ -1445,7 +1445,7 @@ pub(crate) mod tests {
         // Без новой правки сохранённая до этого версия по-прежнему ждёт отправки.
         let mut lib = dir.open();
         assert!(lib.doc().link.is_some() && lib.doc().from_catalog);
-        assert!(says(&lib, "Google: read only") && !lib.is_unsent());
+        assert!(says(&lib, "Google Drive: read only") && !lib.is_unsent());
         lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 3.0, 3, &mut |_| Ok(()));
         lib.on_event(&mut g, listed(), 4.0, 4, &mut |_| Ok(()));
         lib.google = Some(g);

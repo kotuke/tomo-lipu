@@ -79,6 +79,8 @@ pub struct Google {
     pub fail: Option<Refusal>,
     /// Сколько запросов каждого вида пришло.
     pub calls: BTreeMap<String, usize>,
+    /// Последняя маска ответа, полученная по HTTP для каждого метода чтения редакторов.
+    pub read_fields: BTreeMap<&'static str, String>,
     /// Файлы, к которым у приложения есть доступ. `None`: ко всем, когда проверяют не это.
     pub picked: Option<BTreeSet<String>>,
     /// Что человек выберет в окне Google в следующий раз.
@@ -281,13 +283,19 @@ impl Google {
                 self.allow(&id);
                 Ok(json!({ "spreadsheetId": id }))
             }
-            ("GET", ["v4", "spreadsheets", id]) => Ok(self.sheets.get(*id).ok_or_else(missing)?.outline()),
+            ("GET", ["v4", "spreadsheets", id]) => {
+                self.read_fields.insert("spreadsheets.get", parse_query(query).remove("fields").unwrap_or_default());
+                Ok(self.sheets.get(*id).ok_or_else(missing)?.outline())
+            }
             ("POST", ["v4", "spreadsheets", call]) => {
                 let (id, verb) = call.split_once(':').ok_or_else(missing)?;
                 self.count(verb);
                 let book = self.sheets.get_mut(id).ok_or_else(missing)?;
                 match verb {
-                    "getByDataFilter" => book.read(body),
+                    "getByDataFilter" => {
+                        self.read_fields.insert("spreadsheets.getByDataFilter", parse_query(query).remove("fields").unwrap_or_default());
+                        book.read(body)
+                    }
                     "batchUpdate" => book.update(body),
                     _ => Err(missing()),
                 }
@@ -301,6 +309,7 @@ impl Google {
             ("GET", ["v1", "documents", id]) => {
                 self.count("get");
                 let q = parse_query(query);
+                self.read_fields.insert("documents.get", q.get("fields").cloned().unwrap_or_default());
                 if q.get("includeTabsContent").map(String::as_str) != Some("true")
                     || q.get("suggestionsViewMode").map(String::as_str) != Some("SUGGESTIONS_INLINE")
                 {

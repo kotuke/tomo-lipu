@@ -258,42 +258,48 @@ mod tests {
         };
         google.lock(|g| g.picks = vec!["brief".into(), "budget".into()]);
         // Вместо браузера: идём по адресу и по перенаправлению назад в приложение.
-        let browse = |url: String| {
-            std::thread::spawn(move || {
-                let get = |url: &str| agent().get(url).call().unwrap();
-                let back = get(&url).headers()["location"].to_str().unwrap().to_owned();
-                let favicon = back.split('?').next().unwrap().to_owned() + "favicon.ico";
-                assert_eq!(get(&favicon).status(), 404);
-                assert!(get(&back).body_mut().read_to_string().unwrap().contains("return to Test"));
-            });
-        };
         let stop = Arc::new(AtomicBool::new(false));
-        let sign_in = |ask: &Ask, stop: &Stop, browse: fn(String)| {
-            super::sign_in(ask, stop, browse).map(|result| result.and_then(|grant| {
+        let sign_in = |ask: &Ask| {
+            let mut page = None;
+            let answer = super::sign_in(ask, &stop, |url| {
+                page = Some(std::thread::spawn(move || {
+                    let get = |url: &str| agent().get(url).call().unwrap();
+                    let back = get(&url).headers()["location"].to_str().unwrap().to_owned();
+                    let favicon = back.split('?').next().unwrap().to_owned() + "favicon.ico";
+                    assert_eq!(get(&favicon).status(), 404);
+                    get(&back).body_mut().read_to_string().unwrap()
+                }));
+            });
+            // При неполном согласии или смене аккаунта код тоже приходит. Страница
+            // браузера не должна объявлять подключение успешным ни в одном случае.
+            let html = page.unwrap().join().unwrap();
+            assert!(html.contains("Response received") && html.contains("Return to Test to check the connection."));
+            assert!(!html.contains("You’re connected"));
+            answer.map(|result| result.and_then(|grant| {
                 keys.write(&grant.refresh)?;
                 Ok(grant.files)
             }))
         };
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(vec!["brief".into()])), "таблиц в окне документов нет");
+        assert_eq!(sign_in(&ask), Some(Ok(vec!["brief".into()])), "таблиц в окне документов нет");
         assert_eq!(keys.read().as_deref(), Some("refresh"));
         ask.pick.as_mut().unwrap().files = vec!["other".into()];
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())));
+        assert_eq!(sign_in(&ask), Some(Ok(Vec::new())));
         ask.pick = None;
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())), "вход без выбора файлов");
+        assert_eq!(sign_in(&ask), Some(Ok(Vec::new())), "вход без выбора файлов");
         keys.delete().unwrap();
         ask.account = "sam@example.com".into();
-        let other = sign_in(&ask, &stop, browse).unwrap().unwrap_err();
+        let other = sign_in(&ask).unwrap().unwrap_err();
         assert!(other.contains("alex@example.com") && keys.read().is_none(), "чужой ключ не сохраняем: {other}");
         ask.account = "Alex@example.com".into();
-        assert!(sign_in(&ask, &stop, browse).unwrap().is_ok());
+        assert!(sign_in(&ask).unwrap().is_ok());
         google.lock(|g| g.withheld = true);
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Err(tr!("Access to files wasn’t allowed.").into())));
+        assert_eq!(sign_in(&ask), Some(Err(tr!("Access to files wasn’t allowed.").into())));
         ask.catalog = true;
         keys.write("previous").unwrap();
-        assert!(sign_in(&ask, &stop, browse).unwrap().is_err());
+        assert!(sign_in(&ask).unwrap().is_err());
         assert_eq!(keys.read().as_deref(), Some("previous"));
         google.lock(|g| g.withheld = false);
-        assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())));
+        assert_eq!(sign_in(&ask), Some(Ok(Vec::new())));
         assert_eq!(keys.read().as_deref(), Some("refresh"));
         for permission in CATALOG.split_whitespace() {
             assert!(!granted(&CATALOG.replace(permission, ""), true));
@@ -302,8 +308,8 @@ mod tests {
         assert!(!granted(SCOPE, true));
         assert!(!granted(CATALOG, false));
         ask.client.secret = "wrong".into();
-        assert!(matches!(sign_in(&ask, &stop, browse), Some(Err(_))));
+        assert!(matches!(sign_in(&ask), Some(Err(_))));
         stop.store(true, Ordering::Relaxed);
-        assert_eq!(sign_in(&ask, &stop, |_| {}), None);
+        assert!(super::sign_in(&ask, &stop, |_| {}).is_none());
     }
 }

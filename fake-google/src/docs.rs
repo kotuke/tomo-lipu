@@ -42,6 +42,8 @@ impl Item {
 pub struct File {
     pub title: String,
     pub items: Vec<Item>,
+    /// Вложенные вкладки для чтения. Правки поддерживаются только в t.0.
+    pub child_tabs: Vec<Value>,
     /// Нумерованный ли список.
     lists: Vec<bool>,
     revision: usize,
@@ -59,7 +61,7 @@ fn named(style: &str) -> Item {
 
 impl File {
     pub fn new(title: &str) -> Self {
-        Self { title: title.into(), items: vec![named("NORMAL_TEXT")], lists: Vec::new(), revision: 1, whim: 0 }
+        Self { title: title.into(), items: vec![named("NORMAL_TEXT")], child_tabs: Vec::new(), lists: Vec::new(), revision: 1, whim: 0 }
     }
 
     pub fn sample() -> Self {
@@ -239,6 +241,7 @@ impl File {
             "revisionId": format!("r{}", self.revision),
             "tabs": [{
                 "tabProperties": { "tabId": "t.0", "title": "Tab 1" },
+                "childTabs": self.child_tabs.clone(),
                 "documentTab": { "body": { "content": content }, "lists": Value::Object(lists) },
             }],
         })

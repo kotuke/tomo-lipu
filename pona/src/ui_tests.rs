@@ -189,7 +189,7 @@ fn notes_search_switch_and_have_no_google() {
     ui.click_key("doc-weekend-sourdough");
     assert!(ui.text().starts_with("# Weekend"));
     ui.click_key("menu-more");
-    assert!(ui.0.find("item-Export…").is_some() && ui.0.find("item-Save to Google").is_none());
+    assert!(ui.0.find("item-Export…").is_some() && ui.0.find("item-Save to Google Drive").is_none());
 }
 
 #[test]

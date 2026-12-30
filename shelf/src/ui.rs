@@ -289,7 +289,7 @@ pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
         let title = text(lib.doc().title.clone()).font(font(14.0, 600.0)).min_w(0.0).truncate();
         let mut line = row().key("title").px(7.0).gap(8.0).shrink().items_center().help(tr!("Rename this file in Google Drive."));
         if lib.google_read_only(lib.current) {
-            line = line.child(text(tr!("Google: read only")).font(font(12.0, 500.0)).color(muted()));
+            line = line.child(text(tr!("Google Drive: read only")).font(font(12.0, 500.0)).color(muted()));
         }
         line.child(title)
     } else {
@@ -364,7 +364,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
         None => match lib.status() {
             Some(st) => {
                 let place = lib.doc().file.as_ref().map(|l| l.spot()).or_else(|| lib.doc().upload.as_ref().map(|_| Spot::Server));
-                cloud_status::<S>(st, place.map_or(&ic::GOOGLE, |spot| cloud_mark(lib, spot)), foot)
+                cloud_status::<S>(st, place.map_or(Mark::Drive, |spot| Mark::Symbol(cloud_mark(lib, spot))), foot)
             },
             None => foot
                 .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
@@ -395,7 +395,7 @@ struct Source<'a, S> {
     drive: &'a Drive,
     /// Файлы, которые сейчас открываются.
     opening: &'a [String],
-    mark: &'static Icon,
+    mark: Mark,
     /// Документы на полке, разложенные по файлам. У книги с несколькими листами их несколько.
     shelved: HashMap<&'a str, Vec<usize>>,
     open: fn(&mut S, &str, &mut Tx),
@@ -414,7 +414,7 @@ fn google<S: Shell>(s: &S) -> Option<Source<'_, S>> {
         name: tr!("Google Drive"),
         drive: lib.drive()?,
         opening: &lib.opening,
-        mark: &ic::FILE_GOOGLE,
+        mark: Mark::Drive,
         shelved,
         open: S::open_file,
         toggle: |s, id| s.library_mut().toggle(id),
@@ -438,37 +438,53 @@ fn files<S: Shell>(s: &S, spot: Spot) -> Option<Source<'_, S>> {
         name: place.name(),
         drive,
         opening: &place.opening,
-        mark,
+        mark: Mark::Symbol(mark),
         shelved,
         open: S::open_placed_file,
         toggle: |s, id| s.library_mut().toggle_files(id),
     })
 }
 
+/// В отличие от обычных значков, фирменный знак не перекрашиваем при выделении.
+#[derive(Clone, Copy)]
+enum Mark {
+    Drive,
+    Symbol(&'static Icon),
+}
+
+impl Mark {
+    fn draw(self, size: f32, ink: Color) -> El {
+        match self {
+            Self::Drive => ic::drive(size),
+            Self::Symbol(i) => icon(i, size).color(ink),
+        }
+    }
+}
+
 /// Значок файла, которого ещё нет на полке. Когда виды документов разные, важнее вид, а не место:
 /// где лежит файл, говорит заголовок раздела.
-fn file_mark<B: Body>(f: &Item, place: &'static Icon) -> (&'static Icon, Color) {
+fn file_mark<B: Body>(f: &Item, place: Mark) -> (Mark, Color) {
     match f.kind.or_else(|| B::kind_of(&extension(&f.id))).and_then(|k| B::KINDS.get(k)?.icon) {
-        Some((i, ink)) => (i, Color::srgb(ink)),
+        Some((i, ink)) => (Mark::Symbol(i), Color::srgb(ink)),
         None => (place, muted()),
     }
 }
 
 /// Значок файла говорит и о том, где файл лежит: в Google, в iCloud, на сервере или только на этом Mac.
-fn mark<B: Body>(d: &Doc<B>) -> &'static Icon {
+fn mark<B: Body>(d: &Doc<B>) -> Mark {
     if let Some((i, _)) = B::KINDS[d.kind()].icon {
-        return i;
+        return Mark::Symbol(i);
     }
     match (&d.link, &d.file) {
-        (Some(_), _) => &ic::FILE_GOOGLE,
-        (_, Some(l)) if l.spot() == Spot::Server => &ic::FILE_CLOUD,
-        (_, Some(_)) => &ic::FILE_APPLE,
-        _ => &ic::FILE_TEXT,
+        (Some(_), _) => Mark::Drive,
+        (_, Some(l)) if l.spot() == Spot::Server => Mark::Symbol(&ic::FILE_CLOUD),
+        (_, Some(_)) => Mark::Symbol(&ic::FILE_APPLE),
+        _ => Mark::Symbol(&ic::FILE_TEXT),
     }
 }
 
-fn mark_icon((i, ink): (&'static Icon, Color)) -> El {
-    icon(i, FILE).color(ink)
+fn mark_icon((i, ink): (Mark, Color)) -> El {
+    i.draw(FILE, ink)
 }
 
 /// Цвет вида документа, а если вид один, то `plain`.
@@ -562,7 +578,7 @@ fn tree<S: Shell>(s: &S) -> El {
         let Some(source) = files(s, spot) else { return rows };
         rows.push(files_section::<S>(source.name, spot));
         if lib.is_locked(spot) {
-            let again = tree_row("sign-in-again".into(), tr!("Sign In Again…"), 0, None, &ic::ALERT_CIRCLE, red(), false);
+            let again = tree_row("sign-in-again".into(), tr!("Sign In Again…"), 0, None, Mark::Symbol(&ic::ALERT_CIRCLE), red(), false);
             rows.push(again.role("button").on_press(S::connect_server));
         }
         if spot == Spot::Server && !lib.is_locked(spot) && let Some(why) = lib.files_trouble(spot) {
@@ -584,13 +600,13 @@ fn tree<S: Shell>(s: &S) -> El {
         rows.push(section(source.name));
         roots(s, &source, source.drive.trouble.is_some(), &mut rows);
         if !source.drive.catalog {
-            let pick = tree_row("pick-google".into(), tr!("Choose Files…"), 0, None, &ic::PLUS, muted(), false)
+            let pick = tree_row("pick-google".into(), tr!("Choose Files…"), 0, None, Mark::Symbol(&ic::PLUS), muted(), false)
                 .help(tr!("Choose files in Google Drive"))
                 .role("button");
             rows.push(pick.on_press(S::pick_google));
         }
         if lib.offer_catalog() {
-            let connect = tree_row("connect-catalog".into(), tr!("Connect Catalog…"), 0, None, &ic::FOLDER, muted(), false);
+            let connect = tree_row("connect-catalog".into(), tr!("Connect Catalog…"), 0, None, Mark::Symbol(&ic::FOLDER), muted(), false);
             rows.push(connect.role("button").on_press(S::connect_catalog));
         }
     }
@@ -627,7 +643,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
         let open = source.drive.is_open(&f.id);
         match docs {
             _ if f.folder => {
-                let mut line = fold_row(source, f, &ic::FOLDER, S::theme().accent, open, level);
+                let mut line = fold_row(source, f, Mark::Symbol(&ic::FOLDER), S::theme().accent, open, level);
                 if Spot::of(&f.id) == Spot::Server {
                     let id = f.id.clone();
                     line = line.on_secondary_press(move |s: &mut S, at, tx| s.folder_menu(&id, at, tx));
@@ -637,7 +653,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
                     if lib.deferred_folder(&f.id) {
                         let id = f.id.clone();
                         let label = if source.drive.busy { tr!("Loading…") } else { tr!("Refresh") };
-                        let refresh = tree_row(format!("read-{id}"), label, level + 1, None, &ic::REFRESH, muted(), false);
+                        let refresh = tree_row(format!("read-{id}"), label, level + 1, None, Mark::Symbol(&ic::REFRESH), muted(), false);
                         rows.push(refresh.role("button").on_press(move |s: &mut S, tx: &mut Tx| {
                             s.library_mut().reload_folder(&id);
                             tx.request_poll();
@@ -701,7 +717,7 @@ fn chevron(open: bool) -> El {
 }
 
 /// Строка дерева. `fold` это стрелка у того, что раскрывается.
-fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: &'static Icon, ink: Color, on: bool) -> El {
+fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: Mark, ink: Color, on: bool) -> El {
     /// Дальше отступ не растёт: названию нужно место.
     const DEEPEST: usize = 6;
     let label = match fold {
@@ -723,11 +739,11 @@ fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: &'stat
         .label(label)
         .help(name)
         .child(el().size(12.0, 12.0).children(fold.map(chevron)))
-        .child(icon(i, FILE).color(ink))
+        .child(i.draw(FILE, ink))
         .child(text(name).font(font(13.0, if on { 600.0 } else { 400.0 })).grow(1.0).min_w(0.0).truncate())
 }
 
-fn fold_row<S: Shell>(source: &Source<S>, f: &Item, i: &'static Icon, ink: Color, open: bool, level: usize) -> El {
+fn fold_row<S: Shell>(source: &Source<S>, f: &Item, i: Mark, ink: Color, open: bool, level: usize) -> El {
     let (id, toggle) = (f.id.clone(), source.toggle);
     tree_row(format!("fold-{id}"), &f.name, level, Some(open), i, ink, false)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -770,7 +786,7 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
             .child(icon(service.mark, 17.0).color(white()))
             .child(text(name).font(font(13.0, 600.0)).color(white()).grow(1.0).min_w(0.0).truncate())
     });
-    let button = |key: &'static str, name: &'static str, mark: &'static Icon, offer: Offer, f: Press<S>| {
+    let button = |key: &'static str, name: &'static str, mark: Mark, offer: Offer, f: Press<S>| {
         let name = t(name);
         let hide = format!("hide-{key}");
         row()
@@ -794,8 +810,9 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
                     .radius(8.0)
                     .role("button")
                     .label(name)
+                    .help(name)
                     .on_press(f)
-                    .child(icon(mark, 17.0))
+                    .child(mark.draw(17.0, icon_ink()))
                     .child(text(name).font(font(13.0, 500.0))),
             )
             .child(
@@ -812,8 +829,8 @@ fn connect_buttons<S: Shell>(lib: &Library<S::Body>) -> Option<El> {
             )
     };
     let list: Vec<_> = [
-        (lib.has_icloud() && lib.icloud_tree().is_none(), "connect-icloud", "Connect iCloud", &ic::APPLE, Offer::Icloud, S::connect_icloud as Press<S>),
-        (lib.can_connect(), "connect-google", "Connect Google", &ic::GOOGLE, Offer::Google, S::pick_google),
+        (lib.has_icloud() && lib.icloud_tree().is_none(), "connect-icloud", "Connect iCloud", Mark::Symbol(&ic::APPLE), Offer::Icloud, S::connect_icloud as Press<S>),
+        (lib.can_connect(), "connect-google", "Connect Google Drive", Mark::Drive, Offer::Google, S::pick_google),
     ]
     .into_iter()
     .filter(|(can, .., offer, _)| *can && !lib.is_offer_hidden(*offer))
@@ -835,15 +852,17 @@ fn account_row<S: Shell>(d: &Drive) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], hairline())
         .hover(hover())
         .role("button")
-        .child(icon(&ic::GOOGLE, 15.0));
+        .child(ic::drive(16.0));
     let says = |t: &str, ink: Color| text(t).font(font(12.0, 500.0)).color(ink).grow(1.0).min_w(0.0).truncate();
     match &d.trouble {
         Some(ApiError::SignIn) => line
             .label(tr!("Sign in to Google again"))
+            .help(tr!("Sign in to Google again"))
             .on_press(S::sign_in_google)
             .child(says(tr!("Sign in to Google again"), red())),
         Some(ApiError::Missing | ApiError::Denied(_) | ApiError::Refused(_)) => line
             .label(tr!("Can’t list the files"))
+            .help(tr!("Can’t list the files"))
             .on_press(|s: &mut S, tx: &mut Tx| {
                 s.library_mut().drive_trouble();
                 tx.request_poll();
@@ -851,9 +870,9 @@ fn account_row<S: Shell>(d: &Drive) -> El {
             .child(says(tr!("Can’t list the files"), red())),
         // Без сети дерево остаётся на месте, а о самом документе говорит строка выше.
         None | Some(ApiError::Offline | ApiError::Busy) => {
-            let name = if d.account.is_empty() { "Google" } else { &d.account };
+            let name = if d.account.is_empty() { tr!("Google Drive") } else { &d.account };
             line.label(tr!("Google account {}", name))
-                .help(name)
+                .help(tr!("Open Google Drive account menu"))
                 .on_press(S::account_menu)
                 .child(says(name, ink()))
                 .child(icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
@@ -862,12 +881,12 @@ fn account_row<S: Shell>(d: &Drive) -> El {
 }
 
 /// Что с документом в облаке. Нажатие рассказывает подробнее или чинит связь.
-fn cloud_status<S: Shell>(st: Status, mark: &'static Icon, foot: El) -> El {
+fn cloud_status<S: Shell>(st: Status, mark: Mark, foot: El) -> El {
     let ink = if st.bad { red() } else { muted() };
     let foot = foot
         .key("cloud-status")
         .help(st.text.clone())
-        .child(icon(if st.bad { &ic::ALERT_CIRCLE } else { mark }, 14.0).color(ink))
+        .child(if st.bad { icon(&ic::ALERT_CIRCLE, 14.0).color(ink) } else { mark.draw(14.0, ink) })
         .child(text(st.text.clone()).font(font(12.0, 400.0)).color(ink).grow(1.0).min_w(0.0).truncate());
     if !st.more {
         return foot;
@@ -1294,7 +1313,7 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
     }
     let head = |name: &'static str| text(name).font(font(11.0, 600.0)).color(muted()).pt(6.0);
     let mut body = col().w_full().gap(2.0).max_h(300.0).scroll(rune::ScrollSpec::default());
-    body = body.child(head(tr!("Documents"))).child(settings_row(Some(&ic::DEVICE_LAPTOP), tr!("Files on this Mac"), None).child(
+    body = body.child(head(tr!("Documents"))).child(settings_row(Some(icon(&ic::DEVICE_LAPTOP, 16.0)), tr!("Files on this Mac"), None).child(
         small_button::<S>("settings-import", tr!("Import…"), |s, tx| {
             s.library_mut().settings = false;
             s.import(tx);
@@ -1302,7 +1321,7 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
     ));
     let cloud = lib.has_icloud().then(|| {
         let on = lib.icloud_tree().is_some();
-        let row = settings_row(Some(&ic::APPLE), "iCloud", on.then(|| (tr!("Connected"), muted())));
+        let row = settings_row(Some(icon(&ic::APPLE, 16.0)), "iCloud", on.then(|| (tr!("Connected"), muted())));
         row.child(if on {
             small_button::<S>("settings-icloud", tr!("Disconnect"), |s, _| s.library_mut().disconnect(Spot::Icloud))
         } else {
@@ -1321,7 +1340,7 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
             None => (server.name(), muted()),
         };
         let name = named.map_or(tr!("WebDAV server"), |s| t(s.name));
-        let row = settings_row(Some(cloud_mark(lib, Spot::Server)), name, on.then_some(about));
+        let row = settings_row(Some(icon(cloud_mark(lib, Spot::Server), 16.0)), name, on.then_some(about));
         let first = match (named, on) {
             (Some(_), _) => tr!("Sign In"),
             (None, true) => tr!("Change…"),
@@ -1342,7 +1361,7 @@ fn settings_dialog<S: Shell>(s: &S) -> Option<El> {
             "" => (tr!("Connected"), muted()),
             account => (account, muted()),
         });
-        let row = settings_row(Some(&ic::GOOGLE), tr!("Google Drive"), about);
+        let row = settings_row(Some(ic::drive(16.0)), tr!("Google Drive"), about);
         // Дальше Google спросит о своём в отдельном окошке, поэтому это закрывается.
         let first = if again { tr!("Sign In") } else if lib.catalog() { tr!("Refresh") } else if lib.drive().is_some() { tr!("Choose Files…") } else { tr!("Connect") };
         let row = row.child(small_button::<S>("settings-google", first, |s, tx| {
@@ -1498,14 +1517,14 @@ fn folder_dialog<S: Shell>(s: &S, height: f32) -> Option<El> {
 const ROW: f32 = 36.0;
 
 /// Название слева, под ним состояние. Кнопки добавляются справа.
-fn settings_row(mark: Option<&'static Icon>, name: &str, about: Option<(&str, Color)>) -> El {
+fn settings_row(mark: Option<El>, name: &str, about: Option<(&str, Color)>) -> El {
     let about = about.map(|(t, ink)| text(t).font(font(11.0, 400.0)).color(ink).w_full().min_w(0.0).truncate());
     row()
         .w_full()
         .min_h(ROW)
         .gap(8.0)
         .items_center()
-        .children(mark.map(|i| icon(i, 16.0)))
+        .children(mark)
         .child(
             col().grow(1.0).flex_basis(0.0).min_w(0.0).child(text(name).font(font(13.0, 400.0)).w_full().min_w(0.0).truncate()).children(about),
         )
