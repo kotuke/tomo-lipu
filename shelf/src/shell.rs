@@ -616,11 +616,15 @@ pub trait Shell: Sized + 'static {
     fn sign_out(&mut self, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
-        if lib.controls.reviewing || lib.google.as_ref().is_some_and(|g| g.signing_out) { return; }
-        if lib.controls.enabled && lib.docs.iter().any(Doc::google_origin) {
-            lib.save_now(tx.unix_ms());
+        if lib.controls.blocked || lib.controls.reviewing || lib.google.as_ref().is_none_or(|g| g.signing_out) { return; }
+        if lib.controls.enabled {
             lib.controls.reviewing = true;
             lib.closing = None;
+            if lib.docs.iter().any(Doc::google_origin) {
+                lib.save_now(tx.unix_ms());
+            } else {
+                lib.clean_copies(tx.unix_ms(), true);
+            }
         } else {
             lib.sign_out();
         }

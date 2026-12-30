@@ -13,6 +13,9 @@ pub trait LibraryStorage: Send + Sync {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
     /// Создаёт недостающие каталоги и атомарно заменяет файл.
     fn write(&self, path: &Path, data: &[u8]) -> io::Result<()>;
+    /// До удаления рабочих копий проверить остатки незавершённых записей хранилища.
+    /// Если нельзя исключить потерю единственной версии, остановить очистку.
+    fn prepare_google_cleanup(&self, _root: &Path) -> io::Result<()> { Ok(()) }
     /// Сохраняет версию в Originals под защищённым именем. `name` — исходное имя, не путь.
     /// Пакет Numbers представлен архивом ZIP. Может вызываться из фонового потока.
     fn backup(&self, name: &str, data: &[u8]) -> io::Result<()>;

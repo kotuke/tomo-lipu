@@ -348,8 +348,10 @@ fn chosen_google_files_are_listed_and_open() {
 fn the_browser_opens_only_after_an_explanation() {
     let (mut ui, google, dir) = connected("ask");
     google.lock(|g| g.picks = vec!["lisbon".into(), "club".into()]);
-    // Google уже подключён: объяснять нечего, сразу окно выбора.
+    // Picker снова запросит согласие Google, даже если вход уже есть.
     ui.click_key("pick-google");
+    assert!(ui.0.find("google-dialog").is_some() && ui.0.take_url_requests().is_empty());
+    ui.click_key("open-google");
     browse(&mut ui);
     ui.wait("file-club");
     ui.wait("cloud-status");

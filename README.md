@@ -289,14 +289,28 @@ other external services and explain their offline-copy policy before consent.
 Older copies detached without a provenance flag and files re-imported from a
 user export cannot always be identified.
 
+Each desktop picker request opens an explanation before starting a new consent
+flow, even for a connected account. Cancelling it does not open the browser.
+
 With controls enabled, sign-out asks before permanently removing working copies.
 Export any local changes first. On `invalid_grant` during refresh, synced downloads
 are removed; uncertain changes, local originals and detached copies require a
-decision before reconnecting. Cancelling an export never authorizes deletion.
+decision before reconnecting. An unconfirmed rename alone counts as an edit.
+Cancelling an export never authorizes deletion.
 Access can expire as well as be revoked. A temporary network failure is not a
 revocation. In either mode, if credential removal or Google revocation fails at
 sign-out, the app reports the outcome and manual steps. Revocation can affect
 other clients of the same Google project for that account.
+
+The worker records `invalid_grant` in an empty `.google-revoked` file before
+removing the saved sign-in. If recording fails, it leaves the credential in
+place and reports the problem. Confirmed sign-out uses `.google-sign-out`
+before deleting copies. After an interruption, startup checks both markers
+before allowing sync or sign-in. It asks again about remaining edits, not
+about copies already removed. A missing connection alone does not authorize
+deletion. A host with staged writes can implement
+`LibraryStorage::prepare_google_cleanup` to check them before deletion; an
+error stops cleanup. Keep the whole library together during recovery.
 
 ## Build
 

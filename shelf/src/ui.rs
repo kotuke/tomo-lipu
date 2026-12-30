@@ -1028,7 +1028,7 @@ fn modal<S: 'static>(key: &'static str, width: f32, title: String, dismiss: fn(&
         .child(text(title).font(font(14.0, 600.0)).w_full().wrap_anywhere())
         .children(body)
         .child(row().key("buttons").w_full().pt(8.0).gap(8.0).justify_end().children(buttons));
-    el().key("scrim")
+    el().key(format!("scrim-{key}"))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .fill(Color::srgba(0x00000033))
@@ -1210,7 +1210,7 @@ fn cleanup_dialog<S: Shell>(s: &S) -> Option<El> {
     if !lib.controls.reviewing { return None; }
     let cancel = |s: &mut S| s.library_mut().cancel_cleanup();
     let mut buttons = Vec::new();
-    if !lib.controls.expired {
+    if !lib.controls.expired && !lib.controls.committed {
         buttons.push(dialog_button::<S>("cancel-sign-out", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().cancel_cleanup()));
     }
     let (title, lines) = if let Some(d) = lib.next_copy() {
@@ -1231,7 +1231,7 @@ fn cleanup_dialog<S: Shell>(s: &S) -> Option<El> {
         ])
     } else {
         let expired = lib.controls.expired;
-        if expired && lib.skipped() > 0 {
+        if (expired || lib.controls.committed) && lib.skipped() > 0 {
             buttons.push(dialog_button::<S>("review-copies", "Review", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().cancel_cleanup()));
         }
         let mut lines = vec![tr!("Copies to delete permanently from this library, including disconnected copies: {}. Originals in Google and exported files stay where they are.", lib.docs.iter().filter(|d| d.google_origin()).count())];
