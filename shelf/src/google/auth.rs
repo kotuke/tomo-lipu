@@ -51,11 +51,18 @@ impl Client {
 pub struct Keys {
     store: Credentials,
     service: String,
+    #[cfg(test)]
+    pub(super) deny_delete: bool,
 }
 
 impl Keys {
     pub(crate) fn new(store: Credentials, app: &str) -> Self {
-        Self { store, service: format!("{app} – Google") }
+        Self {
+            store,
+            service: format!("{app} – Google"),
+            #[cfg(test)]
+            deny_delete: false,
+        }
     }
 
     pub(super) fn read(&self) -> Option<String> {
@@ -69,7 +76,7 @@ impl Keys {
         if found.account() != "google" && expected.is_some_and(|label| !found.account().eq_ignore_ascii_case(label)) {
             return None;
         }
-        String::from_utf8(found.secret().to_vec()).ok()
+        String::from_utf8(found.secret().to_vec()).ok().filter(|s| !s.is_empty())
     }
 
     pub(super) fn save(&self, label: &str, refresh: &str) -> Result<(), String> {
@@ -80,8 +87,14 @@ impl Keys {
         self.save("google", refresh)
     }
 
-    pub(super) fn delete(&self) {
-        let _ = self.store.delete(&self.service);
+    /// Отсутствие записи тоже успех. В сообщении только имя службы, без ответа хранилища.
+    pub(super) fn delete(&self) -> Result<(), String> {
+        let failed = || tr!("Couldn’t remove the Google sign-in. Delete “{}” from your computer’s credential store.", self.service);
+        #[cfg(test)]
+        if self.deny_delete {
+            return Err(failed());
+        }
+        self.store.delete(&self.service).map(|_| ()).map_err(|_| failed())
     }
 }
 
@@ -267,7 +280,7 @@ mod tests {
         assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())));
         ask.pick = None;
         assert_eq!(sign_in(&ask, &stop, browse), Some(Ok(Vec::new())), "вход без выбора файлов");
-        keys.delete();
+        keys.delete().unwrap();
         ask.account = "sam@example.com".into();
         let other = sign_in(&ask, &stop, browse).unwrap().unwrap_err();
         assert!(other.contains("alex@example.com") && keys.read().is_none(), "чужой ключ не сохраняем: {other}");

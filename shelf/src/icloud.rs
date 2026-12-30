@@ -1754,13 +1754,14 @@ impl<B: Body> Library<B> {
 
     /// Есть ли сервер, на который можно сохранить документ `id`.
     pub(crate) fn can_put(&self, id: &str) -> bool {
-        let local = |d: &Doc<B>| !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none();
+        let local = |d: &Doc<B>| !(self.controls.enabled && d.google_origin()) && !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none();
         self.server_tree().is_some() && !self.creating.iter().any(|c| c == id)
             && self.position(id).is_some_and(|i| local(&self.docs[i]))
     }
 
     /// Открывает окошко с папками сервера.
     pub(crate) fn ask_folder(&mut self, id: String) {
+        if self.controls.enabled && !self.can_put(&id) { return; }
         self.putting = Putting { doc: Some(id), ..Putting::default() };
         self.browse_folder(None);
     }

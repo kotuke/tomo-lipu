@@ -270,12 +270,33 @@ The catalog lists Google Docs and Sheets in **My Drive** and **Shared with me**,
 not every shared drive or binary office file. Search matches names, including files
 in collapsed folders. The initial scan reads metadata, not document content. While
 the app is running, Refresh and periodic checks use the Drive change log. A restart
-loads the cached tree and starts a new scan. The list and opened files are stored
+normally loads the cached tree and starts a new scan. By default the list and opened files are stored
 locally; tokens stay in the system credential store. Rename files in Google Drive.
 If the catalog marks a file as view-only or a refresh removes it from the list,
 the next edit makes a local copy. All changes in that copy stay on this computer,
 even if access returns. If you make no further edits, earlier unsent changes can
 still sync when access returns. A failed refresh alone doesn’t break the link.
+
+### Google data controls for host apps
+
+Call `with_google_controls()` after enabling Google and before enabling any server.
+This opt-in policy also covers `drive.file`. The file index stays in memory; only
+connection mode and account are saved in `google.state`. Previously opened working
+copies still support offline edits. `Doc::google_origin()` remains true after
+unlinking or losing write access. Direct server uploads are disabled for these
+copies, including old queued uploads. Hosts should check this flag before using
+other external services and explain their offline-copy policy before consent.
+Older copies detached without a provenance flag and files re-imported from a
+user export cannot always be identified.
+
+With controls enabled, sign-out asks before permanently removing working copies.
+Export any local changes first. On `invalid_grant` during refresh, synced downloads
+are removed; uncertain changes, local originals and detached copies require a
+decision before reconnecting. Cancelling an export never authorizes deletion.
+Access can expire as well as be revoked. A temporary network failure is not a
+revocation. In either mode, if credential removal or Google revocation fails at
+sign-out, the app reports the outcome and manual steps. Revocation can affect
+other clients of the same Google project for that account.
 
 ## Build
 

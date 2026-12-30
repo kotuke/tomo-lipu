@@ -77,9 +77,12 @@ pub(super) fn agent() -> ureq::Agent {
         .new_agent()
 }
 
-struct Access {
-    token: String,
-    until: Instant,
+enum Access {
+    Refresh,
+    Valid { token: String, until: Instant },
+    /// Даже если хранилище отказало в удалении, не используем ключ до нового входа.
+    /// После invalid_grant здесь же ждёт отправки результат удаления.
+    Ended(Option<Result<(), String>>),
 }
 
 /// Доступ к API от имени пользователя. Живёт в фоновом потоке.
@@ -89,12 +92,12 @@ pub struct Api {
     keys: Keys,
     login: String,
     client: Option<Client>,
-    access: RefCell<Option<Access>>,
+    access: RefCell<Access>,
 }
 
 impl Api {
     pub(crate) fn new(hosts: Hosts, keys: Keys) -> Self {
-        Self { hosts, agent: agent(), keys, login: String::new(), client: None, access: RefCell::new(None) }
+        Self { hosts, agent: agent(), keys, login: String::new(), client: None, access: RefCell::new(Access::Refresh) }
     }
 
     /// Доступ к поддельному Google на этом компьютере, для тестов.
@@ -127,26 +130,52 @@ impl Api {
             self.login = previous;
             return Err(e);
         }
-        self.forget_access();
+        *self.access.get_mut() = Access::Refresh;
         Ok(())
     }
 
-    pub(super) fn forget_access(&self) {
-        self.access.replace(None);
-    }
-
-    pub(super) fn sign_out(&self) {
-        self.forget_access();
-        if let Some(refresh) = self.keys.read() {
-            // Без сети отозвать доступ не выйдет, но на этом компьютере ключа всё равно не останется.
-            self.keys.delete();
-            let _ = self.agent.post(&self.hosts.revoke).send_form([("token", refresh.as_str())]);
+    fn forget_access(&self) {
+        if matches!(*self.access.borrow(), Access::Valid { .. }) {
+            self.access.replace(Access::Refresh);
         }
     }
 
+    pub(super) fn take_access_ended(&mut self) -> Option<Result<(), String>> {
+        match self.access.get_mut() {
+            Access::Ended(result) => result.take(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sign_out(&self) -> Option<String> {
+        self.access.replace(Access::Ended(None));
+        let refresh = self.keys.read();
+        // Хранилище может разрешить удаление даже без чтения. И наоборот: при отказе
+        // в удалении всё равно отзываем прочитанный ключ, не передавая его в URL.
+        let removed = self.keys.delete();
+        let revoked = refresh.is_some_and(|token| {
+            self.agent.post(&self.hosts.revoke)
+                .config().timeout_global(Some(Duration::from_secs(10))).build()
+                .send_form([("token", token.as_str())])
+                .is_ok_and(|answer| answer.status() == 200)
+        });
+        if removed.is_ok() && revoked {
+            return None;
+        }
+        let local = removed.err().unwrap_or_else(|| tr!("This app no longer has a saved Google sign-in on this computer.").into());
+        let remote = if revoked {
+            tr!("Google confirmed that access was revoked.")
+        } else {
+            tr!("Google didn’t confirm that access was revoked. Open myaccount.google.com/connections, select this app and remove its access.")
+        };
+        Some(format!("{local} {remote}"))
+    }
+
     fn access(&self) -> Result<String, ApiError> {
-        if let Some(a) = self.access.borrow().as_ref().filter(|a| a.until > Instant::now()) {
-            return Ok(a.token.clone());
+        match &*self.access.borrow() {
+            Access::Ended(_) => return Err(ApiError::SignIn),
+            Access::Valid { token, until } if *until > Instant::now() => return Ok(token.clone()),
+            _ => {}
         }
         let client = self.client.as_ref().ok_or(ApiError::SignIn)?;
         let refresh = self.keys.for_login(Some(&self.login)).ok_or(ApiError::SignIn)?;
@@ -159,13 +188,17 @@ impl Api {
         let (status, answer) = finish(self.agent.post(&self.hosts.token).send_form(form))?;
         let token = match (status, answer.get("access_token").and_then(Value::as_str)) {
             (200, Some(t)) => t.to_owned(),
-            // `invalid_grant`: доступ отозван или истёк. `invalid_client`: файл клиента заменили.
+            // Только код ошибки обновления, не текст пояснения и не отказ самого Drive.
+            (400 | 401, _) if answer.get("error").and_then(Value::as_str) == Some("invalid_grant") => {
+                self.access.replace(Access::Ended(Some(self.keys.delete())));
+                return Err(ApiError::SignIn);
+            }
             (400 | 401, _) => return Err(ApiError::SignIn),
             _ => return Err(ApiError::Busy),
         };
         let lasts = answer.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
         let until = Instant::now() + Duration::from_secs(lasts.saturating_sub(120));
-        self.access.replace(Some(Access { token: token.clone(), until }));
+        self.access.replace(Access::Valid { token: token.clone(), until });
         Ok(token)
     }
 
@@ -275,6 +308,8 @@ pub(crate) fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::google::auth::Grant;
+    use rune::rune_json::json;
 
     #[test]
     fn an_expired_key_is_renewed_once() {
@@ -287,12 +322,97 @@ mod tests {
         assert!(api.get(&url).is_ok());
         google.lock(|g| g.fail = Some((503, "later".into())));
         assert_eq!(api.get(&url), Err(ApiError::Busy));
-        api.sign_out();
+        assert_eq!(api.sign_out(), None);
         assert_eq!(api.get(&url), Err(ApiError::SignIn));
         assert_eq!(google.lock(|g| g.calls["revoke"]), 1);
         assert_eq!(Api::local(1).get("http://127.0.0.1:1/x"), Err(ApiError::Offline));
     }
-    use rune::rune_json::json;
+
+    #[test]
+    fn sign_out_removes_even_an_unreadable_key() {
+        let google = fake_google::start(0);
+        let store = rune::credentials::Credentials::memory();
+        let keys = Keys::new(store.clone(), "Test");
+        store.write("Test – Google", "google", &[0xff]).unwrap();
+        let api = Api::new(Hosts::local(google.port), keys);
+        let warning = api.sign_out().unwrap();
+        assert!(store.read("Test – Google").unwrap().is_none());
+        assert!(warning.contains("This app no longer") && warning.contains("myaccount.google.com/connections"));
+        assert_eq!(api.sign_out(), Some(warning), "ключа уже нет, но отзыв всё ещё не подтверждён");
+        assert!(!google.lock(|g| g.calls.contains_key("revoke")));
+    }
+
+    #[test]
+    fn local_removal_and_revocation_can_fail_independently() {
+        let google = fake_google::start(0);
+        for removed in [true, false] {
+            for revoked in [true, false] {
+                let mut api = Api::local(google.port);
+                api.keys.deny_delete = !removed;
+                if !revoked {
+                    api.keys.write("not-valid").unwrap();
+                }
+                let warning = api.sign_out();
+                assert_eq!(api.keys.read().is_none(), removed);
+                assert_eq!(api.access(), Err(ApiError::SignIn));
+                assert_eq!(api.take_access_ended(), None, "у выхода своё событие");
+                assert_eq!(warning.is_none(), removed && revoked);
+                if let Some(warning) = warning {
+                    assert_eq!(warning.contains("Test – Google"), !removed);
+                    assert_eq!(warning.contains("Google confirmed"), revoked);
+                    assert_eq!(warning.contains("myaccount.google.com/connections"), !revoked);
+                    assert!(!warning.contains("not-valid") && !warning.contains("refresh") && !warning.contains("invalid_token"));
+                }
+            }
+        }
+        assert_eq!(google.lock(|g| g.calls["revoke"]), 4);
+        let api = Api::local(1);
+        assert!(api.sign_out().unwrap().contains("myaccount.google.com/connections"));
+        assert!(api.keys.read().is_none());
+    }
+
+    #[test]
+    fn only_invalid_grant_during_refresh_ends_access() {
+        let google = fake_google::start(0);
+        let mut api = Api::local(google.port);
+        api.client(Client { id: "wrong".into(), secret: "wrong".into() });
+        assert_eq!(api.access(), Err(ApiError::SignIn));
+        assert!(api.keys.read().is_some() && api.take_access_ended().is_none());
+        api.client(Client { id: "id".into(), secret: "secret".into() });
+        google.lock(|g| g.fail = Some((400, "invalid_grant".into())));
+        assert_eq!(api.mime("test"), Err(ApiError::Refused("invalid_grant".into())));
+        assert!(api.keys.read().is_some() && api.take_access_ended().is_none());
+        let mut offline = Api::local(1);
+        assert_eq!(offline.access(), Err(ApiError::Offline));
+        assert!(offline.keys.read().is_some() && offline.take_access_ended().is_none());
+
+        // Ключ доступа истёк в процессе работы. Ключ обновления Google тоже отклонил.
+        api.keys.write("not-valid").unwrap();
+        google.lock(fake_google::Google::expire_access);
+        assert_eq!(api.mime("test"), Err(ApiError::SignIn));
+        assert!(api.keys.read().is_none());
+        assert_eq!(api.take_access_ended(), Some(Ok(())));
+        assert_eq!(api.take_access_ended(), None);
+        assert!(!google.lock(|g| g.calls.contains_key("revoke")));
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_deleted_stays_disabled_until_a_new_sign_in() {
+        let google = fake_google::start(0);
+        let mut api = Api::local(google.port);
+        api.keys.deny_delete = true;
+        api.keys.write("not-valid").unwrap();
+        assert_eq!(api.access(), Err(ApiError::SignIn));
+        let warning = api.take_access_ended().unwrap().unwrap_err();
+        assert!(warning.contains("Test – Google") && !warning.contains("not-valid"));
+        assert!(api.keys.read().is_some());
+        api.select(true, "alex@example.com");
+        assert_eq!(api.access(), Err(ApiError::SignIn));
+        assert_eq!(api.take_access_ended(), None);
+        let grant = Grant { account: "alex@example.com".into(), refresh: "refresh".into(), files: vec![] };
+        api.accept(true, &grant).unwrap();
+        assert!(api.access().is_ok());
+    }
 
     #[test]
     fn errors_say_what_to_do_next() {

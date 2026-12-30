@@ -599,6 +599,25 @@ fn deferred_branch_survives_a_busy_server_and_retries_on_open() {
 }
 
 #[test]
+fn a_google_copy_cannot_be_queued_or_resume_an_older_server_upload() {
+    let mut n = Net::new("server-origin", &[(REMOTE, "one")]);
+    n.lib.insert("Restricted title".into(), Note("private".into()), 9);
+    let id = n.lib.doc().id.clone();
+    n.lib.doc_mut().from_google = true;
+    n.lib.put(&id, "/dav/Work");
+    assert!(n.lib.doc().upload.is_some(), "очередь предыдущей версии");
+    n.lib = Net::open_library(&n.dir, &n.keys).with_google_controls();
+    assert!(n.lib.doc().google_origin() && n.lib.doc().upload.is_none());
+    assert!(!n.lib.can_put(&id));
+    n.lib.ask_folder(id.clone());
+    assert!(n.lib.putting.doc.is_none());
+    n.lib.put(&id, "/dav/Work");
+    n.settle(2.0);
+    assert!(!n.fake.log.lock().unwrap().iter().any(|m| m == "PUT"));
+    assert!(n.lib.doc().upload.is_none());
+}
+
+#[test]
 fn folder_picker_browses_even_before_the_tree_knows_the_branch() {
     let mut n = Net::new("server-browse", &[(REMOTE, "one")]);
     n.lib.server.as_mut().unwrap().service = Some(service());
