@@ -73,7 +73,7 @@ impl<B: Body> Library<B> {
         // Окно, закрытое другими, может проспать сигнал фонового потока, а вход всегда идёт в браузере
         // поверх окна. Поэтому пока ждём ответ, заглядываем сами.
         let mut next = if g.is_waiting() { t + 1.0 } else { f64::INFINITY };
-        if self.controls.reviewing || g.signing_out || g.committing || g.is_signing() && g.is_draining() {
+        if self.controls.blocked || self.controls.reviewing || g.signing_out || g.committing || g.is_signing() && g.is_draining() {
             self.google = Some(g);
             return (changed, next);
         }
@@ -170,7 +170,7 @@ impl<B: Body> Library<B> {
 
     fn on_event(&mut self, g: &mut Google<Cl<B>>, e: Event<Cl<B>>, t: f64, now: i64, browse: Browse) {
         let cant_connect = tr!("Can’t connect to Google");
-        if (g.signing_out || self.controls.expired) && !matches!(e, Event::SignedOut(_)) {
+        if (g.signing_out || self.controls.expired || self.controls.committed) && !matches!(e, Event::SignedOut(_)) {
             return;
         }
         match e {
@@ -179,6 +179,7 @@ impl<B: Body> Library<B> {
                 if let Some(line) = warning {
                     self.notice = notice(tr!("Check Google access"), line);
                 }
+                if self.controls.committed { self.finish_cleanup(); }
             }
             Event::AccessEnded(warning) => {
                 if self.controls.enabled {
@@ -369,8 +370,11 @@ impl<B: Body> Library<B> {
                 match done {
                     Ok(()) => l.name = title,
                     Err(ApiError::Offline | ApiError::Busy) => l.next = t + 5.0,
+                    // При invalid_grant следом придёт AccessEnded. Не стираем единственную
+                    // местную правку до проверки, можно ли убрать копию без экспорта.
+                    Err(ApiError::SignIn) => l.fail(ApiError::SignIn, t),
                     Err(e) => {
-                        d.title.clone_from(&l.name);
+                        if d.title == title { d.title.clone_from(&l.name); }
                         self.notice = notice(tr!("Can’t rename the file"), explain::<B, Cl<B>>(&e));
                     }
                 }
@@ -554,7 +558,7 @@ impl<B: Body> Library<B> {
 
     /// Предлагать ли подключить Google. Пока вход открыт в браузере, об этом говорит строка внизу.
     pub(crate) fn can_connect(&self) -> bool {
-        !self.controls.reviewing && self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing() && !g.committing && !g.signing_out)
+        !self.controls.blocked && !self.controls.reviewing && self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing() && !g.committing && !g.signing_out)
     }
 
     fn keep_drive(&mut self) {
@@ -577,6 +581,7 @@ impl<B: Body> Library<B> {
 
     /// Скачивает файл из списка. Покажет его, только если пользователь дождётся на том же документе.
     pub(crate) fn fetch(&mut self, file: &str) {
+        if self.controls.blocked || self.controls.reviewing { return; }
         let Some(mut g) = self.google.take() else { return };
         self.download(&mut g, file);
         self.google = Some(g);
@@ -618,7 +623,7 @@ impl<B: Body> Library<B> {
     /// покажет `asking`, а продолжит [`Self::proceed`].
     pub(crate) fn wish(&mut self, wish: Wish) {
         let Some(mut g) = self.google.take() else { return };
-        if self.controls.reviewing || g.signing_out || g.committing || wish == Wish::Catalog && !g.allow_catalog {
+        if self.controls.blocked || self.controls.reviewing || g.signing_out || g.committing || wish == Wish::Catalog && !g.allow_catalog {
             self.google = Some(g);
             return;
         }
@@ -630,7 +635,7 @@ impl<B: Body> Library<B> {
                 Wish::Upload(_) if self.controls.enabled && !self.is_connected() => self.asking = Some(wish),
                 // Возможно, вход уже есть. Если нет, о нём спросит `created`.
                 Wish::Upload(id) => self.create(&mut g, &id),
-                Wish::Pick if self.is_connected() => self.sign_in(&mut g, Wish::Pick),
+                // Даже повторный Picker требует prompt=consent. Сначала показываем объяснение.
                 wish => self.asking = Some(wish),
             }
         } else {
@@ -641,6 +646,7 @@ impl<B: Body> Library<B> {
 
     /// Человек прочитал объяснение и согласился открыть браузер.
     pub(crate) fn proceed(&mut self) {
+        if self.controls.blocked || self.controls.reviewing { return; }
         let Some(mut g) = self.google.take() else { return };
         if let Some(wish) = self.asking.take() {
             self.sign_in(&mut g, wish);
@@ -1123,6 +1129,160 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_revocation_survives_process_exit_before_the_window_receives_the_reply() {
+        const CHILD: &str = "SHELF_TEST_STOP_BEFORE_ACCESS_ENDED";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let google = fake_google::start(0);
+            google.lock(fake_google::Google::revoke_grant);
+            let mut lib = Library::<Note>::open(path.into(), Vec::new)
+                .with_local_google("Test", google.port).with_google_controls();
+            let g = lib.google.as_mut().unwrap();
+            g.send::<Note>(Job::List { mimes: vec![], catalog: false, account: "alex@example.com".into() });
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !matches!(g.next_event(), Some(Event::AccessEnded(None))) {
+                assert!(Instant::now() < limit);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Обработчик окна не получил ни событие отзыва, ни шанс вызвать save_now.
+            std::process::exit(42);
+        }
+        let dir = Temp::new("revoked-before-ui");
+        let mut lib = linked(&dir, "before-ui", "first").with_google_controls();
+        let mut g = lib.google.take().unwrap();
+        lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 0., 1, &mut |_| Ok(()));
+        lib.doc_mut().0.push_str(" pending");
+        lib.save_now(2);
+        drop(lib);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sync::tests::a_revocation_survives_process_exit_before_the_window_receives_the_reply"])
+            .env(CHILD, &dir.0).status().unwrap();
+        assert_eq!(status.code(), Some(42));
+        assert!(dir.0.join("google.state").exists());
+        assert_eq!(std::fs::metadata(dir.0.join(".google-revoked")).unwrap().len(), 0);
+        let google = fake_google::start(0);
+        let open = || dir.open().with_local_google("Test", google.port).with_google_controls();
+        for _ in 0..2 {
+            let mut lib = open();
+            lib.wish(Wish::SignIn);
+            lib.wish(Wish::Pick);
+            lib.wish(Wish::Catalog);
+            assert!(lib.asking.is_none() && !lib.can_connect());
+            assert!(lib.drive().is_none() && lib.controls.expired);
+            for t in 0..10 { pass(&mut lib, f64::from(t)); }
+            assert!(!lib.google.as_ref().unwrap().is_waiting());
+            lib.clean_copies(12, false);
+            assert_eq!(lib.next_copy().unwrap().0, "first pending");
+            assert!(lib.docs.iter().all(|d| d.link.is_none()));
+            assert_eq!(text("before-ui"), "first");
+        }
+        let mut lib = open();
+        let id = lib.next_copy().unwrap().id.clone();
+        lib.decide_copy(&id, true);
+        lib.clean_copies(13, true);
+        assert!(lib.can_connect() && !dir.0.join(".google-revoked").exists());
+        assert!(!dir.0.join("google.state").exists() && google.lock(|g| g.calls.is_empty()));
+    }
+
+    #[test]
+    fn a_revoked_rename_keeps_the_new_title_for_export_even_after_reopening() {
+        for edited in [false, true] {
+            let dir = Temp::new("revoked-rename");
+            let google = fake_google::start(0);
+            google.lock(fake_google::Google::fill_with_samples);
+            let mut lib = linked(&dir, "brief", "one").with_local_google("Test", google.port).with_google_controls();
+            lib.renaming = true;
+            lib.title.replace_text("Unsent title");
+            lib.rename(2);
+            if edited { lib.doc_mut().0.push_str(" more"); }
+            lib.save_now(3);
+            assert_eq!(lib.next_copy().unwrap().title, "Unsent title");
+            // Права кончились между чтением имени и отправкой переименования.
+            google.lock(fake_google::Google::revoke_grant);
+            let mut g = lib.google.take().unwrap();
+            lib.retitle(&mut g, lib.current, "Plan", "Plan", 1.0);
+            lib.google = Some(g);
+            run(&mut lib, &mut 1.0, |l| l.controls.expired);
+            lib.clean_copies(4, false);
+            assert_eq!(lib.next_copy().unwrap().title, "Unsent title");
+            drop(lib);
+            let lib = dir.open().with_google_controls();
+            let d = lib.next_copy().unwrap();
+            assert_eq!(d.title, "Unsent title");
+            assert_eq!(d.0, if edited { "one more" } else { "one" });
+            assert!(d.link.is_none() && d.google_origin());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_rename_denial_is_not_a_revocation_and_respects_a_newer_title() {
+        let dir = Temp::new("denied-rename");
+        let mut lib = linked(&dir, "denied-rename", "one").with_google_controls();
+        let mut g = lib.google.take().unwrap();
+        for (local, expected) in [("submitted", "Plan"), ("newer", "newer")] {
+            lib.doc_mut().title = local.into();
+            let e = Event::Renamed { doc: lib.doc().id.clone(), title: "submitted".into(), done: Err(ApiError::Denied("no".into())) };
+            lib.on_event(&mut g, e, 1., 2, &mut |_| Ok(()));
+            assert_eq!(lib.doc().title, expected);
+            assert!(lib.notice.is_some() && !lib.controls.reviewing && lib.drive.is_some());
+        }
+    }
+
+    #[test]
+    fn unknown_cleanup_state_never_resumes_sync_or_deletes_a_copy() {
+        let dir = Temp::new("cleanup-unknown");
+        let mut lib = linked(&dir, "unknown", "synced").with_google_controls();
+        lib.save_now(1);
+        drop(lib);
+        let marker = dir.0.join(".google-revoked");
+        std::fs::write(&marker, b"not a marker").unwrap();
+        let google = fake_google::start(0);
+        let mut lib = dir.open().with_local_google("Test", google.port).with_google_controls();
+        lib.wish(Wish::Pick);
+        pass(&mut lib, 2.0);
+        assert!(lib.controls.blocked && lib.asking.is_none() && !lib.google.as_ref().unwrap().is_waiting());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"not a marker");
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(dir.0.join("google.state")).unwrap();
+        let lib = dir.open().with_google_controls();
+        assert!(!lib.controls.settle && lib.controls.reviewing);
+        assert_eq!(lib.next_copy().unwrap().0, "synced");
+    }
+
+    #[test]
+    fn partial_sign_out_cannot_resume_sync_after_a_disk_error_or_restart() {
+        let dir = Temp::new("interrupted-sign-out");
+        let google = fake_google::start(0);
+        let mut lib = linked(&dir, "last", "pending").with_local_google("Test", google.port).with_google_controls();
+        let last = lib.doc().id.clone();
+        lib.unlink(&last);
+        let tab = Tab { id: "0".into(), title: "first".into(), state: Sky("saved".into()), notes: vec![] };
+        lib.admit("first".into(), Opened { title: "first".into(), tabs: vec![tab] }, 10);
+        let first = lib.doc().id.clone();
+        lib.save_now(2);
+        let bad = dir.0.join(format!(".{last}.tmp"));
+        std::fs::create_dir(&bad).unwrap();
+        lib.controls.reviewing = true;
+        lib.decide_copy(&last, true);
+        lib.clean_copies(4, true);
+        assert!(lib.position(&first).is_none() && lib.position(&last).is_some());
+        assert!(lib.notice.as_ref().unwrap().lines.iter().any(|l| l.contains("already removed")));
+        lib.cancel_cleanup();
+        assert!(lib.controls.reviewing && lib.controls.committed);
+        drop(lib);
+        std::fs::remove_dir(bad).unwrap();
+        let mut lib = dir.open().with_local_google("Test", google.port).with_google_controls();
+        assert!(lib.controls.reviewing && lib.controls.committed);
+        lib.wish(Wish::SignIn);
+        assert!(lib.asking.is_none());
+        assert_eq!(lib.next_copy().unwrap().id, last);
+        lib.decide_copy(&last, false);
+        lib.clean_copies(5, true);
+        run(&mut lib, &mut 1., |l| l.can_connect());
+        assert!(!dir.0.join(".google-sign-out").exists());
+        assert_eq!(google.lock(|g| g.calls["revoke"]), 1);
+    }
+
+    #[test]
     fn an_external_revocation_requires_a_decision_for_every_unconfirmed_change() {
         let dir = Temp::new("google-end");
         let mut lib = linked(&dir, "unchanged", "synced").with_google_controls();
@@ -1395,7 +1555,10 @@ pub(crate) mod tests {
         assert_eq!(lib.opening, ["picked-b"]);
         lib.google = Some(g);
         lib.wish(Wish::Pick);
-        assert!(lib.asking.is_none() && lib.google.as_ref().unwrap().is_signing(), "вход уже есть, объяснять нечего");
+        assert_eq!(lib.asking, Some(Wish::Pick));
+        assert!(!lib.google.as_ref().unwrap().is_signing());
+        lib.proceed();
+        assert!(lib.google.as_ref().unwrap().is_signing());
         lib.sign_out();
         run(&mut lib, &mut 5.0, |l| l.can_connect());
         lib.wish(Wish::Pick);

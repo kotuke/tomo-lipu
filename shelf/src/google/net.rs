@@ -90,6 +90,7 @@ pub struct Api {
     pub hosts: Hosts,
     agent: ureq::Agent,
     keys: Keys,
+    pub(super) cleanup_root: Option<std::path::PathBuf>,
     login: String,
     client: Option<Client>,
     access: RefCell<Access>,
@@ -97,7 +98,7 @@ pub struct Api {
 
 impl Api {
     pub(crate) fn new(hosts: Hosts, keys: Keys) -> Self {
-        Self { hosts, agent: agent(), keys, login: String::new(), client: None, access: RefCell::new(Access::Refresh) }
+        Self { hosts, agent: agent(), keys, cleanup_root: None, login: String::new(), client: None, access: RefCell::new(Access::Refresh) }
     }
 
     /// Доступ к поддельному Google на этом компьютере, для тестов.
@@ -190,7 +191,14 @@ impl Api {
             (200, Some(t)) => t.to_owned(),
             // Только код ошибки обновления, не текст пояснения и не отказ самого Drive.
             (400 | 401, _) if answer.get("error").and_then(Value::as_str) == Some("invalid_grant") => {
-                self.access.replace(Access::Ended(Some(self.keys.delete())));
+                // Не оставляем на диске действующее подключение без ключа и без причины
+                // его исчезновения. Ответ окну может потеряться при аварии процесса.
+                let marked = self.cleanup_root.as_deref().map(crate::privacy::mark_revoked).transpose();
+                let result = match marked {
+                    Ok(_) => self.keys.delete(),
+                    Err(_) => Err(tr!("Couldn’t record the end of Google access. Check the library folder and retry cleanup.").into()),
+                };
+                self.access.replace(Access::Ended(Some(result)));
                 return Err(ApiError::SignIn);
             }
             (400 | 401, _) => return Err(ApiError::SignIn),
@@ -369,6 +377,28 @@ mod tests {
         let api = Api::local(1);
         assert!(api.sign_out().unwrap().contains("myaccount.google.com/connections"));
         assert!(api.keys.read().is_none());
+    }
+
+    #[test]
+    fn recording_revocation_precedes_credential_removal_even_if_the_disk_fails() {
+        let google = fake_google::start(0);
+        google.lock(fake_google::Google::revoke_grant);
+        let dir = crate::library::tests::Temp::new("mark-before-delete");
+        let marker = dir.0.join(".google-revoked");
+        std::fs::create_dir_all(&marker).unwrap();
+        for (blocked, deny_delete) in [(true, false), (false, true), (false, false)] {
+            let mut api = Api::local(google.port);
+            api.cleanup_root = Some(dir.0.clone());
+            api.keys.deny_delete = deny_delete;
+            assert_eq!(api.access(), Err(ApiError::SignIn));
+            assert_eq!(api.take_access_ended().unwrap().is_err(), blocked || deny_delete);
+            assert_eq!(api.keys.read().is_some(), blocked || deny_delete);
+            if blocked {
+                std::fs::remove_dir(&marker).unwrap();
+            } else {
+                assert!(std::fs::read(&marker).unwrap().is_empty());
+            }
+        }
     }
 
     #[test]

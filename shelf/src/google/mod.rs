@@ -359,6 +359,7 @@ pub(crate) struct Google<C> {
     app: &'static str,
     hosts: Hosts,
     keys: Keys,
+    pub(crate) cleanup_root: Option<std::path::PathBuf>,
     client: Option<Client>,
     jobs: Option<Sender<Job<C>>>,
     sender: Sender<Reply<C>>,
@@ -435,6 +436,7 @@ impl<C> Google<C> {
             app,
             hosts,
             keys: Keys::new(store, app),
+            cleanup_root: None,
             client,
             jobs: None,
             sender,
@@ -457,6 +459,10 @@ impl<C> Google<C> {
     /// Без этого файла приложение собрали не для работы с Google.
     pub fn has_client(&self) -> bool {
         self.client.is_some()
+    }
+
+    pub(crate) fn forget_revoked_login(&self) -> Result<(), String> {
+        self.keys.delete()
     }
 
     pub fn next_event(&mut self) -> Option<Event<C>> {
@@ -545,6 +551,7 @@ impl<C: Send + 'static> Google<C> {
         let jobs = self.jobs.get_or_insert_with(|| {
             let (jobs, work) = channel();
             let mut api = Api::new(self.hosts.clone(), self.keys.clone());
+            api.cleanup_root.clone_from(&self.cleanup_root);
             if let Some(c) = &self.client {
                 api.client(c.clone());
             }
