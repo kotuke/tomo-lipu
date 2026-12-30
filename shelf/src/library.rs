@@ -243,6 +243,10 @@ pub struct Doc<B: Body> {
     pub link: Option<Link<B::Cloud>>,
     /// Копия из каталога Google, даже после отключения синхронизации.
     pub from_catalog: bool,
+    /// Не теряем происхождение после отвязки, смены аккаунта или потери права записи.
+    pub(crate) from_google: bool,
+    /// Исходно скачан, а не создан пользователем на этом компьютере.
+    pub(crate) downloaded: bool,
     /// Файл в iCloud Drive, который документ правит на месте.
     pub file: Option<FileLink>,
     /// Первая отправка: до ответа сервера нельзя ни считать файл своим, ни забывать путь.
@@ -258,7 +262,12 @@ pub struct Doc<B: Body> {
 impl<B: Body> Doc<B> {
     pub fn new(id: impl Into<String>, title: impl Into<String>, modified: i64, body: B) -> Self {
         let seen = body.revision();
-        Self { hold: None, id: id.into(), title: title.into(), modified, link: None, from_catalog: false, file: None, upload: None, body, seen, dirty: true, leaving: false }
+        Self { hold: None, id: id.into(), title: title.into(), modified, link: None, from_catalog: false, from_google: false, downloaded: false, file: None, upload: None, body, seen, dirty: true, leaving: false }
+    }
+
+    /// Загружен из Google или синхронизировался с ним, даже если уже стал отдельной копией.
+    pub fn google_origin(&self) -> bool {
+        self.downloaded || self.from_google || self.from_catalog || self.link.is_some()
     }
 
     pub(crate) fn held(&self) -> bool {
@@ -312,6 +321,8 @@ impl<B: Body> Doc<B> {
             "title": self.title.clone(),
             "modified": self.modified,
             "fromCatalog": self.from_catalog,
+            "fromGoogle": self.google_origin(),
+            "googleDownload": self.downloaded,
             "body": self.body.save(),
         });
         if let (Some((before, pending)), Some(fields)) = (checkpoint, v.as_object_mut()) {
@@ -363,6 +374,8 @@ impl<B: Body> Doc<B> {
         doc.hold = hold;
         doc.dirty = false;
         doc.from_catalog = v.get("fromCatalog").and_then(Value::as_bool).unwrap_or(false);
+        doc.downloaded = v.get("googleDownload").and_then(Value::as_bool).unwrap_or(false);
+        doc.from_google = link.is_some() || v.get("fromGoogle").and_then(Value::as_bool).unwrap_or(false);
         doc.link = link;
         let seen = doc.seen;
         doc.file = v.get("file").map(|f| FileLink::load(f, seen).ok_or(())).transpose().ok()?;
@@ -426,6 +439,7 @@ pub struct Library<B: Body> {
     /// `None`, пока Google не подключили.
     pub(crate) drive: Option<Drive>,
     pub(crate) drive_dirty: bool,
+    pub(crate) controls: crate::privacy::Controls,
     /// Окошко объясняет, зачем нужен вход в Google, и ждёт согласия.
     pub(crate) asking: Option<Wish>,
     /// Файлы, которые сейчас скачиваются из Google.
@@ -523,6 +537,7 @@ impl<B: Body> Library<B> {
             putting: Putting::default(),
             drive: None,
             drive_dirty: false,
+            controls: Default::default(),
             asking: None,
             opening: Vec::new(),
             wanted: None,
@@ -677,6 +692,7 @@ impl<B: Body> Library<B> {
             || self.joining.shown
             || self.putting.doc.is_some()
             || self.asking.is_some()
+            || self.controls.reviewing
             || self.confirm_delete.is_some()
             || self.notice.is_some()
             || self.updates.as_ref().is_some_and(|u| u.shown)
@@ -789,7 +805,7 @@ impl<B: Body> Library<B> {
         &mut self.docs[self.current]
     }
 
-    fn file(&self, id: &str) -> Option<PathBuf> {
+    pub(crate) fn file(&self, id: &str) -> Option<PathBuf> {
         Some(self.folder.as_ref()?.join(format!("{id}.json")))
     }
 
@@ -951,6 +967,7 @@ impl<B: Body> Library<B> {
                 // При первом изменении файла без права записи оставляем отдельную копию.
                 // Даже если права потом вернутся, эти правки не уйдут в оригинал сами.
                 if d.link.as_ref().is_some_and(|l| self.drive.as_ref().is_some_and(|drive| drive.read_only(&l.file))) {
+                    d.from_google = true;
                     d.link = None;
                     self.notice = Some(Notice {
                         title: tr!("Editing a local copy").into(),
@@ -995,12 +1012,21 @@ impl<B: Body> Library<B> {
             let path = folder.join(DRIVE_FILE);
             // Теперь здесь ещё и режим разрешений: прерывание записи не должно обнулить его.
             let result = match &self.drive {
+                Some(d) if self.controls.enabled => folder.write(DRIVE_FILE, &d.connection_only().to_text()),
                 Some(d) => folder.write(DRIVE_FILE, &d.to_text()),
                 None => match fs::remove_file(path) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                     other => other,
                 },
             };
+            let result = result.and_then(|()| {
+                if self.controls.enabled {
+                    for old in [OLD_DRIVE_FILE, ".drive.state.tmp", ".google.state.tmp"] {
+                        crate::privacy::remove(&folder.join(old))?;
+                    }
+                }
+                Ok(())
+            });
             if let Err(e) = result {
                 self.drive_dirty = true;
                 failed = Some(e);
@@ -1027,7 +1053,7 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn unsaved(&self) -> bool {
-        self.folder.is_some() && self.docs.iter().any(|d| d.dirty && !d.leaving)
+        self.folder.is_some() && (self.controls.enabled && self.drive_dirty || self.docs.iter().any(|d| d.dirty && !d.leaving))
     }
 
     /// Последнее сохранение перед выходом, без ожидания паузы.

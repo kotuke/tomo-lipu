@@ -2,7 +2,7 @@
 //!
 //! У Google это либо плоский список выбранных файлов, либо дерево из метаданных Диска (`catalog`).
 //!
-//! Список приходит целиком и хранится рядом с документами: дерево видно сразу после запуска и без сети.
+//! По умолчанию дерево хранится рядом с документами; в строгом режиме — только в памяти.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -252,6 +252,10 @@ impl Drive {
     pub(crate) fn reveal(&mut self, id: &str) {
         let path: Vec<_> = self.above(id).map(|f| f.id.clone()).collect();
         self.open.extend(path);
+    }
+
+    pub(crate) fn connection_only(&self) -> Self {
+        Self { account: self.account.clone(), catalog: self.catalog, ..Self::default() }
     }
 
     pub(crate) fn to_text(&self) -> String {

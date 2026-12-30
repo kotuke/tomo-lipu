@@ -86,6 +86,7 @@ pub struct Google {
     /// На странице входа сняли галочку с доступа.
     pub withheld: bool,
     token: u32,
+    revoked: bool,
     scope: String,
     /// Войти могут два приложения сразу.
     challenges: Vec<String>,
@@ -165,6 +166,12 @@ impl Google {
         self.token += 1;
     }
 
+    /// Владелец отозвал разрешения в браузере. Возобновить их можно только новым входом.
+    pub fn revoke_grant(&mut self) {
+        self.expire_access();
+        self.revoked = true;
+    }
+
     fn count(&mut self, what: &str) {
         *self.calls.entry(what.to_owned()).or_default() += 1;
     }
@@ -215,6 +222,7 @@ impl Google {
                 if !self.challenges.contains(&proof) || get("code") != "the/code" {
                     return bad("invalid_grant");
                 }
+                self.revoked = false;
                 Ok(json!({
                     "access_token": access,
                     "refresh_token": "refresh",
@@ -222,7 +230,7 @@ impl Google {
                     "scope": self.scope.clone(),
                 }))
             }
-            "refresh_token" if get("refresh_token") == "refresh" => {
+            "refresh_token" if !self.revoked && get("refresh_token") == "refresh" => {
                 Ok(json!({ "access_token": access, "expires_in": 3599 }))
             }
             _ => bad("invalid_grant"),
@@ -321,13 +329,19 @@ impl Google {
             "/token" => self.give_token(body),
             "/revoke" => {
                 self.count("revoke");
-                Ok(json!({}))
+                if method == "POST" && query.is_empty() && parse_query(body).get("token").is_some_and(|t| t == "refresh") {
+                    Ok(json!({}))
+                } else {
+                    bad("invalid_token")
+                }
             }
             _ if auth != format!("Bearer access-{}", self.token) => Err((401, "Invalid Credentials".into())),
             _ => self.api(method, path, query, &parse_owned(body).unwrap_or(Value::Null)),
         };
         match done {
             Ok(v) => (200, String::new(), v.to_string()),
+            // В OAuth код ошибки — строка в корне, а не сообщение Drive.
+            Err((code, why)) if matches!(path, "/token" | "/revoke") => (code, String::new(), json!({ "error": why }).to_string()),
             Err((code, why)) => (code, String::new(), json!({ "error": { "code": code, "message": why } }).to_string()),
         }
     }

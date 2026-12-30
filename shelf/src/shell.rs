@@ -349,7 +349,8 @@ pub trait Shell: Sized + 'static {
         for (ext, name) in kind.copies {
             options = options.filter(*name, &[*ext]);
         }
-        tx.save_file(options, move |s: &mut Self, picked, _| {
+        let reviewing = lib.controls.reviewing;
+        tx.save_file(options, move |s: &mut Self, picked, tx| {
             let done = match picked {
                 Ok(Some(path)) => s.export_to(&id, &path),
                 Ok(None) => return,
@@ -357,6 +358,9 @@ pub trait Shell: Sized + 'static {
             };
             if let Err(e) = done {
                 s.library_mut().notice = Some(failure(tr!("Can’t export"), &e));
+            } else if reviewing {
+                s.library_mut().decide_copy(&id, true);
+                tx.request_poll();
             }
         });
     }
@@ -453,7 +457,12 @@ pub trait Shell: Sized + 'static {
     /// Спрашивает, в какую папку сервера положить документ.
     fn ask_folder(&mut self, id: String, tx: &mut Tx) {
         self.settle(tx);
-        self.library_mut().ask_folder(id);
+        let lib = self.library_mut();
+        if lib.controls.enabled && lib.position(&id).is_some_and(|i| lib.docs[i].google_origin()) {
+            lib.notice = Some(failure(tr!("Can’t save to the server"), tr!("Google copies can’t be uploaded directly. Use Export to save a file on this computer.")));
+            return;
+        }
+        lib.ask_folder(id);
         tx.focus(FOLDER_FIELD, true);
         tx.request_poll();
     }
@@ -605,7 +614,25 @@ pub trait Shell: Sized + 'static {
     }
 
     fn sign_out(&mut self, tx: &mut Tx) {
-        self.library_mut().sign_out();
+        self.settle(tx);
+        let lib = self.library_mut();
+        if lib.controls.reviewing || lib.google.as_ref().is_some_and(|g| g.signing_out) { return; }
+        if lib.controls.enabled && lib.docs.iter().any(Doc::google_origin) {
+            lib.save_now(tx.unix_ms());
+            lib.controls.reviewing = true;
+            lib.closing = None;
+        } else {
+            lib.sign_out();
+        }
+        tx.request_poll();
+    }
+
+    fn remove_google_copies(&mut self, confirmed: bool, tx: &mut Tx) {
+        self.settle(tx);
+        if self.library_mut().clean_copies(tx.unix_ms(), confirmed) {
+            tx.blur();
+            self.enter(tx);
+        }
         tx.request_poll();
     }
 
@@ -631,6 +658,10 @@ pub trait Shell: Sized + 'static {
     fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         let mut changed = self.tick(t, tx);
         changed |= self.library_mut().tick(t, tx);
+        if std::mem::take(&mut self.library_mut().controls.settle) {
+            self.remove_google_copies(false, tx);
+            changed = true;
+        }
         changed |= self.library_mut().updates.as_mut().is_some_and(|u| u.tick(t, tx));
         let arrived = std::mem::take(&mut self.library_mut().arrived);
         for (file, found) in arrived {
@@ -701,6 +732,10 @@ pub trait Shell: Sized + 'static {
 
     /// Приложение закрывают. `true`, если стоит оставить окно открытым.
     fn hold(&mut self, tx: &mut Tx) -> bool {
+        if self.library().google.as_ref().is_some_and(|g| g.signing_out) {
+            tx.request_poll();
+            return true;
+        }
         if self.editing_on_exit(tx) {
             return true;
         }
@@ -801,7 +836,7 @@ pub trait Shell: Sized + 'static {
     }
 
     fn restart_to_update(&mut self, tx: &mut Tx) {
-        if self.editing_on_exit(tx) {
+        if self.library().google.as_ref().is_some_and(|g| g.signing_out) || self.editing_on_exit(tx) {
             return;
         }
         // При ошибке записи оставляем окно открытым и показываем причину вместо перезапуска.

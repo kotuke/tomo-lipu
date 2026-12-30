@@ -308,7 +308,10 @@ pub(crate) enum Event<C> {
     Authorized(auth::Grant),
     /// Вход удался. Здесь же файлы, которые человек выбрал.
     SignedIn(Vec<String>, String),
-    SignedOut,
+    /// Предупреждение, если не удалось удалить ключ или Google не подтвердил отзыв.
+    SignedOut(Option<String>),
+    /// Google отклонил ключ обновления. Предупреждение только при ошибке удаления.
+    AccessEnded(Option<String>),
     SignInFailed(String),
     Listed(Result<Listing, ApiError>),
     Opened { file: String, found: Result<Opened<C>, ApiError> },
@@ -344,6 +347,13 @@ struct Attempt {
     replies: Receiver<Login>,
 }
 
+/// Один ответ на одно задание. Между результатом и уведомлением об отзыве
+/// нельзя успеть принять новый вход или потерять уведомление при остановке потока.
+struct Reply<C> {
+    event: Event<C>,
+    ended: Option<Result<(), String>>,
+}
+
 /// Вход и фоновый поток. Поток запускается, когда впервые понадобится.
 pub(crate) struct Google<C> {
     app: &'static str,
@@ -351,8 +361,9 @@ pub(crate) struct Google<C> {
     keys: Keys,
     client: Option<Client>,
     jobs: Option<Sender<Job<C>>>,
-    sender: Sender<Event<C>>,
-    events: Receiver<Event<C>>,
+    sender: Sender<Reply<C>>,
+    events: Receiver<Reply<C>>,
+    ended: Option<Result<(), String>>,
     /// Сколько ответов ещё придёт.
     pending: usize,
     /// Флаг, который прерывает начатый вход.
@@ -378,8 +389,8 @@ pub fn wake() {
     }
 }
 
-fn tell<C>(to: &Sender<Event<C>>, e: Event<C>) -> bool {
-    let sent = to.send(e).is_ok();
+fn tell<C>(to: &Sender<Reply<C>>, reply: Reply<C>) -> bool {
+    let sent = to.send(reply).is_ok();
     wake();
     sent
 }
@@ -428,6 +439,7 @@ impl<C> Google<C> {
             jobs: None,
             sender,
             events,
+            ended: None,
             pending: 0,
             signing: None,
             signing_out: false,
@@ -448,9 +460,13 @@ impl<C> Google<C> {
     }
 
     pub fn next_event(&mut self) -> Option<Event<C>> {
-        if let Ok(e) = self.events.try_recv() {
+        if let Some(result) = self.ended.take() {
+            return Some(Event::AccessEnded(result.err()));
+        }
+        if let Ok(reply) = self.events.try_recv() {
             self.pending = self.pending.saturating_sub(1);
-            return Some(e);
+            self.ended = reply.ended;
+            return Some(reply.event);
         }
         // При смене разрешений прежние задания должны закончиться со старым ключом.
         if self.pending > 0 {
@@ -464,11 +480,11 @@ impl<C> Google<C> {
     }
 
     pub fn is_draining(&self) -> bool {
-        self.pending > 0
+        self.pending > 0 || self.ended.is_some()
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.pending > 0 || self.is_signing()
+        self.is_draining() || self.is_signing()
     }
 
     pub fn is_signing(&self) -> bool {
@@ -537,7 +553,14 @@ impl<C: Send + 'static> Google<C> {
                 // Поток заканчивается вместе с полкой: у канала не остаётся отправителя.
                 let mut catalog = drive::Catalog::default();
                 while let Ok(job) = work.recv() {
-                    if !tell(&to, run::<B, C>(&mut api, &mut catalog, job)) {
+                    let event = run::<B, C>(&mut api, &mut catalog, job);
+                    // Даже если после успешной отправки не удалась необязательная сверка,
+                    // сохраняем и успех отправки, и факт прекращения доступа.
+                    let ended = api.take_access_ended();
+                    if ended.is_some() {
+                        catalog = drive::Catalog::default();
+                    }
+                    if !tell(&to, Reply { event, ended }) {
                         break;
                     }
                 }
@@ -561,8 +584,7 @@ fn run<B, C: Cloud<B>>(api: &mut Api, index: &mut drive::Catalog, job: Job<C>) -
         },
         Job::SignOut => {
             *index = drive::Catalog::default();
-            api.sign_out();
-            Event::SignedOut
+            Event::SignedOut(api.sign_out())
         }
         Job::List { mimes, catalog, account } => {
             api.select(catalog, &account);
@@ -602,14 +624,75 @@ mod tests {
     use super::*;
     use crate::library::tests::Temp;
 
+    fn next(google: &mut Google<Local>) -> Event<Local> {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(event) = google.next_event() {
+                return event;
+            }
+            assert!(std::time::Instant::now() < limit, "нет ответа от фонового потока");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn access_ended_follows_the_failed_job_and_does_not_consume_the_next_reply() {
+        let server = fake_google::start(0);
+        let mut google = Google::<Local>::local("Test", server.port);
+        google.keys.write("not-valid").unwrap();
+        for catalog in [true, false] {
+            google.send::<()>(Job::List { mimes: vec![], catalog, account: String::new() });
+        }
+        assert!(matches!(next(&mut google), Event::Listed(Err(ApiError::SignIn))));
+        assert!(matches!(next(&mut google), Event::AccessEnded(None)));
+        assert!(google.is_waiting());
+        assert!(matches!(next(&mut google), Event::Listed(Err(ApiError::SignIn))));
+        assert!(!google.is_waiting() && google.next_event().is_none());
+        assert!(google.keys.read().is_none());
+    }
+
+    #[test]
+    fn access_ended_reports_a_failed_deletion_before_a_new_login() {
+        let server = fake_google::start(0);
+        let mut google = Google::<Local>::local("Test", server.port);
+        google.keys.deny_delete = true;
+        google.keys.write("not-valid").unwrap();
+        google.send::<()>(Job::List { mimes: vec![], catalog: false, account: String::new() });
+        let (to, replies) = channel();
+        google.signing = Some(Attempt { stop: Arc::new(AtomicBool::new(false)), replies });
+        to.send(Login::Done(Err("cancelled".into()))).unwrap();
+        assert!(matches!(next(&mut google), Event::Listed(Err(ApiError::SignIn))));
+        assert!(google.is_draining());
+        assert!(matches!(next(&mut google), Event::AccessEnded(Some(warning)) if warning.contains("Test – Google")));
+        assert!(!google.is_draining());
+        assert!(matches!(next(&mut google), Event::SignInFailed(_)));
+    }
+
+    #[test]
+    fn sign_out_delivers_its_own_warning_even_when_the_worker_stops() {
+        let server = fake_google::start(0);
+        let mut google = Google::<Local>::local("Test", server.port);
+        google.keys.deny_delete = true;
+        google.send::<()>(Job::SignOut);
+        google.jobs = None;
+        assert!(matches!(next(&mut google), Event::SignedOut(Some(warning)) if warning.contains("Google confirmed")));
+        assert!(!google.is_waiting() && google.next_event().is_none());
+        assert_eq!(server.lock(|g| g.calls["revoke"]), 1);
+    }
+
     #[test]
     fn the_client_comes_from_the_bundle() {
         let app = Temp::new("bundle");
-        let exe = app.0.join("Contents/MacOS/Leko");
+        let (program, resources) = if cfg!(windows) {
+            ("Leko.exe", "")
+        } else {
+            ("Contents/MacOS/Leko", "Contents/Resources")
+        };
+        let exe = app.0.join(program);
         assert!(built_in(&exe).is_none());
-        fs::create_dir_all(app.0.join("Contents/Resources")).unwrap();
+        fs::create_dir_all(app.0.join(resources)).unwrap();
         let text = r#"{"installed":{"client_id":"i","client_secret":"s"}}"#;
-        fs::write(app.0.join("Contents/Resources").join(CLIENT_FILE), text).unwrap();
+        fs::write(app.0.join(resources).join(CLIENT_FILE), text).unwrap();
         assert_eq!(built_in(&exe).unwrap().id, "i");
     }
 }

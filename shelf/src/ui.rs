@@ -151,6 +151,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(google_dialog(s))
         .children(server_dialog(s))
         .children(folder_dialog(s, cx.window_size().1))
+        .children(cleanup_dialog(s))
         .children(notice_dialog(s))
         .children(updates_dialog(s))
         .children(s.library().dropping.then(|| drop_frame(S::theme())))
@@ -1006,7 +1007,9 @@ fn dialog_with<S: 'static>(
     let line = |t: String| text(t).font(font(13.0, 400.0)).color(muted()).w_full().wrap_anywhere();
     // Самое низкое окно всё равно вмещает окошко целиком, длинный список прокручивается.
     let lines = col().w_full().gap(8.0).max_h(240.0).scroll(rune::ScrollSpec::default()).children(lines.into_iter().map(line));
-    modal(key, 340.0, title, dismiss, std::iter::once(lines).chain(extra).collect(), buttons)
+    // Под русские пояснения OAuth и три действия с несохранённой копией.
+    let width = if matches!(key, "google-dialog" | "google-cleanup") { 410.0 } else { 340.0 };
+    modal(key, width, title, dismiss, std::iter::once(lines).chain(extra).collect(), buttons)
 }
 
 /// Каркас окошка: заголовок, содержимое и кнопки справа внизу.
@@ -1171,6 +1174,8 @@ fn google_dialog<S: Shell>(s: &S) -> Option<El> {
                 vec![
                     tr!("Google doesn’t let {} open this file. It may have been deleted, or access to it ended.", app),
                     tr!("If it’s still in your Drive, choose it in the browser window that opens. The copy on this Mac stays either way.").to_owned(),
+                    access,
+                    copies,
                 ],
             )
         }
@@ -1198,6 +1203,49 @@ fn privacy_link<S: Shell>() -> El {
     let name = tr!("Privacy policy");
     let shown = text(name).font(font(13.0, 500.0)).color(S::theme().accent);
     row().key("privacy").items_center().role("link").label(name).on_press(S::show_privacy).child(shown)
+}
+
+fn cleanup_dialog<S: Shell>(s: &S) -> Option<El> {
+    let lib = s.library();
+    if !lib.controls.reviewing { return None; }
+    let cancel = |s: &mut S| s.library_mut().cancel_cleanup();
+    let mut buttons = Vec::new();
+    if !lib.controls.expired {
+        buttons.push(dialog_button::<S>("cancel-sign-out", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().cancel_cleanup()));
+    }
+    let (title, lines) = if let Some(d) = lib.next_copy() {
+        buttons.push(dialog_button::<S>("skip-copy", "Skip", Color::srgb(0xEDEDF0), ink(), |s, _| {
+            let lib = s.library_mut();
+            if let Some(id) = lib.next_copy().map(|d| d.id.clone()) {
+                lib.decide_copy(&id, false);
+            }
+        }));
+        buttons.push(dialog_button::<S>("export-copy", "Export…", S::theme().accent, white(), |s, tx| {
+            if let Some(id) = s.library().next_copy().map(|d| d.id.clone()) {
+                s.export_doc(id, tx);
+            }
+        }));
+        (tr!("Save your changes?").to_owned(), vec![
+            d.title.clone(),
+            tr!("This copy may contain changes that aren’t in Google. Export it before removal. If you skip it, those changes will be lost when you confirm removal.").into(),
+        ])
+    } else {
+        let expired = lib.controls.expired;
+        if expired && lib.skipped() > 0 {
+            buttons.push(dialog_button::<S>("review-copies", "Review", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().cancel_cleanup()));
+        }
+        let mut lines = vec![tr!("Copies to delete permanently from this library, including disconnected copies: {}. Originals in Google and exported files stay where they are.", lib.docs.iter().filter(|d| d.google_origin()).count())];
+        if lib.skipped() > 0 {
+            lines.push(tr!("Skipped without exporting: {}. Any local changes in them will be lost.", lib.skipped()));
+        }
+        if !expired {
+            lines.push(tr!("Revoking access may sign you out of this app on other devices too.").into());
+        }
+        buttons.push(dialog_button::<S>("confirm-sign-out", "Delete Copies", red(), white(), |s, tx| s.remove_google_copies(true, tx)));
+        let title = if expired { tr!("Delete the remaining copies?") } else { tr!("Sign out of Google?") };
+        (title.to_owned(), lines)
+    };
+    Some(dialog("google-cleanup", title, lines, cancel, buttons))
 }
 
 fn notice_dialog<S: Shell>(s: &S) -> Option<El> {

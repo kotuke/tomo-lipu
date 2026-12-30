@@ -73,7 +73,7 @@ impl<B: Body> Library<B> {
         // Окно, закрытое другими, может проспать сигнал фонового потока, а вход всегда идёт в браузере
         // поверх окна. Поэтому пока ждём ответ, заглядываем сами.
         let mut next = if g.is_waiting() { t + 1.0 } else { f64::INFINITY };
-        if g.signing_out || g.committing || g.is_signing() && g.is_draining() {
+        if self.controls.reviewing || g.signing_out || g.committing || g.is_signing() && g.is_draining() {
             self.google = Some(g);
             return (changed, next);
         }
@@ -149,8 +149,10 @@ impl<B: Body> Library<B> {
                 });
                 return NEVER;
             }
-            // Правки есть, но перед отправкой нужен свежий взгляд. Версию помечаем проверенной.
-            l.clean = Some(d.seen.wrapping_add(1));
+            // Сверку с локальной базой прошли, но из сети ещё ничего не пришло.
+            // Нельзя подставлять следующую ревизию в clean: после ещё одной правки
+            // несохранённый документ выглядел бы готовым к удалению при отзыве.
+            l.pulled = Some(f64::NEG_INFINITY);
         }
         let due = match (l.fails > 0, ours, current) {
             (true, true, _) | (true, _, true) => l.next,
@@ -168,11 +170,25 @@ impl<B: Body> Library<B> {
 
     fn on_event(&mut self, g: &mut Google<Cl<B>>, e: Event<Cl<B>>, t: f64, now: i64, browse: Browse) {
         let cant_connect = tr!("Can’t connect to Google");
-        if g.signing_out && !matches!(e, Event::SignedOut) {
+        if (g.signing_out || self.controls.expired) && !matches!(e, Event::SignedOut(_)) {
             return;
         }
         match e {
-            Event::SignedOut => g.signing_out = false,
+            Event::SignedOut(warning) => {
+                g.signing_out = false;
+                if let Some(line) = warning {
+                    self.notice = notice(tr!("Check Google access"), line);
+                }
+            }
+            Event::AccessEnded(warning) => {
+                if self.controls.enabled {
+                    g.cancel_sign_in();
+                    g.verified = false;
+                    self.access_ended(warning);
+                } else {
+                    self.notice = notice(tr!("Check Google access"), warning.unwrap_or_else(|| tr!("Sign in to Google again.").into()));
+                }
+            }
             Event::Browse(url) => {
                 if let Err(e) = browse(&url) {
                     g.cancel_sign_in();
@@ -201,6 +217,7 @@ impl<B: Body> Library<B> {
                     let Some(l) = &mut doc.link else { continue };
                     // После смены аккаунта прежние правки остаются отдельной местной копией.
                     if (!l.account.is_empty() && !l.account.eq_ignore_ascii_case(&account)) || (reconnect && l.account.is_empty()) {
+                        doc.from_google = true;
                         doc.link = None;
                         doc.dirty = true;
                         continue;
@@ -499,6 +516,7 @@ impl<B: Body> Library<B> {
                 d.from_catalog = drive.catalog;
             }
             link.clean = Some(d.seen);
+            d.downloaded = true;
             d.link = Some(link);
         }
         if !lines.is_empty() {
@@ -536,7 +554,7 @@ impl<B: Body> Library<B> {
 
     /// Предлагать ли подключить Google. Пока вход открыт в браузере, об этом говорит строка внизу.
     pub(crate) fn can_connect(&self) -> bool {
-        self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing() && !g.committing && !g.signing_out)
+        !self.controls.reviewing && self.drive.is_none() && self.google.as_ref().is_some_and(|g| g.has_client() && !g.is_signing() && !g.committing && !g.signing_out)
     }
 
     fn keep_drive(&mut self) {
@@ -600,13 +618,16 @@ impl<B: Body> Library<B> {
     /// покажет `asking`, а продолжит [`Self::proceed`].
     pub(crate) fn wish(&mut self, wish: Wish) {
         let Some(mut g) = self.google.take() else { return };
-        if g.signing_out || g.committing || wish == Wish::Catalog && !g.allow_catalog {
+        if self.controls.reviewing || g.signing_out || g.committing || wish == Wish::Catalog && !g.allow_catalog {
             self.google = Some(g);
             return;
         }
         if g.has_client() {
             match wish {
                 Wish::Pick if self.catalog() => self.refresh_drive(),
+                // После выхода нельзя использовать оставшийся в хранилище ключ,
+                // даже если прежний клиент сохранил его без метки аккаунта.
+                Wish::Upload(_) if self.controls.enabled && !self.is_connected() => self.asking = Some(wish),
                 // Возможно, вход уже есть. Если нет, о нём спросит `created`.
                 Wish::Upload(id) => self.create(&mut g, &id),
                 Wish::Pick if self.is_connected() => self.sign_in(&mut g, Wish::Pick),
@@ -636,6 +657,7 @@ impl<B: Body> Library<B> {
         let Some(g) = &mut self.google else { return };
         if g.signing_out { return; }
         g.cancel_sign_in();
+        self.closing = None;
         g.signing_out = true;
         g.committing = false;
         g.verified = false;
@@ -661,6 +683,7 @@ impl<B: Body> Library<B> {
     /// Документ остаётся на этом компьютере, файл в Google, iCloud или на сервере больше не меняется.
     pub(crate) fn unlink(&mut self, id: &str) {
         if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+            d.from_google |= d.link.is_some();
             d.link = None;
             d.file = None;
             d.dirty = true;
@@ -1061,6 +1084,111 @@ pub(crate) mod tests {
         assert_eq!(text("new-First"), "one");
         lib.unlink("a");
         assert!(lib.status().is_none());
+    }
+
+    #[test]
+    fn a_stale_credential_alone_cannot_authorize_an_upload_after_sign_out() {
+        let dir = Temp::new("sign-out-upload");
+        let mut lib = dir.open().with_google_controls();
+        connect(&mut lib);
+        lib.wish(Wish::Upload("a".into()));
+        assert!(matches!(lib.asking, Some(Wish::Upload(_))));
+        assert!(lib.creating.is_empty() && !lib.google.as_ref().unwrap().is_waiting());
+    }
+
+    #[test]
+    fn strict_storage_drops_the_tree_and_legacy_caches_but_keeps_the_mode() {
+        let dir = Temp::new("google-tree");
+        let mut lib = linked(&dir, "tree-file", "offline");
+        let drive = lib.drive.as_mut().unwrap();
+        drive.catalog = true;
+        drive.fill(listing(&[("private-folder", "", true), ("tree-file", "private-folder", false)]));
+        drive.toggle("private-folder");
+        lib.keep_drive();
+        lib.save_now(2);
+        let cache = dir.0.join("google.state");
+        assert!(std::fs::read_to_string(&cache).unwrap().contains("private-folder"));
+        let mut lib = dir.open().with_google_controls();
+        let old = ["drive.state", ".google.state.tmp", ".drive.state.tmp"];
+        for name in old { std::fs::write(dir.0.join(name), "old list").unwrap(); }
+        assert!(!lib.drive().unwrap().loaded);
+        lib.drive.as_mut().unwrap().fill(listing(&[("private-folder", "", true), ("tree-file", "private-folder", false)]));
+        lib.save_now(3);
+        let saved = std::fs::read_to_string(cache).unwrap();
+        assert!(!saved.contains("private-folder") && !saved.contains("tree-file"));
+        assert!(old.iter().all(|name| !dir.0.join(name).exists()));
+        let restored = dir.open();
+        assert!(restored.catalog() && restored.drive().unwrap().account == "alex@example.com");
+        assert!(restored.docs.iter().any(|d| d.google_origin() && d.0 == "offline"));
+    }
+
+    #[test]
+    fn an_external_revocation_requires_a_decision_for_every_unconfirmed_change() {
+        let dir = Temp::new("google-end");
+        let mut lib = linked(&dir, "unchanged", "synced").with_google_controls();
+        let synced = lib.doc().id.clone();
+        let mut g = lib.google.take().unwrap();
+        let mut ids = Vec::new();
+        for name in ["pending", "unlinked", "renamed", "original"] {
+            let tab = Tab { id: "0".into(), title: name.into(), state: Sky("before".into()), notes: vec![] };
+            lib.admit(name.into(), Opened { title: name.into(), tabs: vec![tab] }, 10);
+            let id = lib.doc().id.clone();
+            match name {
+                "pending" => lib.doc_mut().0.push_str(" edit"),
+                "unlinked" => lib.unlink(&id),
+                "renamed" => lib.doc_mut().title.push('!'),
+                _ => lib.doc_mut().downloaded = false,
+            }
+            ids.push(id);
+        }
+        lib.save_now(11);
+        lib.on_event(&mut g, Event::AccessEnded(Some("remove key manually".into())), 3.0, 12, &mut |_| Ok(()));
+        lib.google = Some(g);
+        assert!(lib.notice.as_ref().unwrap().lines.iter().any(|s| s == "remove key manually"));
+        assert!(lib.controls.settle);
+        lib.clean_copies(13, false);
+        assert!(!lib.can_connect() && lib.drive().is_none() && !dir.0.join("google.state").exists());
+        assert!(lib.position(&synced).is_none() && !dir.0.join(format!("{synced}.json")).exists());
+        assert!(lib.docs.iter().all(|d| d.link.is_none()));
+        let mut lib = dir.open().with_google_controls();
+        assert!(lib.controls.reviewing && lib.controls.expired);
+        for id in &ids { assert!(lib.docs[lib.position(id).unwrap()].google_origin()); }
+        let pending = lib.position(&ids[0]).unwrap();
+        assert_eq!(lib.docs[pending].0, "before edit");
+        lib.cancel_cleanup();
+        assert!(lib.controls.reviewing, "закрытие окна не разрешает синхронизацию");
+        while let Some(d) = lib.next_copy() {
+            let id = d.id.clone();
+            lib.decide_copy(&id, true);
+        }
+        lib.docs[pending].0.push('!');
+        assert!(!lib.clean_copies(14, true), "нельзя удалить более новую редакцию");
+        assert_eq!(lib.next_copy().unwrap().id, ids[0]);
+        lib.decide_copy(&ids[0], false);
+        assert_eq!(lib.skipped(), 1);
+        lib.clean_copies(15, true);
+        assert!(!lib.controls.reviewing);
+        let restored = dir.open();
+        assert_eq!(restored.docs.len(), 1);
+        assert_eq!(restored.doc().0, "local");
+    }
+
+    #[test]
+    fn a_failed_removal_keeps_the_copy_and_does_not_claim_success() {
+        let dir = Temp::new("google-remove-error");
+        let mut lib = linked(&dir, "end-retry", "synced").with_google_controls();
+        lib.save_now(2);
+        let id = lib.doc().id.clone();
+        let tmp = dir.0.join(format!(".{id}.tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        lib.controls.reviewing = true;
+        assert!(!lib.clean_copies(3, true));
+        assert!(lib.notice.is_some() && lib.controls.reviewing && lib.drive.is_some());
+        assert_eq!(lib.doc().id, id);
+        std::fs::remove_dir(tmp).unwrap();
+        assert!(lib.clean_copies(4, true));
+        assert!(!lib.controls.reviewing && lib.drive.is_none() && lib.google.unwrap().signing_out);
+        assert!(dir.open().position(&id).is_none());
     }
 
     #[test]
