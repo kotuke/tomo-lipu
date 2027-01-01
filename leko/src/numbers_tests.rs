@@ -51,11 +51,75 @@ fn every_table_becomes_a_sheet() {
     let b = open(&file());
     let names: Vec<&str> = b.sheet.pages().iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["Budget", "Notes – Left", "Notes – Right"]);
+    let sources: Vec<_> = b.sheet.pages().iter().map(|p| p.numbers.as_ref().unwrap()).collect();
+    let titles: Vec<_> = sources.iter().map(|s| (s.sheet_name.as_str(), s.table_name.as_str())).collect();
+    assert_eq!(titles, [("Budget", "Costs"), ("Notes", "Left"), ("Notes", "Right")]);
+    assert_ne!(sources[0].sheet_id, sources[1].sheet_id);
+    assert_eq!(sources[1].sheet_id, sources[2].sheet_id);
+    assert_ne!(sources[1].table_id, sources[2].table_id);
     let s = &b.sheet;
     assert_eq!((s.input(at("B4")), s.display(at("B4")).as_str()), ("=SUM(B2:B3)", "1285.5"));
     assert_eq!((s.input(at("C2")), s.display(at("C2")).as_str()), ("=B2/$B$4", "93.3%"));
     assert!(s.style(at("A1")).bold && s.style(at("C1")).fill.is_some(), "шапка выделена");
     assert_eq!(b.widths()[0], 150.0);
+}
+
+#[test]
+fn many_tables_keep_their_identity_after_local_and_file_saves() {
+    let name = "Длинное название листа на весь учебный год";
+    let mut doc = Document::new_spreadsheet(name, "Период 1", 3, 3).unwrap();
+    for n in 2..=32 {
+        doc.sheet_mut(name).unwrap().add(iwork::Table::new(format!("Период {n}"), 3, 3).at(0.0, 200.0 * n as f32)).unwrap();
+    }
+    let bytes = saved(&doc).unwrap();
+    let mut b = open(&bytes);
+    let native = &doc.sheets()[0];
+    assert_eq!(b.sheet.pages().len(), 32);
+    assert!(shelf::Body::contains(&b, "учебный год"));
+    assert!(shelf::Body::contains(&b, "период 32"));
+    let names: HashSet<_> = b.sheet.pages().iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names.len(), 32);
+    for i in [0, 15, 31] {
+        b.sheet.on(i, |s| s.set(at("B2"), format!("Правка {i}")));
+    }
+    let local = <Book as shelf::Body>::load(&shelf::Body::save(&b)).unwrap();
+    let back = open(&shelf::Body::update(&local, bytes, "").unwrap());
+    for book in [&local, &back] {
+        assert_eq!(book.sheet.pages().len(), 32);
+        for (i, page) in book.sheet.pages().iter().enumerate() {
+            let source = page.numbers.as_ref().unwrap();
+            assert_eq!(source.sheet_id, native.identifier);
+            assert_eq!(source.table_id, native.drawables[i]);
+            assert_eq!(source.sheet_name, name);
+            assert_eq!(source.table_name, format!("Период {}", i + 1));
+            assert_eq!(page.input(at("B2")), if [0, 15, 31].contains(&i) { format!("Правка {i}") } else { String::new() });
+        }
+    }
+    let xlsx = open(&shelf::Body::export(&back, "").unwrap());
+    assert!(xlsx.sheet.pages().iter().all(|p| p.numbers.is_none()));
+}
+
+#[test]
+fn old_copies_still_update_but_a_different_source_is_refused() {
+    let bytes = file();
+    let mut pages = open(&bytes).sheet.pages().to_vec();
+    for page in &mut pages {
+        page.numbers = None;
+    }
+    let data = shelf::Body::save(&Book::new(Sheet::from_pages(pages)));
+    assert!(data.get("sheets").unwrap().as_array().unwrap().iter().all(|p| p.get("numbers").is_none()));
+    let mut old = <Book as shelf::Body>::load(&data).unwrap();
+    old.sheet.on(2, |s| s.set(at("B2"), "7"));
+    let out = open(&shelf::Body::update(&old, bytes.clone(), "").unwrap());
+    assert_eq!(out.sheet.pages()[2].input(at("B2")), "7");
+    assert_eq!(page_ids([u64::MAX, 1, 2, u64::MAX - 1].into_iter()), [3, 1, 2, 4]);
+    let mut source = out.sheet.pages()[2].numbers.clone().unwrap();
+    source.sheet_id = u64::MAX - 1;
+    source.table_id = u64::MAX;
+    old.sheet.set_numbers_table(2, source.clone());
+    let changed = <Book as shelf::Body>::load(&shelf::Body::save(&old)).unwrap();
+    assert_eq!(changed.sheet.pages()[2].numbers.as_ref(), Some(&source));
+    assert!(shelf::Body::update(&changed, bytes, "").is_err());
 }
 
 #[test]
@@ -314,7 +378,7 @@ fn spreadsheets(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn round_trip_matches(before: &Book, after: &Book) -> bool {
     super::super::is_same(before, after)
         && before.sheet.pages().iter().zip(after.sheet.pages()).all(|(x, y)| {
-            positions(x, y).into_iter().all(|p| x.display(p) == y.display(p))
+            x.numbers == y.numbers && positions(x, y).into_iter().all(|p| x.display(p) == y.display(p))
         })
 }
 
@@ -373,6 +437,67 @@ fn real_spreadsheets() {
     println!("Обычные правки: верно {good}, отказов {refused}, расхождений {bad}");
     assert_eq!(bad, 0);
     assert!(good > 0, "не проверена ни одна запись Numbers");
+}
+
+/// Леко показывает неподдерживаемые формулы как обычные числа. Место правки
+/// выбираем по оригиналу и сверяем сами формулы iWork, включая эти ячейки.
+#[test]
+#[ignore = "нужны файлы Numbers"]
+fn editing_literals_keeps_native_formulas() {
+    let dir = std::path::PathBuf::from(std::env::var("OFFICE").unwrap());
+    let (mut books, mut total, mut unsupported) = (0, 0, 0);
+    for path in spreadsheets(&dir) {
+        let name = path.file_stem().unwrap().to_string_lossy();
+        let bytes = std::fs::read(&path).unwrap();
+        let before = Opened::new(&bytes).unwrap();
+        let mut book = open(&bytes);
+        let mut edits = Vec::new();
+        for (i, table) in before.tables.iter().enumerate() {
+            let page = &book.sheet.pages()[i];
+            let found = page.cells().find(|(p, _, _)| {
+                table.formula(p.row, p.col).is_none() && matches!(page.value(*p), Value::Num(n) if n > 0.0)
+            });
+            let Some((p, _, style)) = found else { continue };
+            let Value::Num(n) = page.value(p) else { continue };
+            book.sheet.on(i, |s| s.set(p, format::exact(n + 1.0, style.format)));
+            edits.push((i, p, n + 1.0));
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        let local = <Book as shelf::Body>::load(&shelf::Body::save(&book)).unwrap();
+        let out = match patch(&local, bytes) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                println!("{name}: отказ: {e}");
+                continue;
+            }
+        };
+        let back = open(&out);
+        for (i, p, n) in edits {
+            assert!(near(&back.sheet.pages()[i].value(p), &Value::Num(n)), "{name}, таблица {i}, {p}");
+        }
+        let after = Opened::new(&out).unwrap();
+        assert_eq!(before.sources, after.sources, "{name}");
+        let mut count = 0;
+        for (i, (a, b)) in before.tables.iter().zip(&after.tables).enumerate() {
+            let formulas = a.formula_cells();
+            assert_eq!(formulas.len(), b.formula_cells().len(), "{name}, таблица {i}");
+            count += formulas.len();
+            for (r, c, f) in formulas {
+                let p = Pos::new(r, c);
+                assert_eq!(b.formula(r, c), Some(f), "{name}, таблица {i}, {p}");
+                if r < ROWS && c < COLS && !book.sheet.pages()[i].input(p).starts_with('=') {
+                    unsupported += 1;
+                }
+            }
+        }
+        books += 1;
+        total += count;
+        println!("{name}: сохранено формул {count}");
+    }
+    println!("Проверено книг {books}, формул {total}, из них показаны как значения {unsupported}");
+    assert!(unsupported > 0, "не проверены неподдерживаемые формулы");
 }
 
 /// Тяжёлые правки тех же шаблонов: формулы, новые строки, форматы и оформление.

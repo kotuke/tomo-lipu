@@ -59,7 +59,7 @@ pub fn view<H: Host>(s: &H, cx: &mut Cx<H>) -> El {
         .child(grid(s))
         .child(tabs::<H>(s.sight()));
     let menu = menu(s, compact).or_else(|| crate::hints::show(s, ui::editor_width(s, cx)));
-    ui::frame(s, cx, main, menu)
+    ui::frame_with_outline(s, cx, main, menu, numbers_outline::<H>(s.sight()))
 }
 
 fn icon_button<H: Host>(key: &'static str, label: &'static str, i: &'static Icon, on: bool, f: Action<H>) -> El {
@@ -534,10 +534,108 @@ fn stats(s: Sight) -> Option<El> {
 
 // --- Листы ----------------------------------------------------------------------------------------
 
+/// У листов Numbers нет отдельных файлов на полке. Строка переключает редактор на одну
+/// из таблиц книги, сохраняя и ссылку на оригинал, и текущую правку формулы.
+fn numbers_outline<H: Host>(s: Sight) -> Option<El> {
+    let pages = s.sheet().pages();
+    let active = pages[s.sheet().here()].numbers.as_ref()?;
+    let folded = s.sheets_folded;
+    let picking = points(s.editor);
+    let label = if folded { tr!("{}, collapsed", tr!("Sheets")) } else { tr!("{}, expanded", tr!("Sheets")) };
+    let head = row()
+        .key("numbers-fold")
+        .w_full().h(26.0).pl(14.0).items_center().gap(6.0).radius(6.0).hover(ui::hover())
+        .role("button").label(label).preserve_focus_on_press(picking)
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            let mut desk = s.desk();
+            desk.sheets_folded = !desk.sheets_folded;
+            if !desk.sheets_folded {
+                let sheet = desk.sheet();
+                if let Some(table) = &sheet.pages()[sheet.here()].numbers {
+                    tx.scroll_into_view_in("documents", format!("numbers-sheet-{}", table.sheet_id));
+                }
+            }
+        })
+        .child(rune::icon(if folded { &ic::CHEVRON_RIGHT } else { &ic::CHEVRON_DOWN }, 12.0).color(muted()))
+        .child(text(tr!("Sheets")).font(font(12.0, 600.0)).color(muted()));
+    let mut list = col().key("numbers-outline").w_full().child(head);
+    if folded {
+        return Some(list);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (i, page) in pages.iter().enumerate() {
+        let Some(table) = &page.numbers else { continue };
+        if !seen.insert(table.sheet_id) { continue; }
+        let selected = table.sheet_id == active.sheet_id;
+        let at = if selected { s.sheet().here() } else {
+            s.last_table.get(&table.sheet_id).and_then(|id| s.sheet().place_of(*id)).unwrap_or(i)
+        };
+        let name = &table.sheet_name;
+        let item = row()
+            .key(format!("numbers-sheet-{}", table.sheet_id))
+            .w_full().pl(28.0).pr(8.0).py(6.0).gap(6.0).items_center().radius(6.0)
+            .fill(if selected { H::theme().pressed } else { ui::CLEAR }).hover(ui::hover())
+            .role("treeitem").checked(selected).label(name.clone()).preserve_focus_on_press(picking)
+            .on_press(move |s: &mut H, tx: &mut Tx| s.desk().open_page(at, tx))
+            .child(rune::icon(&ic::FILE_TEXT, 14.0).color(if selected { H::theme().accent } else { muted() }))
+            .child(text(name.clone()).font(font(13.0, if selected { 600.0 } else { 400.0 })).grow(1.0).min_w(0.0).wrap_anywhere());
+        list = list.child(item);
+    }
+    Some(list)
+}
+
+/// Выбор доступен и со скрытой полкой, и когда вкладки не помещаются по ширине.
+fn numbers_button<H: Host>(sheet: &str, picking: bool) -> El {
+    row()
+        .key("numbers-list")
+        .h(26.0).max_w(162.0).px(8.0).gap(5.0).items_center().radius(6.0)
+        .hover(ui::hover()).preserve_focus_on_press(picking)
+        .role("button").label(tr!("Sheets and tables")).help(sheet)
+        .on_press(|s: &mut H, tx: &mut Tx| {
+            let mut desk = s.desk();
+            desk.menu = Some(Menu::Numbers);
+            tx.scroll_into_view(format!("numbers-pick-{}", desk.sheet().here_id()));
+        })
+        .child(rune::icon(&ic::LIST, 15.0).color(muted()))
+        .child(text(sheet).font(font(13.0, 600.0)).min_w(0.0).truncate())
+        .child(rune::icon(&ic::CHEVRON_DOWN, 12.0).color(muted()))
+}
+
+fn numbers_menu<H: Host>(s: Sight) -> El {
+    let mut list = col().w_full().max_h(276.0).scroll(rune::ScrollSpec::default());
+    let mut previous = None;
+    for (i, page) in s.sheet().pages().iter().enumerate() {
+        let Some(table) = &page.numbers else { continue };
+        if previous != Some(table.sheet_id) {
+            previous = Some(table.sheet_id);
+            list = list.child(text(table.sheet_name.clone()).font(font(12.0, 600.0)).color(muted()).w_full().px(9.0).pt(8.0).pb(3.0).wrap_anywhere());
+        }
+        let on = i == s.sheet().here();
+        let item = row()
+            .key(format!("numbers-pick-{}", page.id))
+            .w_full().px(9.0).py(6.0).gap(6.0).items_center().radius(5.0)
+            .fill(if on { H::theme().selected } else { ui::CLEAR }).hover(ui::hover())
+            .role("menuitem").checked(on).label(format!("{} — {}", table.sheet_name, table.table_name))
+            .preserve_focus_on_press(points(s.editor))
+            .on_press(move |s: &mut H, tx: &mut Tx| {
+                let mut desk = s.desk();
+                desk.menu = None;
+                desk.open_page(i, tx);
+            })
+            .child(el().size(12.0, 12.0).children(on.then(|| rune::icon(&ic::CHECK, 12.0).color(H::theme().accent))))
+            .child(text(table.table_name.clone()).font(font(13.0, 400.0)).grow(1.0).min_w(0.0).wrap_anywhere());
+        list = list.child(item);
+    }
+    ui::menu(col().child(list), "numbers-list", |s: &mut H| s.desk().menu = None)
+        .w(284.0)
+        .anchored("numbers-list", rune::Side::Top, Align::Start, 5.0)
+}
+
 /// Вкладки листов под сеткой.
 fn tabs<H: Host>(s: Sight) -> El {
     let picking = points(s.editor);
     let pages = s.sheet().pages();
+    let numbers = pages[s.sheet().here()].numbers.as_ref();
     let tab = |(i, p): (usize, &crate::sheet::Page)| {
         let on = i == s.sheet().here();
         if s.naming == Some(p.id) {
@@ -566,7 +664,8 @@ fn tabs<H: Host>(s: Sight) -> El {
                 .border(1.0, accent())
                 .child(field);
         }
-        row()
+        let name = p.numbers.as_ref().map_or(&p.name, |t| &t.table_name);
+        let button = row()
             .key(format!("sheet-{}", p.id))
             .h(26.0)
             .max_w(220.0)
@@ -578,18 +677,27 @@ fn tabs<H: Host>(s: Sight) -> El {
             .preserve_focus_on_press(picking)
             .role("tab")
             .checked(on)
-            .label(p.name.clone())
+            .label(name.clone())
+            .help(name.clone())
             .on_press(move |s: &mut H, tx: &mut Tx| s.desk().open_page(i, tx))
-            .on_double_press(move |s: &mut H, tx: &mut Tx| s.desk().start_naming(i, tx))
-            .on_secondary_press(move |s: &mut H, at, tx| page_menu(s, i, at, tx))
             .child(
-                text(p.name.clone())
+                text(name.clone())
                     .font(font(13.0, if on { 600.0 } else { 400.0 }))
                     .color(if on { ink() } else { muted() })
                     .min_w(0.0)
                     .truncate(),
-            )
+            );
+        if numbers.is_some() {
+            return button;
+        }
+        button
+            .on_double_press(move |s: &mut H, tx: &mut Tx| s.desk().start_naming(i, tx))
+            .on_secondary_press(move |s: &mut H, at, tx| page_menu(s, i, at, tx))
     };
+    // Только видимые вкладки фильтруются. Индексы в книге общие для поиска, формул и кликов.
+    let visible = pages.iter().enumerate().filter(|(_, p)| {
+        numbers.is_none_or(|sheet| p.numbers.as_ref().is_some_and(|t| t.sheet_id == sheet.sheet_id))
+    });
     let list = row()
         .key("sheet-tabs")
         .shrink()
@@ -598,9 +706,9 @@ fn tabs<H: Host>(s: Sight) -> El {
         .items_center()
         .scroll_x()
         .role("tablist")
-        .label(tr!("Sheets"))
-        .children(pages.iter().enumerate().map(tab));
-    let add = icon_button::<H>("add-sheet", "Add Sheet", &ic::PLUS, false, |s, tx| s.desk().add_page(tx));
+        .label(if numbers.is_some() { tr!("Tables") } else { tr!("Sheets") })
+        .children(visible.map(tab));
+    let add = numbers.is_none().then(|| icon_button::<H>("add-sheet", "Add Sheet", &ic::PLUS, false, |s, tx| s.desk().add_page(tx)));
     row()
         .key("sheets")
         .w_full()
@@ -609,8 +717,9 @@ fn tabs<H: Host>(s: Sight) -> El {
         .gap(4.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], hairline())
+        .children(numbers.map(|t| numbers_button::<H>(&t.sheet_name, picking)))
         .child(list)
-        .child(add)
+        .children(add)
 }
 
 fn name_key<H: Host>(s: &mut H, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -833,6 +942,7 @@ fn menu<H: Host>(s: &H, compact: bool) -> Option<El> {
     let st = sight.sheet().style(sight.anchor);
     let mut list = col();
     let anchor = match menu {
+        Menu::Numbers => return Some(numbers_menu::<H>(sight)),
         Menu::Format => {
             let rare = Some(st.format).filter(|f| matches!(f, Format::Currency(_)) && !Format::MENU.contains(f));
             let mut formats = Format::MENU.to_vec();

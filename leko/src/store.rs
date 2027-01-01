@@ -11,10 +11,31 @@ use crate::format::{Format, parse_input};
 use crate::formula::{COLS, OLD_ROWS, Pos, ROWS, Range};
 use crate::layout::Layout;
 use crate::lines::Lines;
-use crate::sheet::{Alert, Borders, HAlign, Line, LineKind, Page, PageId, Sheet, Style, VAlign, WIDTH, first_name};
+use crate::sheet::{Alert, Borders, HAlign, Line, LineKind, NumbersTable, Page, PageId, Sheet, Style, VAlign, WIDTH, first_name};
 use crate::sheets::Grids;
 use crate::state::{Book, GRADE, MIN_COL};
 use crate::xlsx::{self, numbers};
+
+impl NumbersTable {
+    fn save(&self) -> Value {
+        // Номера объектов iWork бывают шире целого числа JSON.
+        json!({
+            "sheetId": self.sheet_id.to_string(),
+            "sheet": self.sheet_name.as_str(),
+            "tableId": self.table_id.to_string(),
+            "table": self.table_name.as_str(),
+        })
+    }
+
+    fn load(v: &Value) -> Option<Self> {
+        Some(Self {
+            sheet_id: v.get("sheetId")?.as_str()?.parse().ok()?,
+            sheet_name: v.get("sheet")?.as_str()?.to_owned(),
+            table_id: v.get("tableId")?.as_str()?.parse().ok()?,
+            table_name: v.get("table")?.as_str()?.to_owned(),
+        })
+    }
+}
 
 impl Book {
     /// Таблица ли это среди сохранённых документов. Прежние версии хранили один лист.
@@ -42,6 +63,7 @@ impl Body for Book {
             let cells: Vec<Value> = p.cells().map(|(p, input, st)| json!([p.to_string(), input, save_style(st)])).collect();
             let mut page =
                 vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
+            page.extend(p.numbers.as_ref().map(|t| ("numbers", t.save())));
             page.extend(save_layout(&p.layout).map(|v| ("look", v)));
             if !p.charts.is_empty() {
                 page.push(("charts", p.charts.iter().map(crate::charts::Chart::save).collect::<Vec<_>>().into()));
@@ -100,6 +122,9 @@ impl Body for Book {
                 cells.push((p, input, style));
             }
             let mut page = Page::new(id, name);
+            if let Some(source) = v.get("numbers") {
+                page.numbers = Some(NumbersTable::load(source)?);
+            }
             page.fill(cells);
             if let Some(v) = v.get("charts") {
                 page.charts = v.as_array()?.iter().map(crate::charts::Chart::load).collect::<Option<_>>()?;

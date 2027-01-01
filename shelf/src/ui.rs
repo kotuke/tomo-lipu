@@ -132,6 +132,12 @@ fn toolbar_insets<S: Shell>(s: &S, cx: &Cx<S>) -> (f32, f32, bool) {
 
 /// Собирает окно: боковая панель слева, `main` справа, поверх меню и вопрос об удалении.
 pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El {
+    frame_with_outline(s, cx, main, menu, None)
+}
+
+/// Дополнительные строки навигации под открытым документом. Принадлежат редактору,
+/// поэтому действия с файлами (удаление, переименование) на них не распространяются.
+pub fn frame_with_outline<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>, outline: Option<El>) -> El {
     // Без этого текст, которому не задан цвет, рисуется белым.
     cx.foreground(ink());
     cx.focus_ring(2.0, 1.0, S::theme().accent.alpha(0.6));
@@ -139,7 +145,7 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
     cx.wake_at_unix(dates::next_midnight(now));
     let mut root = row().w_full().h_full().fill(white());
     if s.library().sidebar && !is_tight(s, cx) {
-        root = root.child(sidebar(s, now));
+        root = root.child(sidebar(s, now, outline));
     }
     root.child(main.grow(1.0).min_w(0.0).h_full())
         .children(s.aside(cx.chrome_insets().trailing))
@@ -316,7 +322,7 @@ pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
 
 // --- Боковая панель -----------------------------------------------------------------------------
 
-fn sidebar<S: Shell>(s: &S, now: i64) -> El {
+fn sidebar<S: Shell>(s: &S, now: i64, outline: Option<El>) -> El {
     let theme = S::theme();
     let lib = s.library();
     let head = row()
@@ -357,7 +363,7 @@ fn sidebar<S: Shell>(s: &S, now: i64) -> El {
                 }),
         );
     let connected = lib.drive().is_some() || lib.icloud_tree().is_some() || lib.server_tree().is_some();
-    let list = if connected && lib.search.text.trim().is_empty() { tree(s) } else { found_list(s, now) };
+    let list = if connected && lib.search.text.trim().is_empty() { tree(s, outline) } else { found_list(s, now, outline) };
     let foot = row().w_full().h(36.0).px(16.0).gap(7.0).items_center();
     let foot = match &lib.problem {
         Some(p) => foot.key("problem").help(p.clone()).child(icon(&ic::ALERT_CIRCLE, 14.0).color(red())).child(
@@ -502,7 +508,7 @@ fn cloud_mark<B: Body>(lib: &Library<B>, spot: Spot) -> &'static Icon {
 }
 
 /// Плоский список: всё подряд, пока облака не подключены, и результаты поиска.
-fn found_list<S: Shell>(s: &S, now: i64) -> El {
+fn found_list<S: Shell>(s: &S, now: i64, mut outline: Option<El>) -> El {
     /// Больше чужих строк за раз не просмотреть, а на диске могут быть тысячи файлов.
     const SHOWN: usize = 100;
     let lib = s.library();
@@ -515,6 +521,9 @@ fn found_list<S: Shell>(s: &S, now: i64) -> El {
         let d = &lib.docs[i];
         none = false;
         list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), marked, now));
+        if i == lib.current {
+            list = list.children(outline.take());
+        }
     }
     let q = lib.search.text.trim().to_lowercase();
     let mut more = false;
@@ -572,10 +581,10 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
 
 // --- Дерево документов ----------------------------------------------------------------------------
 
-fn tree<S: Shell>(s: &S) -> El {
+fn tree<S: Shell>(s: &S, mut outline: Option<El>) -> El {
     let lib = s.library();
     let mut rows = Vec::new();
-    let place = |spot| {
+    let place = |spot, outline: &mut Option<El>| {
         let mut rows = Vec::new();
         let Some(source) = files(s, spot) else { return rows };
         rows.push(files_section::<S>(source.name, spot));
@@ -586,21 +595,21 @@ fn tree<S: Shell>(s: &S) -> El {
         if spot == Spot::Server && !lib.is_locked(spot) && let Some(why) = lib.files_trouble(spot) {
             rows.push(text(why).font(font(12.0, 400.0)).color(red()).w_full().px(10.0).py(6.0).wrap_anywhere());
         }
-        roots(s, &source, lib.files_trouble(spot).is_some(), &mut rows);
+        roots(s, &source, lib.files_trouble(spot).is_some(), &mut rows, outline);
         rows
     };
     let local = |i: &usize| lib.docs[*i].link.is_none() && lib.docs[*i].file.is_none();
-    let mut own: Vec<El> = (0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)).collect();
+    let mut own: Vec<El> = (0..lib.docs.len()).filter(local).map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0, &mut outline)).collect();
     if !own.is_empty() {
         own.insert(0, section(tr!("On This Mac")));
     }
-    let (cloud, server) = (place(Spot::Icloud), place(Spot::Server));
+    let (cloud, server) = (place(Spot::Icloud, &mut outline), place(Spot::Server, &mut outline));
     // Сервер, ради которого сделано приложение, стоит первым.
     let parts = if lib.service().is_some() { [server, own, cloud] } else { [own, cloud, server] };
     rows.extend(parts.into_iter().flatten());
     if let Some(source) = google(s) {
         rows.push(section(source.name));
-        roots(s, &source, source.drive.trouble.is_some(), &mut rows);
+        roots(s, &source, source.drive.trouble.is_some(), &mut rows, &mut outline);
         if !source.drive.catalog {
             let pick = tree_row("pick-google".into(), tr!("Choose Files…"), 0, None, Mark::Symbol(&ic::PLUS), muted(), false)
                 .help(tr!("Choose files in Google Drive"))
@@ -616,16 +625,16 @@ fn tree<S: Shell>(s: &S) -> El {
 }
 
 /// Верхний уровень диска.
-fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>) {
+fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>, outline: &mut Option<El>) {
     let lib = s.library();
     let before = rows.len();
-    branch(s, source, ROOT, 0, rows);
+    branch(s, source, ROOT, 0, rows, outline);
     // Только что созданный файл в список ещё не попал, а удалённый в нём уже не появится.
     // Копия на этом Mac есть у обоих, поэтому терять их из виду нельзя.
     let mut lost: Vec<usize> =
         source.shelved.iter().filter(|(id, _)| !source.drive.has(id)).flat_map(|(_, docs)| docs.clone()).collect();
     lost.sort_unstable();
-    rows.extend(lost.into_iter().map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0)));
+    rows.extend(lost.into_iter().map(|i| shelf_row(s, i, lib.docs[i].title.clone(), 0, outline)));
     if rows.len() == before {
         let empty = if trouble {
             tr!("Can’t list the files").to_owned()
@@ -638,7 +647,7 @@ fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>)
     }
 }
 
-fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows: &mut Vec<El>) {
+fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows: &mut Vec<El>, outline: &mut Option<El>) {
     let lib = s.library();
     for f in source.drive.kids(folder) {
         let docs = source.shelved.get(f.id.as_str()).map_or(&[][..], Vec::as_slice);
@@ -661,7 +670,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
                             tx.request_poll();
                         }));
                     }
-                    branch(s, source, &f.id, level + 1, rows);
+                    branch(s, source, &f.id, level + 1, rows, outline);
                 }
             }
             [] => {
@@ -674,7 +683,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
                 }
                 rows.push(line);
             }
-            [i] => rows.push(shelf_row(s, *i, lib.docs[*i].title.clone(), level)),
+            [i] => rows.push(shelf_row(s, *i, lib.docs[*i].title.clone(), level, outline)),
             tabs => {
                 let (sign, ink) = file_mark::<S::Body>(f, source.mark);
                 rows.push(fold_row(source, f, sign, ink, open, level));
@@ -683,7 +692,7 @@ fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows:
                         // Имя файла уже стоит строкой выше.
                         let title = &lib.docs[*i].title;
                         let tab = title.strip_prefix(f.name.as_str()).and_then(|t| t.strip_prefix(" – "));
-                        rows.push(shelf_row(s, *i, tab.unwrap_or(title).to_owned(), level + 1));
+                        rows.push(shelf_row(s, *i, tab.unwrap_or(title).to_owned(), level + 1, outline));
                     }
                 }
             }
@@ -755,7 +764,7 @@ fn fold_row<S: Shell>(source: &Source<S>, f: &Item, i: Mark, ink: Color, open: b
 }
 
 /// Документ, который уже лежит на этом Mac.
-fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
+fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize, outline: &mut Option<El>) -> El {
     let lib = s.library();
     let theme = S::theme();
     let d = &lib.docs[i];
@@ -766,7 +775,12 @@ fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize) -> El {
         .border(1.5, if under_menu { theme.accent } else { CLEAR })
         .on_press(move |s: &mut S, tx: &mut Tx| s.open_doc(i, tx))
         .on_secondary_press(move |s: &mut S, at, tx| s.doc_menu(&id, at, tx));
-    if on { line.fill(theme.selected).hover(theme.selected) } else { line }
+    if !on { return line; }
+    let line = line.fill(theme.selected).hover(theme.selected);
+    match outline.take() {
+        Some(children) => col().w_full().child(line).child(children),
+        None => line,
+    }
 }
 
 /// Предложения подключить облака. Каждое можно убрать крестиком, тогда остаётся пункт в меню File.
