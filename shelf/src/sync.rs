@@ -33,6 +33,7 @@ fn explain<B, C: Cloud<B>>(e: &ApiError) -> String {
         ApiError::Offline => tr!("Can’t reach Google. Check the internet connection.").into(),
         ApiError::Busy => tr!("Google is busy. Try again in a minute.").into(),
         ApiError::SignIn => tr!("Sign in to Google again.").into(),
+        ApiError::CopyRestricted => tr!("Google Drive didn’t confirm permission to download and copy this file. Check the owner’s settings.").into(),
         ApiError::Missing => tr!("The file was deleted, or access to it ended.").into(),
         // Текст Google называет выключенный API и даёт ссылку, где его включить.
         ApiError::Denied(why) if !why.is_empty() => why.clone(),
@@ -210,6 +211,8 @@ impl<B: Body> Library<B> {
             }
             Event::SignedIn(files, account) => {
                 g.signed();
+                self.controls.ask_copy = None;
+                self.controls.exports.clear();
                 g.verified = false;
                 g.committing = false;
                 let catalog = g.wish == Some(Wish::Catalog) || self.catalog();
@@ -251,7 +254,7 @@ impl<B: Body> Library<B> {
                 match (g.wish.take(), files.first()) {
                     (Some(Wish::Upload(id)), _) => self.create(g, &id),
                     // Остальные выбранные файлы ждут в боковой панели: открывать сразу все незачем.
-                    (Some(Wish::Pick), Some(first)) => self.download(g, first),
+                    (Some(Wish::Pick), Some(first)) => self.download(g, first, false),
                     _ => {}
                 }
             }
@@ -292,6 +295,16 @@ impl<B: Body> Library<B> {
                     }
                 }
             }
+            Event::AskCopy { file, title } => {
+                self.opening.retain(|f| *f != file);
+                if self.is_wanted(&file) && !self.controls.reviewing {
+                    self.controls.ask_copy = Some((file, title));
+                }
+            }
+            Event::ExportChecked(export, result) => match result {
+                Ok(()) => self.controls.exports.push(export),
+                Err(e) => self.notice = notice(tr!("Can’t export"), explain::<B, Cl<B>>(&e)),
+            },
             Event::Opened { file, found } => {
                 self.opening.retain(|f| *f != file);
                 match found {
@@ -597,16 +610,27 @@ impl<B: Body> Library<B> {
     pub(crate) fn fetch(&mut self, file: &str) {
         if self.controls.blocked || self.controls.reviewing { return; }
         let Some(mut g) = self.google.take() else { return };
-        self.download(&mut g, file);
+        self.download(&mut g, file, false);
         self.google = Some(g);
         self.reveal(file);
     }
 
-    fn download(&mut self, g: &mut Google<Cl<B>>, file: &str) {
+    pub(crate) fn confirm_copy(&mut self) {
+        let Some((file, _)) = self.controls.ask_copy.take() else { return };
+        if self.controls.reviewing || self.controls.blocked || !self.is_wanted(&file) { return; }
+        let Some(mut g) = self.google.take() else { return };
+        if !g.is_signing() && !g.signing_out && !g.committing {
+            self.download(&mut g, &file, true);
+        }
+        self.google = Some(g);
+    }
+
+    fn download(&mut self, g: &mut Google<Cl<B>>, file: &str, confirmed: bool) {
+        self.controls.ask_copy = None;
         self.wanted = Some((file.to_owned(), self.docs[self.current].id.clone()));
         if !self.opening.iter().any(|f| f == file) {
             self.opening.push(file.to_owned());
-            g.send::<B>(Job::Open { file: file.to_owned() });
+            g.send::<B>(Job::Open { file: file.to_owned(), confirmed });
         }
     }
 
@@ -685,6 +709,8 @@ impl<B: Body> Library<B> {
         self.opening.clear();
         self.creating.clear();
         self.arrived.clear();
+        self.controls.ask_copy = None;
+        self.controls.exports.clear();
         self.asking = None;
         for doc in &mut self.docs {
             let Some(l) = doc.link.as_mut() else { continue };
@@ -804,6 +830,7 @@ impl<B: Body> Library<B> {
                 }
                 act(tr!("Not found in Google Drive"), true)
             }
+            Some(Trouble::CopyRestricted) => act(tr!("Google Drive: copying restricted"), true),
             Some(Trouble::Denied(_)) => act(tr!("Google denied access"), true),
             Some(Trouble::Refused(_)) => act(tr!("Changes weren’t accepted"), true),
             None if self.google_read_only(self.current) => read_only(),
@@ -837,6 +864,7 @@ impl<B: Body> Library<B> {
             Some(Trouble::Offline) => {
                 (tr!("You’re offline"), tr!("Keep working: changes are saved on this Mac and go to Google when the connection is back.").into())
             }
+            Some(Trouble::CopyRestricted) => (tr!("Google Drive: copying restricted"), said(ApiError::CopyRestricted)),
             Some(Trouble::Denied(why)) => (tr!("Google denied access"), said(ApiError::Denied(why))),
             Some(Trouble::Refused(why)) => (tr!("Changes weren’t accepted"), said(ApiError::Refused(why))),
             None => return,
@@ -1550,6 +1578,37 @@ pub(crate) mod tests {
         connect(&mut lib);
         lib.wish(Wish::Pick);
         assert!(lib.asking.is_none() && !lib.google.as_ref().unwrap().is_signing());
+    }
+
+    #[test]
+    fn restricted_files_never_reach_the_editor_even_when_listed() {
+        let google = fake_google::start(0);
+        google.lock(|g| {
+            g.fill_with_samples();
+            let sample = g.docs.remove("brief").unwrap();
+            g.docs.insert("guard-file".into(), sample);
+        });
+        for (index, mode) in ["download", "copy", "unknown"].into_iter().enumerate() {
+            let dir = Temp::new(&format!("offline-{index}"));
+            let mut lib = dir.open().with_local_google("Test", google.port).with_google_controls();
+            google.lock(|g| {
+                g.drive.no_download.clear();
+                g.drive.no_copy.clear();
+                match mode {
+                    "download" => &mut g.drive.no_download,
+                    "copy" => &mut g.drive.no_copy,
+                    _ => &mut g.drive.unknown_permissions,
+                }.insert("guard-file".into());
+            });
+            server(|s| s.files.insert("guard-file".into(), ("Blocked".into(), "private".into())));
+            let mut t = 0.0;
+            run(&mut lib, &mut t, |l| l.drive().is_some_and(|d| d.has("guard-file")));
+            lib.fetch("guard-file");
+            run(&mut lib, &mut t, |l| l.opening.is_empty());
+            assert!(lib.arrived.is_empty(), "{mode}");
+            assert!(lib.notice.as_ref().unwrap().lines[0].contains("permission to download"));
+            assert_eq!(google.lock(|g| g.calls["permissions"]), index + 1);
+        }
     }
 
     #[test]

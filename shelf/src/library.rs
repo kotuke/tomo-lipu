@@ -247,6 +247,9 @@ pub struct Doc<B: Body> {
     pub(crate) from_google: bool,
     /// Исходно скачан, а не создан пользователем на этом компьютере.
     pub(crate) downloaded: bool,
+    /// Только для очистки после перезапуска. Link.clean должен остаться пустым
+    /// до обычной сверки с Google, иначе можно пропустить ожидающие отправки правки.
+    pub(crate) confirmed_download: Option<u64>,
     /// Файл в iCloud Drive, который документ правит на месте.
     pub file: Option<FileLink>,
     /// Первая отправка: до ответа сервера нельзя ни считать файл своим, ни забывать путь.
@@ -262,7 +265,11 @@ pub struct Doc<B: Body> {
 impl<B: Body> Doc<B> {
     pub fn new(id: impl Into<String>, title: impl Into<String>, modified: i64, body: B) -> Self {
         let seen = body.revision();
-        Self { hold: None, id: id.into(), title: title.into(), modified, link: None, from_catalog: false, from_google: false, downloaded: false, file: None, upload: None, body, seen, dirty: true, leaving: false }
+        Self {
+            hold: None, id: id.into(), title: title.into(), modified, link: None, from_catalog: false,
+            from_google: false, downloaded: false, confirmed_download: None, file: None, upload: None,
+            body, seen, dirty: true, leaving: false,
+        }
     }
 
     /// Загружен из Google или синхронизировался с ним, даже если уже стал отдельной копией.
@@ -331,6 +338,9 @@ impl<B: Body> Doc<B> {
         }
         if let (Some(link), Some(fields)) = (&self.link, v.as_object_mut()) {
             fields.push(("google".into(), link.save::<B>()));
+            if self.synced_download() {
+                fields.push(("googleSynced".into(), true.into()));
+            }
         }
         if let (Some(file), Some(fields)) = (&self.file, v.as_object_mut()) {
             fields.push(("file".into(), file.save(self.body.revision())));
@@ -377,6 +387,9 @@ impl<B: Body> Doc<B> {
         doc.downloaded = v.get("googleDownload").and_then(Value::as_bool).unwrap_or(false);
         doc.from_google = link.is_some() || v.get("fromGoogle").and_then(Value::as_bool).unwrap_or(false);
         doc.link = link;
+        if doc.downloaded && doc.link.is_some() && !doc.held() && v.get("googleSynced").and_then(Value::as_bool) == Some(true) {
+            doc.confirmed_download = Some(doc.seen);
+        }
         let seen = doc.seen;
         doc.file = v.get("file").map(|f| FileLink::load(f, seen).ok_or(())).transpose().ok()?;
         if let Some(l) = &mut doc.file {
@@ -568,7 +581,11 @@ impl<B: Body> Library<B> {
 
     /// Подключает Google. Без папки на диске связь с ним не пережила бы перезапуск.
     pub fn with_google(mut self, app: &'static str) -> Self {
-        self.google = self.folder.as_ref().map(|_| Google::new(app));
+        self.google = self.folder.as_ref().map(|_| {
+            let mut g = Google::new(app);
+            g.check_copies = self.controls.enabled;
+            g
+        });
         self
     }
 
@@ -584,7 +601,9 @@ impl<B: Body> Library<B> {
     /// Подключает поддельный Google на этом компьютере, для тестов.
     #[doc(hidden)]
     pub fn with_local_google(mut self, app: &'static str, port: u16) -> Self {
-        self.google = Some(Google::local(app, port));
+        let mut g = Google::local(app, port);
+        g.check_copies = self.controls.enabled;
+        self.google = Some(g);
         self.drive.get_or_insert_with(Drive::default);
         self
     }

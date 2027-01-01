@@ -149,9 +149,11 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
         .children(clash_dialog(s))
         .children(review_dialog(s))
         .children(google_dialog(s))
+        .children(copy_dialog(s))
         .children(server_dialog(s))
         .children(folder_dialog(s, cx.window_size().1))
         .children(cleanup_dialog(s))
+        .children(export_dialog(s))
         .children(notice_dialog(s))
         .children(updates_dialog(s))
         .children(s.library().dropping.then(|| drop_frame(S::theme())))
@@ -860,7 +862,7 @@ fn account_row<S: Shell>(d: &Drive) -> El {
             .help(tr!("Sign in to Google again"))
             .on_press(S::sign_in_google)
             .child(says(tr!("Sign in to Google again"), red())),
-        Some(ApiError::Missing | ApiError::Denied(_) | ApiError::Refused(_)) => line
+        Some(ApiError::Missing | ApiError::CopyRestricted | ApiError::Denied(_) | ApiError::Refused(_)) => line
             .label(tr!("Can’t list the files"))
             .help(tr!("Can’t list the files"))
             .on_press(|s: &mut S, tx: &mut Tx| {
@@ -1149,6 +1151,38 @@ fn clash_dialog<S: Shell>(s: &S) -> Option<El> {
             }),
         ],
     ))
+}
+
+fn export_dialog<S: Shell>(s: &S) -> Option<El> {
+    let lib = s.library();
+    let id = lib.controls.ask_export.as_ref()?;
+    let title = &lib.docs[lib.position(id)?].title;
+    Some(dialog("google-export", tr!("Export this local copy?").into(), vec![
+        title.clone(),
+        tr!("This copy is disconnected. Google Drive can’t check permissions. Export only if you have permission to keep a separate file.").into(),
+    ], |s: &mut S| s.library_mut().controls.ask_export = None, vec![
+        dialog_button::<S>("cancel-export", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().controls.ask_export = None),
+        dialog_button::<S>("allow-export", "I have permission", S::theme().accent, white(), |s, tx| {
+            if let Some(id) = s.library_mut().controls.ask_export.take() {
+                s.choose_export(id, tx);
+            }
+        }),
+    ]))
+}
+
+fn copy_dialog<S: Shell>(s: &S) -> Option<El> {
+    let (_, title) = s.library().controls.ask_copy.as_ref()?;
+    let cancel = |s: &mut S| s.library_mut().controls.ask_copy = None;
+    Some(dialog("google-offline", tr!("Keep an offline copy?").into(), vec![
+        title.clone(),
+        tr!("This shared file will be stored on this computer. Continue only if the owner has allowed offline storage.").into(),
+    ], cancel, vec![
+        dialog_button::<S>("cancel-copy", "Cancel", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().controls.ask_copy = None),
+        dialog_button::<S>("allow-copy", "I have permission", S::theme().accent, white(), |s, tx| {
+            s.library_mut().confirm_copy();
+            tx.request_poll();
+        }),
+    ]))
 }
 
 /// Объяснение перед входом в Google: что откроется, к чему приложение получит доступ и где это хранится.

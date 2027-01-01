@@ -3,6 +3,7 @@
 
 use std::{fs, io, path::Path};
 
+use crate::google::Cloud;
 use crate::library::{Body, Doc, Library, Notice};
 use crate::tr;
 
@@ -44,6 +45,9 @@ pub(crate) fn mark_revoked(root: &Path) -> io::Result<()> {
 #[derive(Default)]
 pub(crate) struct Controls {
     pub enabled: bool,
+    pub ask_copy: Option<(String, String)>,
+    pub ask_export: Option<String>,
+    pub exports: Vec<crate::google::Export>,
     pub reviewing: bool,
     pub expired: bool,
     /// Старые копии без подключения — не свидетельство отзыва системного ключа.
@@ -66,10 +70,26 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 }
 
 impl<B: Body> Doc<B> {
-    fn synced_download(&self) -> bool {
-        self.downloaded && !self.held() && self.link.as_ref().is_some_and(|l| {
-            l.clean == Some(self.revision()) && l.held.is_none() && self.title == l.name
-        })
+    pub(crate) fn synced_download(&self) -> bool {
+        let Some(l) = &self.link else { return false };
+        if !self.downloaded || self.held() || l.held.is_some() || self.title != l.name
+            || self.is_outdated() || B::Cloud::is_busy(&self.body)
+        {
+            return false;
+        }
+        if let Some(clean) = l.clean {
+            return clean == self.revision();
+        }
+        if self.confirmed_download != Some(self.revision()) {
+            return false;
+        }
+        // После загрузки счётчик редактора может начаться заново. Сверяем с
+        // сохранённой базой на отдельной копии: edits иногда исправляет ввод.
+        let Some(mut body) = B::load(&self.body.save()) else { return false };
+        l.base.attach(&mut body);
+        let before = body.revision();
+        let mut repaired = false;
+        l.base.edits(&l.tab, &mut body, &mut repaired).is_none() && !repaired && before == body.revision()
     }
 }
 
@@ -78,6 +98,9 @@ impl<B: Body> Library<B> {
     /// от дискового индекса Диска. При выходе окно предложит сохранить местные правки.
     pub fn with_google_controls(mut self) -> Self {
         self.controls.enabled = true;
+        if let Some(g) = &mut self.google {
+            g.check_copies = true;
+        }
         self.drive = self.drive.as_ref().map(|d| d.connection_only());
         self.drive_dirty = true;
         self.due = Some(0.0);
@@ -144,7 +167,7 @@ impl<B: Body> Library<B> {
         // Не удаляем google.state до проверки незавершённых записей хранилища.
         self.drive_dirty = false;
         self.due = Some(0.0);
-        let mut lines = vec![tr!("Google access ended. Synced downloads are removed. Save any remaining changes before reconnecting.").into()];
+        let mut lines = vec![tr!("Google access ended. Only confirmed downloads can be removed automatically. Review any remaining copies before reconnecting.").into()];
         lines.extend(warning);
         self.notice = Some(Notice { title: tr!("Check Google access").into(), lines });
     }
@@ -275,5 +298,93 @@ impl<B: Body> Library<B> {
             }
         }
         switched
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::google::{Drive, Opened, Tab};
+    use crate::library::tests::Temp;
+    use crate::sync::tests::Sky;
+
+    fn sky(text: &str) -> Sky {
+        Sky::load(&text.into()).unwrap()
+    }
+
+    fn download(dir: &Temp) -> String {
+        let mut lib = dir.open().with_google_controls();
+        lib.drive = Some(Drive::default());
+        let tab = Tab { id: "0".into(), title: "Plan".into(), state: sky("one"), notes: vec![] };
+        lib.admit("file".into(), Opened { title: "Plan".into(), tabs: vec![tab] }, 8);
+        lib.save_now(9);
+        lib.doc().id.clone()
+    }
+
+    #[test]
+    fn revocation_after_restart_removes_only_a_confirmed_download() {
+        let dir = Temp::new("confirmed-download");
+        let id = download(&dir);
+        let mut lib = dir.open().with_google_controls();
+        let i = lib.position(&id).unwrap();
+        assert!(lib.docs[i].link.as_ref().unwrap().clean.is_none(), "перед отправкой по-прежнему нужна сверка");
+        lib.docs[i].dirty = true;
+        lib.save_now(10);
+        drop(lib);
+
+        mark_revoked(&dir.0).unwrap();
+        let mut lib = dir.open().with_google_controls();
+        lib.clean_copies(11, false);
+        assert!(lib.position(&id).is_none() && !dir.0.join(format!("{id}.json")).exists());
+        assert!(!lib.controls.reviewing && !dir.0.join(REVOKED).exists());
+        assert_eq!(lib.doc().0, "one");
+    }
+
+    #[test]
+    fn revoked_download_needs_a_decision_if_the_saved_confirmation_is_uncertain() {
+        for case in ["edit", "same-length", "rename", "detach", "original", "conflict", "legacy", "stale"] {
+            let dir = Temp::new(&format!("unconfirmed-{case}"));
+            let id = download(&dir);
+            let mut lib = dir.open().with_google_controls();
+            let i = lib.position(&id).unwrap();
+            let d = &mut lib.docs[i];
+            match case {
+                "edit" => d.0.push('!'),
+                // У Note ревизия равна длине. Одного совпадения номера недостаточно.
+                "same-length" => d.0 = "two".into(),
+                "rename" => d.title.push('!'),
+                "detach" => d.link = None,
+                "original" => d.downloaded = false,
+                "conflict" => d.link.as_mut().unwrap().held = Some((sky("other"), vec![])),
+                "legacy" | "stale" => {
+                    let path = dir.0.join(format!("{id}.json"));
+                    let mut v = rune::rune_json::parse_owned(&fs::read_to_string(&path).unwrap()).unwrap();
+                    let fields = v.as_object_mut().unwrap();
+                    if case == "legacy" {
+                        fields.retain(|(k, _)| k != "googleSynced");
+                    } else {
+                        // Признак сохранился, но тело уже расходится с базой.
+                        fields.iter_mut().find(|(k, _)| k == "body").unwrap().1 = "two".into();
+                    }
+                    fs::write(path, v.to_string()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            if !matches!(case, "legacy" | "stale") {
+                d.dirty = true;
+                lib.save_now(10);
+            }
+            drop(lib);
+            mark_revoked(&dir.0).unwrap();
+            let mut lib = dir.open().with_google_controls();
+            lib.clean_copies(11, false);
+            let kept = lib.next_copy().unwrap_or_else(|| panic!("{case}"));
+            assert_eq!(kept.id, id, "{case}");
+            if matches!(case, "same-length" | "stale") { assert_eq!(kept.0, "two"); }
+            if case == "edit" { assert_eq!(kept.0, "one!"); }
+            if case == "rename" { assert_eq!(kept.title, "Plan!"); }
+            assert!(kept.link.is_none() && lib.controls.reviewing);
+            assert!(dir.0.join(format!("{id}.json")).exists());
+        }
     }
 }
