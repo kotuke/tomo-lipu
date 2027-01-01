@@ -252,6 +252,7 @@ pub struct Doc<B: Body> {
     pub(crate) confirmed_download: Option<u64>,
     /// Файл в iCloud Drive, который документ правит на месте.
     pub file: Option<FileLink>,
+    pub(crate) locked: Option<crate::icloud::locked::Session>,
     /// Первая отправка: до ответа сервера нельзя ни считать файл своим, ни забывать путь.
     pub(crate) upload: Option<Upload>,
     pub(crate) body: B,
@@ -267,7 +268,7 @@ impl<B: Body> Doc<B> {
         let seen = body.revision();
         Self {
             hold: None, id: id.into(), title: title.into(), modified, link: None, from_catalog: false,
-            from_google: false, downloaded: false, confirmed_download: None, file: None, upload: None,
+            from_google: false, downloaded: false, confirmed_download: None, file: None, locked: None, upload: None,
             body, seen, dirty: true, leaving: false,
         }
     }
@@ -354,6 +355,10 @@ impl<B: Body> Doc<B> {
     pub(crate) fn store(&mut self, folder: &Home) -> io::Result<()> {
         if self.leaving {
             return Err(io::ErrorKind::NotFound.into());
+        }
+        if self.password_protected() {
+            self.dirty = false;
+            return Ok(());
         }
         self.body.prepare_save()?;
         folder.write(&format!("{}.json", self.id), &self.to_text())?;
@@ -715,7 +720,8 @@ impl<B: Body> Library<B> {
 
     /// Поверх документа открыто окошко: клавиши, нажатые в нём, документу не предназначены.
     pub fn has_dialog(&self) -> bool {
-        self.settings
+        !self.protected.is_empty() || self.book_error().is_some()
+            || self.settings
             || self.joining.shown
             || self.putting.doc.is_some()
             || self.asking.is_some()
@@ -880,11 +886,21 @@ impl<B: Body> Library<B> {
             let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
             let ext = extension(&file);
-            let bytes = crate::icloud::import_bytes(path).map_err(|e| e.to_string());
-            if ext == "numbers" && B::kind_of(&ext).is_some() && bytes.as_ref().is_ok_and(|b| crate::numbers_lock::protected(b)) {
-                self.protected.push_back(crate::numbers_lock::Prompt::new(stem.into_owned(), bytes.unwrap()));
-                continue;
-            }
+            let bytes = if ext == "numbers" && B::kind_of(&ext).is_some() {
+                match crate::icloud::read_disk(path) {
+                    Ok((stamp, bytes)) if crate::numbers_lock::protected(&bytes) => {
+                        let Some(parent) = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf))
+                            .filter(|_| path.file_name().and_then(|n| n.to_str()).is_some()) else {
+                            failed.push(file.into_owned());
+                            continue;
+                        };
+                        let source = crate::icloud::locked::Source { path: file.into_owned(), local: Some(parent), stamp, account: None };
+                        self.protected.push_back(crate::numbers_lock::Prompt::new(stem.into_owned(), bytes, source));
+                        continue;
+                    }
+                    other => other.map(|(_,bytes)| bytes),
+                }
+            } else { crate::icloud::import_bytes(path) }.map_err(|e| e.to_string());
             let docs = match bytes.and_then(|b| B::import_file(&ext, b)) {
                 Ok(docs) => docs,
                 Err(e) => {
@@ -915,6 +931,7 @@ impl<B: Body> Library<B> {
     /// Убирает документ из списка. `true`, если он был открыт и окну нужен другой.
     pub fn remove(&mut self, id: &str, now: i64) -> bool {
         let Some(i) = self.position(id) else { return false };
+        if self.docs[i].pending_book() { return false; }
         self.docs.remove(i);
         self.never_empty(now);
         let was_open = i == self.current;
@@ -1012,6 +1029,7 @@ impl<B: Body> Library<B> {
                     l.last_edit = t;
                     l.active = t;
                 }
+                if let Some(s) = &mut d.locked { s.edited(t); }
                 if let Some(l) = &mut d.file {
                     l.edited(t);
                 }

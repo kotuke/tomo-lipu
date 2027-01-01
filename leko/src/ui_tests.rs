@@ -1069,7 +1069,7 @@ fn numbers_package_keeps_every_sheet_and_table() {
 /// пароль, нулевой байт и зашифрованный однофайловый документ.
 #[test]
 #[ignore]
-fn numbers_password_opens_a_separate_copy() {
+fn numbers_password_keeps_original_protected() {
     use std::io::Read;
     use shelf::Shell;
     let mut data = Vec::new();
@@ -1081,7 +1081,12 @@ fn numbers_password_opens_a_separate_copy() {
     std::fs::create_dir(&dir).unwrap();
     let source = dir.join("Example.numbers");
     std::fs::write(&source, file).unwrap();
-    let mut ui = Ui::new();
+    let fresh = || {
+        let mut ui = Ui::new();
+        ui.0.state.library = shelf::Library::open(dir.join("local"), || samples::all(0));
+        ui
+    };
+    let mut ui = fresh();
     let before = ui.0.state.library.docs.len();
     let show = |ui: &mut Ui| {
         ui.0.update(|s, tx| s.open_paths(std::slice::from_ref(&source), tx));
@@ -1106,16 +1111,57 @@ fn numbers_password_opens_a_separate_copy() {
     wait(&mut ui, "numbers-error");
     assert_eq!(ui.0.state.library.docs.len(), before);
     ui.type_text(password);
-    ui.click_key("numbers-open-copy");
+    ui.click_key("numbers-open");
     wait(&mut ui, "numbers-fold");
     let lib = &ui.0.state.library;
     assert_eq!(lib.docs.len(), before + 1);
     assert!(lib.doc().file.is_none() && lib.doc().link.is_none());
     assert!(lib.doc().sheet.pages()[0].numbers.is_some());
     assert!(std::fs::read(&source).unwrap() == file);
+    let edit = |ui: &mut Ui, value: &str| {
+        ui.settle();
+        ui.click("B2");
+        ui.type_text(value);
+        ui.key(Key::Enter);
+        assert_eq!(ui.input("B2"), value);
+        for _ in 0..200 {
+            ui.settle();
+            if ui.0.find("numbers-failed").is_some() || !ui.0.state.library.doc().pending_book() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("save did not finish");
+    };
+    assert!(lib.doc().password_protected());
+    let id = lib.doc().id.clone();
+    edit(&mut ui, "84720");
+    assert!(ui.0.find("numbers-failed").is_none());
+    edit(&mut ui, "84721");
+    assert!(ui.0.find("numbers-failed").is_none());
+    ui.0.state.library.save_now(1);
+    assert!(!dir.join("local").join(format!("{id}.json")).exists());
+    drop(ui);
+    let updated = std::fs::read(&source).unwrap();
+    assert!(updated != file);
+    let mut ui = fresh();
+    assert!(!ui.0.state.library.docs.iter().any(|d| d.title == "Example"));
+    show(&mut ui);
+    ui.type_text(password);
+    ui.key(Key::Enter);
+    wait(&mut ui, "numbers-fold");
+    assert_eq!(ui.input("B2"), "84721");
+    // Внешняя программа восстановила прежнюю версию, пока книга открыта.
+    std::fs::write(&source, file).unwrap();
+    edit(&mut ui, "11112");
+    wait(&mut ui, "numbers-failed");
+    ui.click_key("numbers-later");
+    ui.0.update(|s,tx| assert!(s.hold(tx)));
+    wait(&mut ui, "numbers-failed");
+    ui.click_key("numbers-discard");
+    assert!(std::fs::read(&source).unwrap() == file);
+    assert!(!ui.0.state.library.docs.iter().any(|d| d.title == "Example"));
+    drop(ui);
     #[cfg(target_os = "macos")]
     {
-        // В дереве iCloud не создаём связь, способную записать копию поверх оригинала.
         let root = dir.join("com~apple~CloudDocs/Books");
         std::fs::create_dir_all(&root).unwrap();
         let package = root.join("Example.numbers");
@@ -1132,9 +1178,19 @@ fn numbers_password_opens_a_separate_copy() {
         ui.type_text(password);
         ui.key(Key::Enter);
         wait(&mut ui, "numbers-fold");
-        assert!(ui.0.state.library.doc().file.is_none());
+        assert!(ui.0.state.library.doc().file.is_some());
         assert!(shelf::read_numbers_package(&package).unwrap() == original);
+        edit(&mut ui, "84721");
+        assert!(ui.0.find("numbers-failed").is_none());
+        assert!(shelf::read_numbers_package(&package).unwrap() != original);
         drop(ui);
+        let mut ui = fresh();
+        ui.0.update(|s,tx| s.open_paths(std::slice::from_ref(&package),tx));
+        wait(&mut ui, "numbers-password");
+        ui.type_text(password);
+        ui.key(Key::Enter);
+        wait(&mut ui, "numbers-fold");
+        assert_eq!(ui.input("B2"), "84721");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -320,6 +320,7 @@ dependencies = [
  "iwork",
  "rune",
  "shelf",
+ "zip 9.10.1",
 ]
 
 [[package]]

@@ -43,12 +43,14 @@ sidebar is hidden. Search covers the whole workbook. Saving keeps one file and
 uses the original sheet and table identifiers. Older local copies without these
 identifiers keep their previous tabs. Open the original again for the grouped view.
 
-For password-protected Numbers files, enter the password and choose **Open Copy**.
-This creates an independent, editable local copy without the Numbers password.
-Cancel to leave the library unchanged. The original stays protected and receives
-no edits. The password is not saved. Both a single-file archive and a package
-with an embedded `Index.zip` are supported for the `.iwpv2` format.
-The optional `numbers_password_opens_a_separate_copy` test reads the demo password,
+For password-protected Numbers files, enter the password and choose **Unlock**.
+Edits go back to the original with the same password. The unlocked workbook
+and its password stay in memory. Reopen the file after restarting and enter
+the password again. Export and upload to other accounts are disabled.
+If the original changes elsewhere, saving stops. Copy any edits you want to
+keep before discarding them and reopening the file. Both single-file archives
+and macOS packages with an embedded `Index.zip` are supported for `.iwpv2`.
+The optional `numbers_password_keeps_original_protected` test reads the demo password,
 a NUL byte and the encrypted book from standard input. Use public test data only.
 
 For ordinary files, import opens a local copy. From the iCloud sidebar, Leko keeps the package format

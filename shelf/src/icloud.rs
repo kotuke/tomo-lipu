@@ -31,6 +31,7 @@ use crate::storage::{Home, LibraryStorage, optional};
 use crate::tr;
 
 mod package;
+pub(crate) mod locked;
 
 /// Как раздел называется в окне.
 pub const NAME: &str = "iCloud";
@@ -270,7 +271,7 @@ enum Fail {
 
 enum Event {
     Listed { generation: usize, got: Result<Snapshot, NoList> },
-    Locked { path: String, bytes: Vec<u8> },
+    Locked { source: locked::Source, bytes: Vec<u8> },
     Opened { path: String, copy: bool, got: Result<Found, String> },
     Looked { doc: String, got: Result<Look, Trouble> },
     /// `shape` это строение документа, каким оно ушло в файл.
@@ -685,7 +686,7 @@ pub(crate) fn import_bytes(path: &Path) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
-fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
+pub(crate) fn read_disk(path: &Path) -> io::Result<(Stamp, Vec<u8>)> {
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("numbers")) {
         return package::read(path);
     }
@@ -912,6 +913,12 @@ fn backup_error(e: io::Error) -> Fail {
 }
 
 fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
+    save_with::<B>(s, None)
+}
+
+fn save_with<B: Body>(s: &Save, password: Option<&str>) -> Result<Saved, Fail> {
+    use crate::numbers_lock::{read, rewrite, Problem};
+    let refuse = |e: Problem| Fail::Refused(e.message());
     let disk = |e: io::Error| Fail::Disk(trouble(&e));
     let (stamp, bytes, mark) = s.at.read(&s.path).map_err(Fail::Disk)?;
     if stamp.hash != s.old.hash || stamp.package != s.old.package {
@@ -925,15 +932,25 @@ fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
         return Err(Fail::Changed);
     }
     let body = B::load(&s.body).ok_or_else(|| Fail::Refused(tr!("The document can’t be read back.").into()))?;
-    let new = body.update(bytes.clone(), &s.place).map_err(Fail::Refused)?;
-    if new == bytes {
+    let new = if let Some(pw) = password {
+        let original = read(&bytes, pw).map_err(refuse)?;
+        let edited = body.update(original, &s.place).map_err(Fail::Refused)?;
+        rewrite(&bytes, &edited, pw).map_err(refuse)?
+    } else {
+        body.update(bytes.clone(), &s.place).map_err(Fail::Refused)?
+    };
+    if new == bytes && password.is_none() {
         return Ok(Saved::Done(stamp));
     }
     if let Place::Server(Some(server)) = &s.at {
         server.check_upload(new.len()).map_err(|e| Fail::Refused(e.text()))?;
     }
     // Перечитываем то, что получилось: в файл попадает только то, что видно в окне.
-    let mut back = B::import_file(&extension(&s.path), new.clone()).map_err(Fail::Refused)?;
+    let check = match password {
+        Some(pw) => read(&new, pw).map_err(refuse)?,
+        None => new.clone(),
+    };
+    let mut back = B::import_file(&extension(&s.path), check).map_err(Fail::Refused)?;
     let at = back.iter().position(|d| d.place == s.place);
     let back = match at {
         Some(i) => Some(back.swap_remove(i).body),
@@ -962,7 +979,7 @@ fn save<B: Body>(s: &Save) -> Result<Saved, Fail> {
             }
         }
     }
-    if let Place::Server(Some(server)) = &s.at && s.sole {
+    if let Place::Server(Some(server)) = &s.at && s.sole && password.is_none() {
         let account = server.to_text();
         let proof = put_proof(&account, &new);
         return Ok(Saved::Ready { account, mark, bytes: new, proof });
@@ -1179,11 +1196,12 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn watch(&mut self, t: f64, tx: &mut Tx) -> bool {
+        let books = self.watch_books(t, tx);
         let (changed, next) = self.follow(t);
         if next.is_finite() {
             tx.wake_after_key(WATCH, Duration::from_secs_f64((next - t).max(0.0) + 0.001));
         }
-        changed
+        changed || books
     }
 
     /// Разбирает ответы потоков и раздаёт им работу. Отдаёт, пора ли перерисовать окно и когда
@@ -1240,7 +1258,7 @@ impl<B: Body> Library<B> {
     fn tend(&mut self, c: &mut Icloud, i: usize, t: f64) -> f64 {
         const NEVER: f64 = f64::INFINITY;
         let Some(l) = &self.docs[i].file else { return NEVER };
-        if l.busy || l.held.is_some() || self.docs[i].held() {
+        if self.docs[i].password_protected() || l.busy || l.held.is_some() || self.docs[i].held() {
             return NEVER;
         }
         let shared = self.docs.iter().any(|d| d.file.as_ref().is_some_and(|o| o.busy && o.path == l.path));
@@ -1341,10 +1359,10 @@ impl<B: Body> Library<B> {
                 }
                 afar || changed || was != c.trouble
             }
-            Event::Locked { path, bytes } => {
-                c.opening.retain(|p| *p != path);
-                if c.wanted.as_ref().is_some_and(|(p, doc)| p == &path && *doc == self.doc().id) {
-                    self.protected.push_back(crate::numbers_lock::Prompt::new(stem(&path), bytes));
+            Event::Locked { source, bytes } => {
+                c.opening.retain(|p| *p != source.path);
+                if c.wanted.as_ref().is_some_and(|(p, doc)| p == &source.path && *doc == self.doc().id) {
+                    self.protected.push_back(crate::numbers_lock::Prompt::new(stem(&source.path), bytes, source));
                     c.wanted = None;
                 }
                 true
@@ -1758,7 +1776,7 @@ impl<B: Body> Library<B> {
 
     /// Есть ли сервер, на который можно сохранить документ `id`.
     pub(crate) fn can_put(&self, id: &str) -> bool {
-        let local = |d: &Doc<B>| !(self.controls.enabled && d.google_origin()) && !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none();
+        let local = |d: &Doc<B>| !d.password_protected() && !(self.controls.enabled && d.google_origin()) && !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none();
         self.server_tree().is_some() && !self.creating.iter().any(|c| c == id)
             && self.position(id).is_some_and(|i| local(&self.docs[i]))
     }
@@ -1965,6 +1983,10 @@ impl<B: Body> Library<B> {
 
     /// Файлы остаются на месте, а открытые документы становятся обычными документами этого Mac.
     pub(crate) fn disconnect(&mut self, spot: Spot) {
+        if self.docs.iter().any(|d| d.password_protected() && d.file.as_ref().is_some_and(|l| l.spot() == spot)) {
+            self.notice = notice(tr!("Close protected spreadsheets first"), tr!("Edits are saved to the original. Close the spreadsheet before disconnecting."));
+            return;
+        }
         let Some(c) = self.files_mut(spot) else { return };
         c.tree = None;
         c.deferred.clear();
@@ -2034,8 +2056,9 @@ impl<B: Body> Library<B> {
                     .map_err(|e| e.text())
                     .and_then(|(_, b, _)| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(&ext, b)? })),
                 None => match at.read(&path) {
-                    Ok((_, bytes, _)) if ext == "numbers" && crate::numbers_lock::protected(&bytes) => {
-                        return Event::Locked { path, bytes };
+                    Ok((stamp, bytes, _)) if ext == "numbers" && crate::numbers_lock::protected(&bytes) => {
+                        let account = match &at { Place::Server(Some(s)) => Some(s.to_text()), _ => None };
+                        return Event::Locked { source: locked::Source { path, stamp, account, local: None }, bytes };
                     }
                     Ok((stamp, bytes, _)) => sheets::<B>(&ext, bytes).map(|docs| Found { stamp, docs }),
                     Err(e) => Err(e.text()),
@@ -2135,6 +2158,7 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn file_status(&self) -> Option<Status> {
+        if let Some(status) = self.doc().book_status() { return Some(status); }
         let calm = |text: String| Some(Status { text, bad: false, more: false });
         let act = |text: String| Some(Status { text, bad: true, more: true });
         let d = self.doc();
@@ -2162,6 +2186,7 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn file_status_press(&mut self) {
+        if let Some(session) = &mut self.doc_mut().locked { session.show = true; return; }
         let i = self.current;
         let server = self.place_name(Spot::Server);
         if let Some(u) = &mut self.docs[i].upload {

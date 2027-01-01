@@ -1357,11 +1357,40 @@ fn cleanup_dialog<S: Shell>(s: &S) -> Option<El> {
 
 fn protected_numbers<S: Shell>(s: &S, width: f32) -> Option<El> {
     use crate::numbers_lock::{cancel, submit};
+    if let Some((i, error)) = s.library().book_error() {
+        fn later<S: Shell>(s: &mut S) {
+            if let Some((i, _)) = s.library().book_error() {
+                s.library_mut().docs[i].locked.as_mut().unwrap().show = false;
+            }
+        }
+        let line = |value: String| text(value).font(font(13.0, 400.0)).w_full().wrap_anywhere();
+        let body = vec![
+            line(s.library().docs[i].title.clone()), line(error.to_owned()),
+            line(tr!("Discarding edits closes the spreadsheet and loses unsaved changes.").into()),
+            dialog_button("numbers-discard", "Discard Edits", white(), red(), |s: &mut S, tx| {
+                if let Some((i, _)) = s.library().book_error() {
+                    let id = s.library().docs[i].id.clone();
+                    s.library_mut().docs[i].locked = None;
+                    s.forget(&id, tx);
+                }
+            }),
+        ];
+        return Some(modal("numbers-failed", (width - 28.0).clamp(260.0, 384.0), tr!("Can’t save").into(),
+            later::<S>, body, vec![
+                dialog_button("numbers-later", "Cancel", Color::srgb(0xEDEDF0), ink(), |s: &mut S, _| later(s)),
+                dialog_button("numbers-retry", "Try Again", S::theme().accent, white(), |s: &mut S, tx| {
+                    if let Some((i, _)) = s.library().book_error() {
+                        s.library_mut().docs[i].locked.as_mut().unwrap().retry();
+                        tx.request_poll();
+                    }
+                }),
+            ]));
+    }
     let prompt = s.library().protected.front()?;
     let accent = S::theme().accent;
     let mut body = vec![
         text(prompt.title.clone()).font(font(13.0, 500.0)).w_full().truncate().help(prompt.title.clone()),
-        text(tr!("A separate copy will stay in the library without the Numbers password. Changes won’t go back to the original."))
+        text(tr!("Edits are saved in the original with the same password. Enter it again after restarting the app."))
             .font(font(13.0, 400.0)).w_full().wrap_anywhere(),
     ];
     let mut buttons = vec![dialog_button("numbers-cancel", "Cancel", Color::srgb(0xEDEDF0), ink(), |s: &mut S, tx| {
@@ -1388,7 +1417,7 @@ fn protected_numbers<S: Shell>(s: &S, width: f32) -> Option<El> {
         if let Some(error) = &prompt.error {
             body.push(text(error.clone()).key("numbers-error").font(font(13.0, 400.0)).color(red()).w_full().wrap_anywhere());
         }
-        buttons.push(dialog_button("numbers-open-copy", "Open Copy", accent, white(), submit::<S>));
+        buttons.push(dialog_button("numbers-open", "Unlock", accent, white(), submit::<S>));
     }
     Some(modal("numbers-unlock", (width - 28.0).clamp(260.0, 384.0),
         tr!("Password for Numbers spreadsheet").into(), cancel::<S>, body, buttons))
