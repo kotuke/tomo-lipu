@@ -62,6 +62,71 @@ fn memory_save_preserves_unedited_parts_and_declares_references() {
     assert_eq!(edited.tables().iter().find(|t| t.name == "Right").unwrap().value(1, 1), CellValue::Text("Правка".into()));
 }
 
+fn dark_file() -> Vec<u8> {
+    let mut doc = Opened::new(&file()).unwrap().doc;
+    // Созданные листы делят один стиль. Первый оставляем без ссылки на него.
+    let first = doc.sheets()[0].identifier;
+    let mut plain = doc.archive(first).unwrap();
+    plain.clear(iwork::table::sheet_field::STYLE);
+    doc.set_archive_for(first, &plain).unwrap();
+    let sheet = doc.archive(doc.sheets()[1].identifier).unwrap();
+    let id = reference_at(&sheet, &[iwork::table::sheet_field::STYLE, 1]).unwrap();
+    let mut style = doc.archive(id).unwrap();
+    let Pb::Bytes(raw) = get_path(&style, &[3, 1, 1]).unwrap() else { panic!() };
+    let mut paint = decode_nested(&raw).unwrap();
+    iwork::style::set_channels(&mut paint, 0.0, 0.0, 0.0, 1.0);
+    set_path(&mut style, &[3, 1, 1], Some(Pb::Bytes(paint.encode()))).unwrap();
+    doc.set_archive_for(id, &style).unwrap();
+    let mut t = doc.table_mut("Right").unwrap();
+    t.fill("B2", color(WHITE)).unwrap();
+    t.fill("B3", color(0x204060).with_alpha(0.5)).unwrap();
+    saved(&mut doc).unwrap()
+}
+
+#[test]
+fn sheet_background_under_transparent_cells_survives_edits() {
+    let bytes = dark_file();
+    let book = open(&bytes);
+    let local = <Book as shelf::Body>::load(&shelf::Body::save(&book)).unwrap();
+    let out = edit(&bytes, |s| s.on(2, |s| s.set(at("B2"), "123"))).unwrap();
+    for b in [&book, &local, &open(&out)] {
+        assert!(!shelf::Body::is_outdated(b));
+        let pages = b.sheet.pages();
+        assert_eq!(pages[0].numbers_background, Some(WHITE));
+        assert_eq!(pages[1].numbers_background, Some(0));
+        assert_eq!(pages[2].numbers_background, Some(0));
+        assert_eq!(pages[1].style(at("B2")).fill, None);
+        assert_eq!(pages[2].style(at("B2")).fill, Some(WHITE));
+        assert_eq!(pages[2].style(at("B3")).fill, Some(0x102030));
+    }
+    let cleared = edit(&out, |s| s.on(2, |s| s.restyle(Range::new(at("B2"), at("B2")), |st| st.fill = None))).unwrap();
+    assert_eq!(open(&cleared).sheet.pages()[2].style(at("B2")).fill, None);
+    assert_eq!(open(&file()).sheet.pages()[0].numbers_background, Some(WHITE));
+    assert_eq!(cell_fill(color(WHITE).with_alpha(0.0), 0x102030), None);
+}
+
+#[test]
+fn old_local_colors_do_not_overwrite_numbers_fills() {
+    let bytes = dark_file();
+    let mut pages = open(&bytes).sheet.pages().to_vec();
+    for p in &mut pages {
+        p.numbers_background = None;
+    }
+    let mut b = Book::new(Sheet::from_pages(pages));
+    b.sheet.on(2, |s| {
+        s.restyle(Range::new(at("B2"), at("B2")), |st| st.fill = None);
+        s.restyle(Range::new(at("B3"), at("B3")), |st| st.fill = Some(0x90A0B0));
+        s.set(at("B2"), "42");
+    });
+    let local = <Book as shelf::Body>::load(&shelf::Body::save(&b)).unwrap();
+    assert!(shelf::Body::is_outdated(&local));
+    let back = open(&shelf::Body::update(&local, bytes, "").unwrap());
+    let p = &back.sheet.pages()[2];
+    assert_eq!(p.input(at("B2")), "42");
+    assert_eq!(p.style(at("B2")).fill, Some(WHITE));
+    assert_eq!(p.style(at("B3")).fill, Some(0x102030));
+}
+
 #[test]
 fn every_table_becomes_a_sheet() {
     let b = open(&file());
@@ -132,7 +197,7 @@ fn old_copies_still_update_but_a_different_source_is_refused() {
     let mut source = out.sheet.pages()[2].numbers.clone().unwrap();
     source.sheet_id = u64::MAX - 1;
     source.table_id = u64::MAX;
-    old.sheet.set_numbers_table(2, source.clone());
+    old.sheet.set_numbers_table(2, source.clone(), WHITE);
     let changed = <Book as shelf::Body>::load(&shelf::Body::save(&old)).unwrap();
     assert_eq!(changed.sheet.pages()[2].numbers.as_ref(), Some(&source));
     assert!(shelf::Body::update(&changed, bytes, "").is_err());
@@ -394,7 +459,7 @@ fn spreadsheets(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 fn round_trip_matches(before: &Book, after: &Book) -> bool {
     super::super::is_same(before, after)
         && before.sheet.pages().iter().zip(after.sheet.pages()).all(|(x, y)| {
-            x.numbers == y.numbers && positions(x, y).into_iter().all(|p| x.display(p) == y.display(p))
+            x.numbers == y.numbers && x.numbers_background == y.numbers_background && positions(x, y).into_iter().all(|p| x.display(p) == y.display(p))
         })
 }
 
@@ -495,6 +560,7 @@ fn editing_literals_keeps_native_formulas() {
         }
         let after = Opened::new(&out).unwrap();
         assert_eq!(before.sources, after.sources, "{name}");
+        assert_eq!(before.backgrounds, after.backgrounds, "{name}");
         let mut count = 0;
         for (i, (a, b)) in before.tables.iter().zip(&after.tables).enumerate() {
             let formulas = a.formula_cells();

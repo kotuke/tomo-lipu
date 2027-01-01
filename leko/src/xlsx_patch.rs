@@ -139,7 +139,9 @@ fn grown(book: &Book, all: &[Page], at: usize) -> Option<Book> {
 /// Книга прежнего чтения вместе с тем, чего оно в файле `was` не видело: с оформлением, дальними
 /// столбцами и формулами, вместо которых в ней стоят значения. `None`, если чтение то же.
 pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
-    if !now.whole || now.grade >= GRADE || now.grade == 3 && was.iter().all(|p| p.old_colors.is_empty()) {
+    let old_numbers = was.iter().any(|p| p.numbers_background.is_some()) && now.sheet.pages().iter().any(|p| p.numbers_background.is_none());
+    let current = now.grade >= GRADE || now.grade == 3 && was.iter().all(|p| p.old_colors.is_empty());
+    if !now.whole || current && !old_numbers {
         return None;
     }
     let mut pages = now.sheet.pages().to_vec();
@@ -148,8 +150,9 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
         if now.grade < 2 {
             restore_layout(page, file);
         }
-        if now.grade < 4 {
+        if now.grade < 4 || page.numbers_background.is_none() && file.numbers_background.is_some() {
             restore_colors(page, file);
+            page.numbers_background = file.numbers_background;
         }
         if now.grade >= 3 {
             continue;
