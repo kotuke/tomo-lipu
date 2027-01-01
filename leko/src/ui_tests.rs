@@ -888,6 +888,24 @@ fn insert_drag_resize_delete_and_undo_a_chart() {
     assert_eq!(rect(&ui), old);
 }
 
+fn check_numbers_branch(ui: &Ui, depth: usize) {
+    let doc = ui.0.state.library.doc();
+    let first = doc.sheet.pages()[0].numbers.as_ref().unwrap();
+    let items = ui.0.elements();
+    let find = |key: &str| items.iter().position(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("нет элемента {key}"));
+    let book = find(&format!("doc-{}", doc.id));
+    let toggle = &items[find("numbers-fold")];
+    let sheet = &items[find(&format!("numbers-sheet-{}", first.sheet_id))];
+    let [x, y, _, h] = items[book].rect;
+    let [left, top, _, height] = toggle.rect;
+    // Стрелка внутри строки книги, первый лист сразу под ней и на ступень глубже.
+    assert_eq!(toggle.parent, Some(book));
+    assert!(top >= y && top + height <= y + h);
+    assert_eq!(left - x, 14.0 * depth as f32);
+    assert_eq!(sheet.rect[0] - left, 14.0);
+    assert!((0.0..=3.0).contains(&(sheet.rect[1] - y - h)));
+}
+
 #[test]
 fn numbers_sheets_and_table_tabs_share_one_document() {
     use leko::sheet::{NumbersTable, Page, Sheet};
@@ -912,8 +930,11 @@ fn numbers_sheets_and_table_tabs_share_one_document() {
     let here = |ui: &Ui| ui.0.state.library.doc().sheet.here();
     assert!(ui.0.find("add-sheet").is_none());
     assert!(ui.0.find("sheet-3").is_none());
+    check_numbers_branch(&ui, 0);
     ui.click_key("sheet-2");
     ui.click_key("numbers-fold");
+    assert_eq!(here(&ui), 1);
+    assert!(ui.0.find("numbers-outline").is_none());
     assert!(ui.0.find("numbers-sheet-202").is_none());
     ui.click_key("numbers-fold");
     ui.click_key("numbers-sheet-202");
@@ -955,8 +976,9 @@ fn numbers_package_keeps_every_sheet_and_table() {
     let dir = std::env::temp_dir().join(format!("leko-package-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let home = dir.join("home");
-    let path = "com~apple~CloudDocs/Plan.numbers";
+    let path = "com~apple~CloudDocs/Books/Plan.numbers";
     let source = dir.join(path);
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
     let mut doc = iwork::Document::new_spreadsheet("Page 1", "Data 1", 4, 3).unwrap();
     for i in 1..=12 {
         let page = format!("Page {i}");
@@ -972,10 +994,15 @@ fn numbers_package_keeps_every_sheet_and_table() {
 
     let mut ui = Ui::new();
     ui.0.state.library = shelf::Library::open(home.clone(), || samples::all(0)).with_icloud(Some(dir.clone()));
-    ui.0.update(|s: &mut App, tx| {
-        s.connect_icloud(tx);
-        s.open_placed_file(path, tx);
-    });
+    ui.0.update(App::connect_icloud);
+    let folder = "fold-com~apple~CloudDocs/Books";
+    for _ in 0..100 {
+        ui.settle();
+        if ui.0.find(folder).is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    ui.click_key(folder);
+    ui.click_key(&format!("file-{path}"));
     for _ in 0..100 {
         ui.settle();
         if ui.0.state.library.doc().file.is_some() {
@@ -990,6 +1017,20 @@ fn numbers_package_keeps_every_sheet_and_table() {
     assert_eq!(last_sheet.table_name, "Total 12");
     let sheet_row = format!("numbers-sheet-{}", last_sheet.sheet_id);
     let tab = format!("sheet-{}", pages[23].id);
+    check_numbers_branch(&ui, 1);
+    ui.click_key("numbers-fold");
+    assert!(ui.0.find(&sheet_row).is_none());
+    assert!(ui.0.find(folder).is_some());
+    ui.click_key("numbers-fold");
+    // В результатах поиска папки нет. При очистке возвращается исходный отступ.
+    ui.click_key(SEARCH_FIELD);
+    ui.type_text("Plan");
+    ui.settle();
+    check_numbers_branch(&ui, 0);
+    ui.cmd('a');
+    ui.key(Key::Backspace);
+    ui.settle();
+    check_numbers_branch(&ui, 1);
     ui.0.update(|_: &mut App, tx| tx.scroll_into_view(sheet_row.clone()));
     ui.settle();
     ui.click_key(&sheet_row);
@@ -1022,4 +1063,78 @@ fn numbers_package_keeps_every_sheet_and_table() {
     assert!(local.doc().sheet.pages()[23].display(pos).is_empty());
     drop(ui);
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Публичная демонстрационная книга с известным паролем. На stdin —
+/// пароль, нулевой байт и зашифрованный однофайловый документ.
+#[test]
+#[ignore]
+fn numbers_password_opens_a_separate_copy() {
+    use std::io::Read;
+    use shelf::Shell;
+    let mut data = Vec::new();
+    std::io::stdin().read_to_end(&mut data).unwrap();
+    let at = data.iter().position(|b| *b == 0).unwrap();
+    let password = std::str::from_utf8(&data[..at]).unwrap();
+    let file = &data[at+1..];
+    let dir = std::env::temp_dir().join(format!("leko-locked-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("Example.numbers");
+    std::fs::write(&source, file).unwrap();
+    let mut ui = Ui::new();
+    let before = ui.0.state.library.docs.len();
+    let show = |ui: &mut Ui| {
+        ui.0.update(|s, tx| s.open_paths(std::slice::from_ref(&source), tx));
+        ui.settle();
+        assert!(ui.0.find("numbers-password").is_some());
+    };
+    show(&mut ui);
+    ui.key(Key::Escape);
+    assert!(ui.0.find("numbers-password").is_none());
+    assert_eq!(ui.0.state.library.docs.len(), before);
+    show(&mut ui);
+    ui.type_text("incorrect");
+    ui.key(Key::Enter);
+    let wait = |ui: &mut Ui, key| {
+        for _ in 0..200 {
+            ui.settle();
+            if ui.0.find(key).is_some() {return;}
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("missing {key}");
+    };
+    wait(&mut ui, "numbers-error");
+    assert_eq!(ui.0.state.library.docs.len(), before);
+    ui.type_text(password);
+    ui.click_key("numbers-open-copy");
+    wait(&mut ui, "numbers-fold");
+    let lib = &ui.0.state.library;
+    assert_eq!(lib.docs.len(), before + 1);
+    assert!(lib.doc().file.is_none() && lib.doc().link.is_none());
+    assert!(lib.doc().sheet.pages()[0].numbers.is_some());
+    assert!(std::fs::read(&source).unwrap() == file);
+    #[cfg(target_os = "macos")]
+    {
+        // В дереве iCloud не создаём связь, способную записать копию поверх оригинала.
+        let root = dir.join("com~apple~CloudDocs/Books");
+        std::fs::create_dir_all(&root).unwrap();
+        let package = root.join("Example.numbers");
+        iwork::Package::from_bytes(file).unwrap().write_as(&package, iwork::Form::Directory).unwrap();
+        let original = shelf::read_numbers_package(&package).unwrap();
+        let mut ui = Ui::new();
+        ui.0.state.library = shelf::Library::open(dir.join("home"), || samples::all(0)).with_icloud(Some(dir.clone()));
+        ui.0.update(App::connect_icloud);
+        let folder = "fold-com~apple~CloudDocs/Books";
+        wait(&mut ui, folder);
+        ui.click_key(folder);
+        ui.click_key("file-com~apple~CloudDocs/Books/Example.numbers");
+        wait(&mut ui, "numbers-password");
+        ui.type_text(password);
+        ui.key(Key::Enter);
+        wait(&mut ui, "numbers-fold");
+        assert!(ui.0.state.library.doc().file.is_none());
+        assert!(shelf::read_numbers_package(&package).unwrap() == original);
+        drop(ui);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

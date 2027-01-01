@@ -1355,6 +1355,7 @@ dependencies = [
  "rune-sha",
  "ureq",
  "windows-sys 0.101.0",
+ "zeroize",
  "zip 9.10.1",
 ]
 

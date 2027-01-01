@@ -336,7 +336,9 @@ pub trait Shell: Sized + 'static {
     fn export_doc(&mut self, id: String, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
-        if lib.controls.enabled && lib.docs.iter().any(|d| d.id == id && d.downloaded && d.link.is_none()) {
+        // Даже исходно местный документ после синхронизации может содержать
+        // правки из Google. Признак загрузки нужен только для автоудаления.
+        if lib.controls.enabled && lib.docs.iter().any(|d| d.id == id && d.google_origin() && d.link.is_none()) {
             lib.controls.ask_export = Some(id);
             return;
         }
@@ -367,7 +369,7 @@ pub trait Shell: Sized + 'static {
                     if lib.controls.enabled && lib.docs.iter().any(|d| d.id == id && d.link.is_some() != linked) {
                         Err(tr!("The file or connection changed. Try exporting again.").into())
                     } else if let Some(doc) = lib.docs.iter().find(|d| d.id == id)
-                        && lib.controls.enabled && doc.downloaded
+                        && lib.controls.enabled && doc.google_origin()
                         && let Some(link) = &doc.link
                     {
                         // Проверка идёт в фоновом потоке после выбора места. Ответ
@@ -402,7 +404,7 @@ pub trait Shell: Sized + 'static {
     fn export_to(&self, id: &str, path: &Path) -> Result<(), String> {
         let doc = self.library().docs.iter().find(|d| d.id == id);
         let doc = doc.ok_or_else(|| tr!("The {} no longer exists.", Self::NOUN.to_lowercase()))?;
-        if self.library().controls.enabled && doc.downloaded && doc.link.is_some() {
+        if self.library().controls.enabled && doc.google_origin() && doc.link.is_some() {
             return Err(tr!("Google Drive didn’t confirm permission to download and copy this file. Check the owner’s settings.").into());
         }
         write_copy(doc, path)
@@ -697,6 +699,7 @@ pub trait Shell: Sized + 'static {
     fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         let mut changed = self.tick(t, tx);
         changed |= self.library_mut().tick(t, tx);
+        changed |= crate::numbers_lock::poll(self, tx);
         if std::mem::take(&mut self.library_mut().controls.settle) {
             self.remove_google_copies(false, tx);
             changed = true;

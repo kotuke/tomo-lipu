@@ -118,7 +118,15 @@ fn files(root: &Path) -> io::Result<Vec<String>> {
         }
     }
     names.sort_unstable();
-    for required in ["Index/Document.iwa", "Index/Metadata.iwa", "Metadata/Properties.plist"] {
+    // Защищённый пакет может держать все таблицы во вложенном Index.zip.
+    // Проверяем состав индекса отдельно при открытии с паролем.
+    let packed = names.iter().any(|n| n == ".iwpv2") && names.iter().any(|n| n == "Index.zip");
+    let required: &[&str] = if packed {
+        &["Metadata/Properties.plist"]
+    } else {
+        &["Index/Document.iwa", "Index/Metadata.iwa", "Metadata/Properties.plist"]
+    };
+    for &required in required {
         if !names.iter().any(|name| name == required) {
             return Err(invalid());
         }
@@ -136,7 +144,7 @@ fn snapshot(root: &Path) -> io::Result<Vec<u8>> {
         if len > remaining {
             return Err(large());
         }
-        if len == 0 && (name.ends_with(".iwa") || name == "Metadata/Properties.plist") {
+        if len == 0 && (name.ends_with(".iwa") || matches!(name.as_str(), "Metadata/Properties.plist" | "Index.zip" | ".iwpv2")) {
             return Err(invalid());
         }
         zip.start_file(name, options).map_err(io::Error::other)?;

@@ -3,6 +3,13 @@
 
 #[rustfmt::skip]
 pub static WORDS: &[(&str, &str)] = &[
+    ("Password for Numbers spreadsheet", "Пароль книги Numbers"),
+    ("{} (local copy)", "{} (местная копия)"),
+    ("Open Copy", "Открыть копию"),
+    ("Opening spreadsheet…", "Открываем книгу…"),
+    ("A separate copy will stay in the library without the Numbers password. Changes won’t go back to the original.", "В библиотеке останется отдельная копия без пароля Numbers. Правки не попадут в оригинал."),
+    ("That password didn’t open this spreadsheet. Try again.", "Пароль не подошёл. Попробуйте ещё раз."),
+    ("This protected spreadsheet is incomplete, damaged or uses an unsupported format.", "Защищённая книга загружена не полностью, повреждена или имеет неподдерживаемый формат."),
     ("Nimi", "Ними"),
     ("Leko", "Леко"),
     ("Pona", "Пона"),
@@ -29,6 +36,10 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Can’t save to the server", "Не удаётся сохранить на сервере"),
     ("Google copies can’t be uploaded directly. Use Export to save a file on this computer.", "Копии из Google нельзя отправлять на сервер напрямую. Чтобы сохранить файл на компьютере, выберите «Экспортировать…»."),
     ("Check Google access", "Проверьте доступ к Google"),
+    ("Sign-out was interrupted. Check myaccount.google.com/connections and remove this app’s access if needed. Check the “{} – Google” entry in your computer’s credential store.", "Выход прервался. Проверьте доступ приложения на myaccount.google.com/connections и при необходимости отзовите его. Проверьте запись «{} – Google» в системном хранилище паролей."),
+    ("After checking Google and removing the saved sign-in, confirm below. You can keep working locally and return to Google in Settings.", "После проверки и удаления записи входа подтвердите выход. Можно продолжить работу с местными файлами и вернуться к Google в настройках."),
+    ("The Google sign-in is still saved or the credential store is unavailable. Check the entry and try again.", "Запись входа в Google осталась или хранилище паролей недоступно. Проверьте запись и повторите попытку."),
+    ("I checked access", "Доступ проверен"),
     ("This app no longer has a saved Google sign-in on this computer.", "На этом компьютере у приложения не осталось сохранённых данных для входа в Google."),
     ("Couldn’t remove the Google sign-in. Delete “{}” from your computer’s credential store.", "Не удалось удалить данные для входа в Google. Удалите запись «{}» из системного хранилища паролей."),
     ("Google confirmed that access was revoked.", "Google подтвердил отзыв доступа."),

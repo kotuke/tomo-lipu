@@ -178,9 +178,14 @@ impl<B: Body> Library<B> {
             Event::SignedOut(warning) => {
                 g.signing_out = false;
                 if let Some(line) = warning {
-                    self.notice = notice(tr!("Check Google access"), line);
+                    if self.controls.committed {
+                        self.review_sign_out(line);
+                    } else {
+                        self.notice = notice(tr!("Check Google access"), line);
+                    }
+                } else if self.controls.committed && self.controls.sign_out_warning.is_none() {
+                    self.finish_cleanup();
                 }
-                if self.controls.committed { self.finish_cleanup(); }
             }
             Event::AccessEnded(warning) => {
                 if self.controls.enabled {
@@ -660,6 +665,10 @@ impl<B: Body> Library<B> {
     /// Начинает то, для чего нужен Google. Перед входом сначала объясняет, что будет: окно с вопросом
     /// покажет `asking`, а продолжит [`Self::proceed`].
     pub(crate) fn wish(&mut self, wish: Wish) {
+        if self.controls.sign_out_warning.is_some() {
+            self.controls.check_later = false;
+            return;
+        }
         let Some(mut g) = self.google.take() else { return };
         if self.controls.blocked || self.controls.reviewing || g.signing_out || g.committing || wish == Wish::Catalog && !g.allow_catalog {
             self.google = Some(g);
@@ -1303,6 +1312,71 @@ pub(crate) mod tests {
         let lib = dir.open().with_google_controls();
         assert!(!lib.controls.settle && lib.controls.reviewing);
         assert_eq!(lib.next_copy().unwrap().0, "synced");
+    }
+
+    #[test]
+    fn failed_or_interrupted_sign_out_waits_for_manual_confirmation() {
+        for interrupted in [false, true] {
+            let dir = Temp::new("manual-sign-out");
+            let server = fake_google::start(0);
+            let store = Credentials::memory();
+            let open = || {
+                let mut lib = dir.open();
+                let client = Client { id: "id".into(), secret: "secret".into() };
+                lib.google = Some(Google::with("Test", Some(client), Hosts::local(server.port), store.clone()));
+                lib.with_google_controls()
+            };
+            let marker = dir.0.join(".google-sign-out");
+            let service = "Test – Google";
+            let mut lib = open();
+            lib.doc_mut().0.push_str(" local edit");
+            lib.drive = Some(Drive::default());
+            lib.save_now(1);
+            store.write(service, "google", b"rejected").unwrap();
+            if interrupted {
+                // Остановка до отправки запроса, но уже после последнего удаления.
+                std::fs::write(&marker, []).unwrap();
+            } else {
+                lib.controls.reviewing = true;
+                lib.clean_copies(2, true);
+                run(&mut lib, &mut 1., |l| l.controls.sign_out_warning.is_some());
+                assert!(lib.controls.sign_out_warning.as_ref().unwrap().contains("myaccount.google.com/connections"));
+                assert!(store.read(service).unwrap().is_none());
+                assert!(!lib.can_connect() && lib.drive.is_none());
+            }
+            assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+            drop(lib);
+
+            // Старая отметка не даёт права удалять или отзывать заменивший ключ.
+            store.write(service, "google", b"refresh").unwrap();
+            let mut lib = open();
+            let warning = lib.controls.sign_out_warning.as_ref().unwrap();
+            assert!(warning.contains(service) && warning.contains("myaccount.google.com/connections"));
+            assert!(lib.drive.is_none() && !lib.can_connect() && !lib.controls.settle);
+            lib.clean_copies(3, true);
+            lib.controls.check_later = true;
+            lib.acknowledge_sign_out(4);
+            assert!(marker.exists());
+            lib.wish(Wish::Pick);
+            assert!(!lib.controls.check_later && lib.asking.is_none());
+            lib.acknowledge_sign_out(5);
+            assert!(lib.notice.take().is_some() && marker.exists() && !lib.can_connect());
+            for t in 1..=10 { pass(&mut lib, f64::from(t)); }
+            assert!(store.read(service).unwrap().is_some());
+            assert!(!lib.google.as_ref().unwrap().is_waiting());
+            assert_eq!(lib.doc().0, "one local edit");
+            assert_eq!(server.lock(|g| g.calls.get("revoke").copied().unwrap_or(0)), if interrupted { 0 } else { 1 });
+
+            store.delete(service).unwrap();
+            lib.acknowledge_sign_out(6);
+            assert!(lib.can_connect() && !marker.exists());
+            drop(lib);
+            let mut lib = open();
+            assert!(lib.can_connect() && lib.controls.sign_out_warning.is_none());
+            assert_eq!(lib.doc().0, "one local edit");
+            lib.wish(Wish::Pick);
+            assert!(matches!(lib.asking, Some(Wish::Pick)));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod icloud;
 pub mod icons;
 pub mod lang;
 mod library;
+mod numbers_lock;
 mod privacy;
 pub mod ooxml;
 mod server;

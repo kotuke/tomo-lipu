@@ -364,6 +364,12 @@ impl<B: Body> Doc<B> {
         Ok(())
     }
 
+    /// Проверка незавершённой записи перед восстановлением тем же декодером,
+    /// которым полка будет открывать документ.
+    pub fn is_record(id: &str, bytes: &[u8]) -> bool {
+        std::str::from_utf8(bytes).ok().and_then(|text| Self::from_text(id, text)).is_some()
+    }
+
     fn from_text(id: &str, text: &str) -> Option<Self> {
         let v = rune_json::parse_owned(text).ok()?;
         // Файл из будущей версии приложения не трогаем: перезапись потеряла бы новые поля.
@@ -447,6 +453,7 @@ pub struct Library<B: Body> {
     pub(crate) icloud: Option<Icloud>,
     /// Сервер WebDAV: с файлами на нём работает тот же код, что и с iCloud.
     pub(crate) server: Option<Icloud>,
+    pub(crate) protected: std::collections::VecDeque<crate::numbers_lock::Prompt>,
     pub(crate) joining: Joining,
     pub(crate) putting: Putting,
     /// `None`, пока Google не подключили.
@@ -546,6 +553,7 @@ impl<B: Body> Library<B> {
             google: None,
             icloud: None,
             server: None,
+            protected: Default::default(),
             joining: Joining::default(),
             putting: Putting::default(),
             drive: None,
@@ -871,7 +879,13 @@ impl<B: Body> Library<B> {
         for path in paths {
             let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
             let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
-            let docs = match crate::icloud::import_bytes(path).map_err(|e| e.to_string()).and_then(|b| B::import_file(&extension(&file), b)) {
+            let ext = extension(&file);
+            let bytes = crate::icloud::import_bytes(path).map_err(|e| e.to_string());
+            if ext == "numbers" && B::kind_of(&ext).is_some() && bytes.as_ref().is_ok_and(|b| crate::numbers_lock::protected(b)) {
+                self.protected.push_back(crate::numbers_lock::Prompt::new(stem.into_owned(), bytes.unwrap()));
+                continue;
+            }
+            let docs = match bytes.and_then(|b| B::import_file(&ext, b)) {
                 Ok(docs) => docs,
                 Err(e) => {
                     failed.push(format!("{file}: {e}"));

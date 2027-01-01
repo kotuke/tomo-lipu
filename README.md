@@ -36,14 +36,22 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 
 Leko reads and edits Numbers files by itself, Apple's app isn't needed. Both single
 files and **Numbers packages** (folders ending in `.numbers`) open as one workbook.
-For a newly opened Numbers workbook, the sidebar lists sheets that contain tables
-under the current file. Select a sheet to see its table tabs. The table menu below
+Expand the workbook row in the sidebar to see its sheets. Select a sheet to see
+its table tabs. The table menu below
 the grid lists all sheets and tables with their original names, even when the
 sidebar is hidden. Search covers the whole workbook. Saving keeps one file and
 uses the original sheet and table identifiers. Older local copies without these
 identifiers keep their previous tabs. Open the original again for the grouped view.
 
-Import opens a local copy. From the iCloud sidebar, Leko keeps the package format
+For password-protected Numbers files, enter the password and choose **Open Copy**.
+This creates an independent, editable local copy without the Numbers password.
+Cancel to leave the library unchanged. The original stays protected and receives
+no edits. The password is not saved. Both a single-file archive and a package
+with an embedded `Index.zip` are supported for the `.iwpv2` format.
+The optional `numbers_password_opens_a_separate_copy` test reads the demo password,
+a NUL byte and the encrypted book from standard input. Use public test data only.
+
+For ordinary files, import opens a local copy. From the iCloud sidebar, Leko keeps the package format
 and puts the original package in `Originals` on the first save. Download the whole
 package first. It can contain up to 100 MiB of data, 20,000 items and eight levels
 of subfolders, without links. Saving in place requires a Mac and a volume that
@@ -309,7 +317,8 @@ Before downloading or syncing content, the worker checks the individual file’s
 `canDownload` and `canCopy` capabilities. A missing or negative flag stops the
 operation. When importing a shared file, the user must also confirm that its owner
 allows offline storage. The worker checks the flags again after confirmation.
-The worker rechecks both capabilities before exporting a linked download. A detached working
+The worker rechecks both capabilities before exporting any linked copy, including
+older records and files first created locally and later synced. A detached working
 copy has no live link to check. The user must confirm permission to export it.
 The check does not retroactively erase existing offline data or external exports.
 
@@ -323,7 +332,8 @@ decision before reconnecting. An unconfirmed rename alone counts as an edit.
 Cancelling an export never authorizes deletion. After a restart, only a download
 marked as synced in the saved record and still matching its saved base qualifies
 for automatic cleanup. Older records without that confirmation are handled
-conservatively. Cleanup never doubles as a successful network sync.
+conservatively. A temporary file from an interrupted save is removed only if its
+contents match the saved document. Cleanup never doubles as a successful network sync.
 The notice reports the number of synced downloads removed in this pass and
 the number of copies left for review after the library is saved.
 
@@ -344,6 +354,12 @@ about copies already removed. A missing connection alone does not authorize
 deletion. A host with staged writes can implement
 `LibraryStorage::prepare_google_cleanup` to check them before deletion; an
 error stops cleanup. Keep the whole library together during recovery.
+
+With Google controls enabled, an interrupted or unconfirmed sign-out with no
+copies left requires a manual check of Google connections and the credential
+store. **Later** postpones this step. **I checked access** also verifies that
+the saved sign-in is absent before clearing the marker. Restarting the app
+does not retry revocation against a replacement login.
 
 ## Build
 

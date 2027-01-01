@@ -87,6 +87,11 @@ impl Keys {
         self.save("google", refresh)
     }
 
+    pub(super) fn absent(&self) -> bool {
+        // Ошибка чтения не подтверждает отсутствие записи.
+        matches!(self.store.read(&self.service), Ok(None))
+    }
+
     /// Отсутствие записи тоже успех. В сообщении только имя службы, без ответа хранилища.
     pub(super) fn delete(&self) -> Result<(), String> {
         let failed = || tr!("Couldn’t remove the Google sign-in. Delete “{}” from your computer’s credential store.", self.service);

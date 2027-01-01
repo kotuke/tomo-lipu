@@ -536,16 +536,12 @@ fn stats(s: Sight) -> Option<El> {
 
 /// У листов Numbers нет отдельных файлов на полке. Строка переключает редактор на одну
 /// из таблиц книги, сохраняя и ссылку на оригинал, и текущую правку формулы.
-fn numbers_outline<H: Host>(s: Sight) -> Option<El> {
+fn numbers_outline<H: Host>(s: Sight) -> Option<ui::Outline> {
     let pages = s.sheet().pages();
     let active = pages[s.sheet().here()].numbers.as_ref()?;
     let folded = s.sheets_folded;
     let picking = points(s.editor);
-    let label = if folded { tr!("{}, collapsed", tr!("Sheets")) } else { tr!("{}, expanded", tr!("Sheets")) };
-    let head = row()
-        .key("numbers-fold")
-        .w_full().h(26.0).pl(14.0).items_center().gap(6.0).radius(6.0).hover(ui::hover())
-        .role("button").label(label).preserve_focus_on_press(picking)
+    let toggle = el().key("numbers-fold").preserve_focus_on_press(picking)
         .on_press(|s: &mut H, tx: &mut Tx| {
             let mut desk = s.desk();
             desk.sheets_folded = !desk.sheets_folded;
@@ -555,13 +551,11 @@ fn numbers_outline<H: Host>(s: Sight) -> Option<El> {
                     tx.scroll_into_view_in("documents", format!("numbers-sheet-{}", table.sheet_id));
                 }
             }
-        })
-        .child(rune::icon(if folded { &ic::CHEVRON_RIGHT } else { &ic::CHEVRON_DOWN }, 12.0).color(muted()))
-        .child(text(tr!("Sheets")).font(font(12.0, 600.0)).color(muted()));
-    let mut list = col().key("numbers-outline").w_full().child(head);
+        });
     if folded {
-        return Some(list);
+        return Some(ui::Outline { toggle, rows: None });
     }
+    let mut list = col().key("numbers-outline").w_full();
     let mut seen = std::collections::HashSet::new();
     for (i, page) in pages.iter().enumerate() {
         let Some(table) = &page.numbers else { continue };
@@ -573,15 +567,15 @@ fn numbers_outline<H: Host>(s: Sight) -> Option<El> {
         let name = &table.sheet_name;
         let item = row()
             .key(format!("numbers-sheet-{}", table.sheet_id))
-            .w_full().pl(28.0).pr(8.0).py(6.0).gap(6.0).items_center().radius(6.0)
+            .w_full().pl(24.0).pr(8.0).py(6.0).gap(6.0).items_center().radius(6.0)
             .fill(if selected { H::theme().pressed } else { ui::CLEAR }).hover(ui::hover())
             .role("treeitem").checked(selected).label(name.clone()).preserve_focus_on_press(picking)
             .on_press(move |s: &mut H, tx: &mut Tx| s.desk().open_page(at, tx))
-            .child(rune::icon(&ic::FILE_TEXT, 14.0).color(if selected { H::theme().accent } else { muted() }))
+            .child(rune::icon(&ic::FILE_TEXT, 16.0).color(if selected { H::theme().accent } else { muted() }))
             .child(text(name.clone()).font(font(13.0, if selected { 600.0 } else { 400.0 })).grow(1.0).min_w(0.0).wrap_anywhere());
         list = list.child(item);
     }
-    Some(list)
+    Some(ui::Outline { toggle, rows: Some(list) })
 }
 
 /// Выбор доступен и со скрытой полкой, и когда вкладки не помещаются по ширине.
