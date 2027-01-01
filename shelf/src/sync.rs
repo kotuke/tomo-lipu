@@ -276,6 +276,9 @@ impl<B: Body> Library<B> {
                                 }
                                 if !d.can_edit(&link.file) {
                                     link.pulled = None;
+                                } else if link.trouble == Some(Trouble::Missing) {
+                                    // Доступ мог вернуться раньше следующей попытки чтения.
+                                    link.next = t;
                                 }
                             }
                         }
@@ -320,7 +323,18 @@ impl<B: Body> Library<B> {
                             self.take_in(i, state, None, t, now);
                         }
                     }
-                    Err(e) => l.fail(unseen(e), t),
+                    Err(e) => {
+                        let e = unseen(e);
+                        // При смене прав отказ может прийти раньше списка. Повторные
+                        // отказы по тому же файлу не должны запускать цикл запросов.
+                        if e == ApiError::Missing && l.trouble != Some(Trouble::Missing)
+                            && let Some(d) = &mut self.drive
+                            && d.catalog && d.has(&l.file) && d.trouble.is_none()
+                        {
+                            d.next = 0.0;
+                        }
+                        l.fail(e, t);
+                    }
                 }
             }
             Event::Pushed { doc, after, shape, done } => {
@@ -769,15 +783,30 @@ impl<B: Body> Library<B> {
         }
         let Some(l) = &d.link else { return self.file_status() };
         let ahead = self.is_ahead(self.current);
+        let read_only = || calm(tr!("Google Drive: read only").into());
         match &l.trouble {
             _ if l.held.is_some() => act(tr!("Choose which changes to keep"), true),
             Some(Trouble::SignIn) => act(tr!("Sign in to Google again"), true),
             Some(Trouble::Offline) if ahead => act(tr!("Offline. Changes are kept here"), false),
             Some(Trouble::Offline) => act(tr!("Offline"), false),
-            Some(Trouble::Missing) => act(tr!("Not found in Google Drive"), true),
+            Some(Trouble::Missing) => {
+                // read_only защищает и исчезнувшие файлы. Для статуса нужно
+                // подтверждение, что файл по-прежнему есть в каталоге.
+                if let Some(drive) = &self.drive
+                    && drive.catalog && drive.has(&l.file) && drive.trouble.is_none()
+                {
+                    if self.google.as_ref().is_some_and(|g| g.verified) && !drive.can_edit(&l.file) {
+                        return read_only();
+                    }
+                    if drive.busy || drive.next == 0.0 || l.busy {
+                        return calm(tr!("Checking Google Drive…").into());
+                    }
+                }
+                act(tr!("Not found in Google Drive"), true)
+            }
             Some(Trouble::Denied(_)) => act(tr!("Google denied access"), true),
             Some(Trouble::Refused(_)) => act(tr!("Changes weren’t accepted"), true),
-            None if self.google_read_only(self.current) => calm(tr!("Google Drive: read only").into()),
+            None if self.google_read_only(self.current) => read_only(),
             None if ahead => calm(tr!("Saving to Google Drive…").into()),
             None => calm(tr!("Saved in {}", d.product().unwrap_or(Cl::<B>::PRODUCT))),
         }
@@ -1372,6 +1401,53 @@ pub(crate) mod tests {
         assert!(lib.doc().link.is_none() && lib.doc().from_catalog);
         assert_eq!(lib.doc().0, "one pending");
         assert_eq!(text(file), "one");
+    }
+
+    #[test]
+    fn a_view_only_catalog_entry_distinguishes_a_failed_pull_from_a_lost_file() {
+        let file = "access-change";
+        let dir = Temp::new(file);
+        let mut lib = linked(&dir, file, "one");
+        let mut g = lib.google.take().unwrap();
+        g.wish = Some(Wish::Catalog);
+        lib.on_event(&mut g, Event::SignedIn(vec![], "alex@example.com".into()), 0.0, 0, &mut |_| Ok(()));
+        lib.google = Some(g);
+        let event = |lib: &mut Library<Note>, e, now: i64| {
+            let mut g = lib.google.take().unwrap();
+            lib.on_event(&mut g, e, now as f64, now, &mut |_| Ok(()));
+            lib.google = Some(g);
+        };
+        let doc = lib.doc().id.clone();
+        let pull = |e| Event::Pulled { doc: doc.clone(), got: Err(e) };
+        let list = |items| Event::Listed(Ok(items));
+        let only = || list(crate::google::drive::tests::view_only(file));
+        let missing = "Not found in Google Drive";
+        let reader = "Google Drive: read only";
+
+        // Сначала не удалось прочитать документ, а затем пришли новые права.
+        event(&mut lib, list(listing(&[(file, "", false)])), 1);
+        event(&mut lib, pull(ApiError::Missing), 2);
+        assert_eq!(lib.drive().unwrap().next, 0.0);
+        assert_eq!(lib.status_text(), "Checking Google Drive…");
+        event(&mut lib, only(), 3);
+        assert_eq!(lib.status_text(), reader);
+
+        // Очередной отказ после обновления списка не должен вернуть ошибку.
+        event(&mut lib, pull(ApiError::Denied("No permission".into())), 4);
+        assert!(lib.drive().unwrap().next > 4.0);
+        let status = lib.status().unwrap();
+        assert_eq!(status.text, reader);
+        assert!(!status.bad && !status.more);
+        event(&mut lib, list(listing(&[])), 5);
+        assert_eq!(lib.status_text(), missing);
+        event(&mut lib, only(), 6);
+        event(&mut lib, list(listing(&[(file, "", false)])), 7);
+        assert_eq!(lib.doc().link.as_ref().unwrap().next, 7.0);
+        event(&mut lib, pull(ApiError::Missing), 8);
+        assert_eq!(lib.status_text(), missing);
+        event(&mut lib, only(), 9);
+        event(&mut lib, pull(ApiError::SignIn), 10);
+        assert_eq!(lib.status_text(), "Sign in to Google again");
     }
 
     #[test]

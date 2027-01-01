@@ -345,6 +345,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Saved in {}", "Сохранено на Google Диске"),
     ("Offline", "Нет интернета"),
     ("Offline. Changes are kept here", "Нет интернета. Правки пока здесь"),
+    ("Checking Google Drive…", "Проверяем доступ на Google Диске…"),
     ("Not found in Google Drive", "Файла нет на Google Диске"),
     ("Google denied access", "Google не дал доступ"),
     ("Changes weren’t accepted", "Google не принял правки"),

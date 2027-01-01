@@ -326,6 +326,12 @@ pub(crate) mod tests {
         Listing { account: "alex@example.com".into(), items: items.iter().map(item).collect() }
     }
 
+    pub(crate) fn view_only(file: &str) -> Listing {
+        let mut files = listing(&[(file, "", false)]);
+        files.items[0].can_edit = false;
+        files
+    }
+
     fn names<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<&'a str> {
         items.map(|f| f.name.as_str()).collect()
     }
