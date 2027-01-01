@@ -265,6 +265,21 @@ impl Google {
             ("GET", ["drive", "v3", "changes", "startPageToken"]) => self.start_page_token(query),
             ("GET", ["drive", "v3", "changes"]) => self.changes(query),
             ("GET", ["drive", "v3", "files", id]) if self.docs.contains_key(*id) || self.sheets.contains_key(*id) => {
+                let fields = parse_query(query);
+                if fields.get("fields").is_some_and(|s| s.contains("capabilities")) {
+                    if !matches!(fields["fields"].as_str(), "name,ownedByMe,capabilities(canDownload,canCopy)" | "capabilities(canDownload,canCopy)") {
+                        return bad("Unexpected permission fields");
+                    }
+                    self.count("permissions");
+                    if fields.get("supportsAllDrives").map(String::as_str) != Some("true") {
+                        return bad("Missing supportsAllDrives");
+                    }
+                    let name = self.docs.get(*id).map(|d| &d.title).unwrap_or_else(|| &self.sheets[*id].title);
+                    let caps = if self.drive.unknown_permissions.contains(*id) { Value::Null } else {
+                        json!({ "canDownload": !self.drive.no_download.contains(*id), "canCopy": !self.drive.no_copy.contains(*id) })
+                    };
+                    return Ok(json!({ "name": name.clone(), "ownedByMe": !self.drive.shared.contains(*id), "capabilities": caps }));
+                }
                 Ok(json!({ "mimeType": self.mime(id) }))
             }
             ("PATCH", ["drive", "v3", "files", id]) => {

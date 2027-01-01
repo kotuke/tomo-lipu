@@ -301,6 +301,14 @@ other external services and explain their offline-copy policy before consent.
 Older copies detached without a provenance flag and files re-imported from a
 user export cannot always be identified.
 
+Before downloading or syncing content, the worker checks the individual file’s
+`canDownload` and `canCopy` capabilities. A missing or negative flag stops the
+operation. When importing a shared file, the user must also confirm that its owner
+allows offline storage. The worker checks the flags again after confirmation.
+The same checks apply before exporting a linked download. A detached working
+copy has no live link to check. The user must confirm permission to export it.
+The check does not retroactively erase existing offline data or external exports.
+
 Each desktop picker request opens an explanation before starting a new consent
 flow, even for a connected account. Cancelling it does not open the browser.
 
@@ -308,7 +316,14 @@ With controls enabled, sign-out asks before permanently removing working copies.
 Export any local changes first. On `invalid_grant` during refresh, synced downloads
 are removed; uncertain changes, local originals and detached copies require a
 decision before reconnecting. An unconfirmed rename alone counts as an edit.
-Cancelling an export never authorizes deletion.
+Cancelling an export never authorizes deletion. After a restart, only a download
+marked as synced in the saved record and still matching its saved base qualifies
+for automatic cleanup. Older records without that confirmation are handled
+conservatively. Cleanup never doubles as a successful network sync.
+
+Exports are staged under a random name beside the destination and then renamed.
+A failed write leaves the destination intact. A crash may leave the staging file
+in that directory. The system temporary directory is no longer used for this step.
 Access can expire as well as be revoked. A temporary network failure is not a
 revocation. In either mode, if credential removal or Google revocation fails at
 sign-out, the app reports the outcome and manual steps. Revocation can affect

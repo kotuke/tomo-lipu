@@ -10,7 +10,7 @@ use rune::{
 };
 
 use crate::find::{self, Finder, Seek};
-use crate::google::{Cloud, Side, Wish, wake_with};
+use crate::google::{Cloud, Export, Job, Side, Wish, wake_with};
 use crate::icloud::{Arrival, Spot};
 use crate::library::{Body, Doc, Kind, Library, Notice, last_placement, library_folder};
 use crate::lang::{self, is_russian, t};
@@ -335,6 +335,15 @@ pub trait Shell: Sized + 'static {
 
     fn export_doc(&mut self, id: String, tx: &mut Tx) {
         self.settle(tx);
+        let lib = self.library_mut();
+        if lib.controls.enabled && lib.docs.iter().any(|d| d.id == id && d.downloaded && d.link.is_none()) {
+            lib.controls.ask_export = Some(id);
+            return;
+        }
+        self.choose_export(id, tx);
+    }
+
+    fn choose_export(&mut self, id: String, tx: &mut Tx) {
         let lib = self.library();
         let Some(doc) = lib.position(&id).map(|i| &lib.docs[i]) else { return };
         let kind = &Self::Body::KINDS[doc.kind()];
@@ -350,9 +359,33 @@ pub trait Shell: Sized + 'static {
             options = options.filter(*name, &[*ext]);
         }
         let reviewing = lib.controls.reviewing;
+        let linked = doc.link.is_some();
         tx.save_file(options, move |s: &mut Self, picked, tx| {
             let done = match picked {
-                Ok(Some(path)) => s.export_to(&id, &path),
+                Ok(Some(path)) => {
+                    let lib = s.library_mut();
+                    if lib.controls.enabled && lib.docs.iter().any(|d| d.id == id && d.link.is_some() != linked) {
+                        Err(tr!("The file or connection changed. Try exporting again.").into())
+                    } else if let Some(doc) = lib.docs.iter().find(|d| d.id == id)
+                        && lib.controls.enabled && doc.downloaded
+                        && let Some(link) = &doc.link
+                    {
+                        // Проверка идёт в фоновом потоке после выбора места. Ответ
+                        // годится только для прежнего файла, аккаунта и редакции.
+                        let export = Export {
+                            doc: id.clone(), file: link.file.clone(), account: link.account.clone(),
+                            title: doc.title.clone(), revision: doc.revision(), path, reviewing,
+                        };
+                        if export.matches(lib) && let Some(g) = lib.google.as_mut() {
+                            g.send::<Self::Body>(Job::CheckExport(export));
+                            tx.request_poll();
+                            return;
+                        }
+                        Err(tr!("The file or connection changed. Try exporting again.").into())
+                    } else {
+                        s.export_to(&id, &path)
+                    }
+                }
                 Ok(None) => return,
                 Err(e) => Err(e.to_string()),
             };
@@ -369,10 +402,10 @@ pub trait Shell: Sized + 'static {
     fn export_to(&self, id: &str, path: &Path) -> Result<(), String> {
         let doc = self.library().docs.iter().find(|d| d.id == id);
         let doc = doc.ok_or_else(|| tr!("The {} no longer exists.", Self::NOUN.to_lowercase()))?;
-        let ext = path.extension().unwrap_or_default().to_string_lossy();
-        let copy = Self::Body::KINDS[doc.kind()].copies.iter().any(|(e, _)| e.eq_ignore_ascii_case(&ext));
-        let bytes = if copy { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };
-        ooxml::write_file(path, &bytes).map_err(|e| e.to_string())
+        if self.library().controls.enabled && doc.downloaded && doc.link.is_some() {
+            return Err(tr!("Google Drive didn’t confirm permission to download and copy this file. Check the owner’s settings.").into());
+        }
+        write_copy(doc, path)
     }
 
     /// Открывает окно Google, где выбирают файлы. Если Google ещё не подключён, сначала вход.
@@ -618,6 +651,8 @@ pub trait Shell: Sized + 'static {
         let lib = self.library_mut();
         if lib.controls.blocked || lib.controls.reviewing || lib.google.as_ref().is_none_or(|g| g.signing_out) { return; }
         if lib.controls.enabled {
+            lib.controls.ask_copy = None;
+            lib.controls.ask_export = None;
             lib.controls.reviewing = true;
             lib.closing = None;
             if lib.docs.iter().any(Doc::google_origin) {
@@ -665,6 +700,21 @@ pub trait Shell: Sized + 'static {
         if std::mem::take(&mut self.library_mut().controls.settle) {
             self.remove_google_copies(false, tx);
             changed = true;
+        }
+        for export in std::mem::take(&mut self.library_mut().controls.exports) {
+            changed = true;
+            let lib = self.library_mut();
+            let result = if export.matches(lib) {
+                let i = lib.position(&export.doc).unwrap();
+                write_copy(&lib.docs[i], &export.path)
+            } else {
+                Err(tr!("The file or connection changed. Try exporting again.").into())
+            };
+            if let Err(e) = result {
+                lib.notice = Some(failure(tr!("Can’t export"), &e));
+            } else if export.reviewing {
+                lib.decide_copy(&export.doc, true);
+            }
         }
         changed |= self.library_mut().updates.as_mut().is_some_and(|u| u.tick(t, tx));
         let arrived = std::mem::take(&mut self.library_mut().arrived);
@@ -888,6 +938,24 @@ fn made<S: Shell>() -> impl Iterator<Item = (usize, &'static Kind)> {
 fn product<S: Shell>() -> &'static str {
     let name = <S::Body as Body>::Cloud::PRODUCT;
     if name.is_empty() { name } else { t(name) }
+}
+
+impl Export {
+    fn matches<B: Body>(&self, lib: &Library<B>) -> bool {
+        !lib.controls.blocked && !lib.controls.expired && !lib.controls.committed
+            && lib.controls.reviewing == self.reviewing
+            && lib.drive().is_some_and(|d| !d.account.is_empty() && d.account.eq_ignore_ascii_case(&self.account))
+            && lib.google.as_ref().is_some_and(|g| !g.signing_out && !g.is_signing() && !g.committing)
+            && lib.docs.iter().any(|d| d.id == self.doc && d.revision() == self.revision && d.title == self.title
+                && d.link.as_ref().is_some_and(|l| l.file == self.file && l.account == self.account))
+    }
+}
+
+fn write_copy<B: Body>(doc: &Doc<B>, path: &Path) -> Result<(), String> {
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    let copy = B::KINDS[doc.kind()].copies.iter().any(|(e, _)| e.eq_ignore_ascii_case(&ext));
+    let bytes = if copy { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };
+    ooxml::write_file(path, &bytes).map_err(|e| e.to_string())
 }
 
 fn failure(title: &str, why: &str) -> Notice {

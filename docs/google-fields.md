@@ -7,6 +7,17 @@ and [Sheets](https://developers.google.com/workspace/sheets/api/guides/field-mas
 read syntax: commas separate fields, dots select descendants and parentheses
 group fields under the same parent.
 
+## Drive permissions for offline copies
+
+With `with_google_controls()`, the worker calls `files.get` with
+`supportsAllDrives=true` and `capabilities(canDownload,canCopy)` before reading
+content. The first check for a new download also asks for `name,ownedByMe` to
+identify shared files and display their names before asking the user. The absence
+of `ownedByMe` requires the same confirmation as a shared file. The capability
+checks are independent of the file list and of edit access. See the
+[Drive download guidance](https://developers.google.com/workspace/drive/api/guides/manage-downloads)
+and the [Files resource](https://developers.google.com/workspace/drive/api/reference/rest/v3/files).
+
 ## Docs: keep edit positions valid
 
 [Nimi](../nimi/src/docs.rs) requests the document title, `revisionId` for

@@ -177,6 +177,7 @@ pub enum Trouble {
     SignIn,
     Offline,
     Missing,
+    CopyRestricted,
     Denied(String),
     Refused(String),
 }
@@ -274,6 +275,7 @@ impl<C> Link<C> {
             ApiError::Offline => (Some(Trouble::Offline), soon),
             ApiError::Busy => (self.trouble.take(), soon),
             ApiError::SignIn => (Some(Trouble::SignIn), f64::INFINITY),
+            ApiError::CopyRestricted => (Some(Trouble::CopyRestricted), 60.0),
             ApiError::Missing => (Some(Trouble::Missing), 60.0),
             ApiError::Denied(why) => (Some(Trouble::Denied(why)), 60.0),
             ApiError::Refused(why) => (Some(Trouble::Refused(why)), 30.0),
@@ -291,12 +293,23 @@ pub struct Status {
     pub more: bool,
 }
 
+pub(crate) struct Export {
+    pub doc: String,
+    pub file: String,
+    pub account: String,
+    pub revision: u64,
+    pub title: String,
+    pub path: std::path::PathBuf,
+    pub reviewing: bool,
+}
+
 pub(crate) enum Job<C> {
     SaveLogin { grant: auth::Grant, catalog: bool },
     SignOut,
     /// Файлы этих типов, см. [`Body::mimes`].
     List { mimes: Vec<(&'static str, usize)>, catalog: bool, account: String },
-    Open { file: String },
+    Open { file: String, confirmed: bool },
+    CheckExport(Export),
     Create { doc: String, title: String, kind: usize },
     Pull { doc: String, file: String, tab: String, have: C },
     Push { doc: String, file: String, tab: String, base: C, edits: Edits<C> },
@@ -314,6 +327,8 @@ pub(crate) enum Event<C> {
     AccessEnded(Option<String>),
     SignInFailed(String),
     Listed(Result<Listing, ApiError>),
+    AskCopy { file: String, title: String },
+    ExportChecked(Export, Result<(), ApiError>),
     Opened { file: String, found: Result<Opened<C>, ApiError> },
     Created { doc: String, made: Result<(String, Opened<C>), ApiError> },
     Pulled { doc: String, got: Result<Pulled<C>, ApiError> },
@@ -372,6 +387,7 @@ pub(crate) struct Google<C> {
     pub signing_out: bool,
     pub committing: bool,
     pub allow_catalog: bool,
+    pub check_copies: bool,
     pub verified: bool,
     /// Ради чего сейчас входят.
     pub wish: Option<Wish>,
@@ -447,6 +463,7 @@ impl<C> Google<C> {
             signing_out: false,
             committing: false,
             allow_catalog: false,
+            check_copies: false,
             verified: false,
             wish: None,
         }
@@ -550,6 +567,7 @@ impl<C: Send + 'static> Google<C> {
     {
         let jobs = self.jobs.get_or_insert_with(|| {
             let (jobs, work) = channel();
+            let check_copies = self.check_copies;
             let mut api = Api::new(self.hosts.clone(), self.keys.clone());
             api.cleanup_root.clone_from(&self.cleanup_root);
             if let Some(c) = &self.client {
@@ -560,7 +578,7 @@ impl<C: Send + 'static> Google<C> {
                 // Поток заканчивается вместе с полкой: у канала не остаётся отправителя.
                 let mut catalog = drive::Catalog::default();
                 while let Ok(job) = work.recv() {
-                    let event = run::<B, C>(&mut api, &mut catalog, job);
+                    let event = run::<B, C>(&mut api, &mut catalog, job, check_copies);
                     // Даже если после успешной отправки не удалась необязательная сверка,
                     // сохраняем и успех отправки, и факт прекращения доступа.
                     let ended = api.take_access_ended();
@@ -580,7 +598,10 @@ impl<C: Send + 'static> Google<C> {
     }
 }
 
-fn run<B, C: Cloud<B>>(api: &mut Api, index: &mut drive::Catalog, job: Job<C>) -> Event<C> {
+fn run<B, C: Cloud<B>>(api: &mut Api, index: &mut drive::Catalog, job: Job<C>, check_copies: bool) -> Event<C> {
+    let check = |file: &str, ask| {
+        if check_copies { drive::check_copy(api, file, ask) } else { Ok(None) }
+    };
     match job {
         Job::SaveLogin { grant, catalog } => match api.accept(catalog, &grant) {
             Ok(()) => {
@@ -604,18 +625,34 @@ fn run<B, C: Cloud<B>>(api: &mut Api, index: &mut drive::Catalog, job: Job<C>) -
                 Ok(listing)
             }))
         }
-        Job::Open { file } => {
-            let found = C::open(api, &file);
+        Job::CheckExport(export) => {
+            let result = drive::check_copy(api, &export.file, false).map(|_| ());
+            Event::ExportChecked(export, result)
+        }
+        Job::Open { file, confirmed } => {
+            let found = match check(&file, !confirmed) {
+                Ok(Some(title)) => return Event::AskCopy { file, title },
+                Ok(None) => C::open(api, &file),
+                Err(e) => Err(e),
+            };
             Event::Opened { file, found }
         }
         Job::Create { doc, title, kind } => {
-            let made = C::create_kind(api, kind, &title).and_then(|file| Ok((file.clone(), C::open(api, &file)?)));
+            let made = C::create_kind(api, kind, &title).and_then(|file| {
+                check(&file, false)?;
+                let opened = C::open(api, &file)?;
+                Ok((file, opened))
+            });
             Event::Created { doc, made }
         }
-        Job::Pull { doc, file, tab, have } => Event::Pulled { got: C::pull(api, &file, &tab, &have), doc },
+        Job::Pull { doc, file, tab, have } => {
+            let got = check(&file, false).and_then(|_| C::pull(api, &file, &tab, &have));
+            Event::Pulled { got, doc }
+        }
         Job::Push { doc, file, tab, base, edits } => {
             let Edits { requests, after, shape } = edits;
-            let done = base.push(api, &file, requests).map(|()| C::pull(api, &file, &tab, &after).ok());
+            let done = check(&file, false).and_then(|_| base.push(api, &file, requests))
+                .map(|()| C::pull(api, &file, &tab, &after).ok());
             Event::Pushed { doc, after, shape, done }
         }
         Job::Rename { doc, file, title } => {

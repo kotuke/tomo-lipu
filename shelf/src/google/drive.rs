@@ -65,6 +65,23 @@ fn ask(api: &Api, url: &str) -> Result<Value, ApiError> {
     })
 }
 
+/// Проверяем конкретный файл непосредственно перед получением содержимого.
+/// Из старого списка, права редактирования и отсутствующего поля разрешение не выводим.
+pub(super) fn check_copy(api: &Api, file: &str, ask_owner: bool) -> Result<Option<String>, ApiError> {
+    let fields = if ask_owner { "name,ownedByMe,capabilities(canDownload,canCopy)" } else { "capabilities(canDownload,canCopy)" };
+    let url = format!("{}/drive/v3/files/{}?supportsAllDrives=true&fields={}", api.hosts.drive, escape(file), escape(fields));
+    let meta = ask(api, &url)?;
+    let allowed = |key: &str| meta.get("capabilities").and_then(|v| v.get(key)).and_then(Value::as_bool) == Some(true);
+    if !allowed("canDownload") || !allowed("canCopy") {
+        return Err(ApiError::CopyRestricted);
+    }
+    if ask_owner && meta.get("ownedByMe").and_then(Value::as_bool) != Some(true) {
+        let title = meta.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or(ApiError::CopyRestricted)?;
+        return Ok(Some(title.into()));
+    }
+    Ok(None)
+}
+
 /// `mimes` это типы файлов, которые умеет приложение, и номера их видов.
 pub(super) fn list(api: &Api, mimes: &[(&'static str, usize)]) -> Result<Listing, ApiError> {
     let drive = format!("{}/drive/v3", api.hosts.drive);
