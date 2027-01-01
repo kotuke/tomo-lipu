@@ -580,6 +580,8 @@ pub static WORDS: &[(&str, &str)] = &[
     ),
     ("Sheet{}", "Лист{}"),
     ("Sheets", "Листы"),
+    ("Tables", "Таблицы"),
+    ("Sheets and tables", "Листы и таблицы"),
     ("Sheet name", "Имя листа"),
     ("Add Sheet", "Добавить лист"),
     ("Delete Sheet", "Удалить лист"),

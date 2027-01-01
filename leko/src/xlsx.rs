@@ -1221,19 +1221,26 @@ fn file_names(sheet: &Sheet) -> Vec<String> {
 }
 
 fn unique<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for name in names {
-        let name = sheet_name(name);
-        let taken = |n: &str| out.iter().any(|x| x.to_lowercase() == n.to_lowercase());
-        let numbered = |n: usize| {
+    // Длинное имя листа Numbers может занять все 31 знак у каждой из его таблиц.
+    // Продолжаем нумерацию с последнего варианта, сохраняя прежние имена для формул.
+    let mut used = std::collections::HashSet::new();
+    let mut next = HashMap::new();
+    names.map(|source| {
+        let name = sheet_name(source);
+        if used.insert(name.to_lowercase()) {
+            return name;
+        }
+        let n = next.entry(name.clone()).or_insert(2usize);
+        loop {
             let tail = format!(" {n}");
+            *n += 1;
             let head: String = name.chars().take(31 - tail.len()).collect();
-            head + &tail
-        };
-        let free = if taken(&name) { (2..).map(numbered).find(|n| !taken(n)).unwrap_or_default() } else { name };
-        out.push(free);
-    }
-    out
+            let candidate = head + &tail;
+            if used.insert(candidate.to_lowercase()) {
+                break candidate;
+            }
+        }
+    }).collect()
 }
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";

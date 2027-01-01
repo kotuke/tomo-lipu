@@ -8,7 +8,7 @@
 //! сумма осталась бы прежней до пересчёта в самом Numbers, поэтому значения записываем мы: формула на
 //! время записи прячется и сразу возвращается на место.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use iwork::calc::{TYPE_CELL_RECORD_TILE, TYPE_ENGINE, TYPE_OWNER_DEPENDENCIES};
 use iwork::drawable::{Color, Fill};
@@ -21,7 +21,7 @@ use iwork::{CellValue, Document, Package, Refusal, TableInfo, TextLook};
 use super::patch::{content_of, look, near, positions, same_content};
 use super::*;
 use crate::lines::{Axis, Op, reline};
-use crate::sheet::Entry;
+use crate::sheet::{Entry, NumbersTable};
 
 /// Номер дня 1 января 2001 года, с которого считает Numbers.
 const SINCE_2001: f64 = 11_323.0 + format::EPOCH;
@@ -42,6 +42,23 @@ struct Opened {
     doc: Document,
     tables: Vec<TableInfo>,
     names: Vec<String>,
+    sources: Vec<NumbersTable>,
+    ids: Vec<PageId>,
+    by_uid: HashMap<Uuid, usize>,
+}
+
+/// Раньше для 64-битного номера брали позицию в книге. Оставляем её, только
+/// если она не совпадает с настоящим номером другой сетки.
+fn page_ids(ids: impl Iterator<Item = u64> + Clone) -> Vec<PageId> {
+    let mut taken: HashSet<_> = ids.clone().filter_map(|id| PageId::try_from(id).ok()).collect();
+    let mut free = 1;
+    ids.enumerate().map(|(at, id)| {
+        if let Ok(id) = PageId::try_from(id) { return id; }
+        let old = at as PageId + 1;
+        if taken.insert(old) { return old; }
+        while !taken.insert(free) { free += 1; }
+        free
+    }).collect()
 }
 
 impl Opened {
@@ -65,11 +82,18 @@ impl Opened {
         let mut found: HashMap<_, _> = doc.tables().into_iter().map(|t| (t.identifier.get(), t)).collect();
         let mut tables = Vec::new();
         let mut names = Vec::new();
+        let mut sources = Vec::new();
+        let mut by_uid = HashMap::new();
         for s in doc.sheets() {
             let on: Vec<_> = s.drawables.iter().filter_map(|id| found.remove(id)).collect();
             let sole = on.len() == 1;
             for t in on {
                 names.push(if sole { s.name.clone() } else { format!("{} – {}", s.name, t.name) });
+                sources.push(NumbersTable {
+                    sheet_id: s.identifier, sheet_name: s.name.clone(),
+                    table_id: t.identifier.get(), table_name: t.name.clone(),
+                });
+                by_uid.entry(t.base_uid).or_insert(tables.len());
                 tables.push(t);
             }
         }
@@ -77,11 +101,8 @@ impl Opened {
             return Err(tr!("There are no tables to open in this file.").into());
         }
         let names = unique(names.iter().map(String::as_str));
-        Ok(Self { doc, tables, names })
-    }
-
-    fn id(&self, at: usize) -> PageId {
-        PageId::try_from(self.tables[at].identifier.get()).unwrap_or(at as PageId + 1)
+        let ids = page_ids(sources.iter().map(|t| t.table_id));
+        Ok(Self { doc, tables, names, sources, ids, by_uid })
     }
 
     fn read(&self, lost: &mut Losses) -> Sheet {
@@ -95,6 +116,13 @@ impl Opened {
 
     fn page(&self, at: usize, t: &TableInfo, looks: &Looks, lost: &mut Losses) -> Raw {
         let mut cells = BTreeMap::new();
+        // Номера стилей принадлежат таблице. Не разбираем цепочку наследования
+        // многократно для одинаковых ячеек и не смешиваем стили разных таблиц.
+        let mut styles = HashMap::new();
+        let mut style_for = |row, col, record: Option<&CellRecord>| {
+            let key = (area(t, row, col), record.and_then(|c| c.cell_style_id), record.and_then(|c| c.text_style_id));
+            *styles.entry(key).or_insert_with(|| looks.of(t, row, col, record))
+        };
         let mut outside = 0;
         for c in t.cells() {
             if c.row >= ROWS || c.column >= COLS {
@@ -118,16 +146,22 @@ impl Opened {
                 CellValue::Error => Saved::Err("#ERROR!".into()),
                 CellValue::Unknown(_) => Saved::Text("?".into()),
             };
-            let style = Style { format: kind.format(), ..looks.of(t, c.row, c.column, Some(&c.record)) };
+            let style = Style { format: kind.format(), ..style_for(c.row, c.column, Some(&c.record)) };
             cells.insert(Pos::new(c.row, c.column), Cell { style, kind, formula, saved });
         }
         // Пустые ячейки закрашены вместе со своей частью таблицы, а записи о них в файле нет.
-        let mut areas: HashMap<u32, Style> = HashMap::new();
-        for (r, c) in (0..t.rows.min(ROWS)).flat_map(|r| (0..t.columns.min(COLS)).map(move |c| (r, c))) {
-            let style = *areas.entry(area(t, r, c)).or_insert_with(|| looks.of(t, r, c, None));
-            if style != Style::default() {
-                let blank = || Cell { style, kind: Kind::default(), formula: None, saved: Saved::Nothing };
-                cells.entry(Pos::new(r, c)).or_insert_with(blank);
+        // В пределах строки стиль области меняется только на границе шапки.
+        let end = t.columns.min(COLS);
+        let header = (t.header_columns as usize).min(end);
+        for r in 0..t.rows.min(ROWS) {
+            for cols in [0..header, header..end] {
+                if cols.is_empty() { continue; }
+                let style = style_for(r, cols.start, None);
+                if style == Style::default() { continue; }
+                for c in cols {
+                    let blank = || Cell { style, kind: Kind::default(), formula: None, saved: Saved::Nothing };
+                    cells.entry(Pos::new(r, c)).or_insert_with(blank);
+                }
             }
         }
         lost.add(OUTSIDE.0, OUTSIDE.1, outside);
@@ -138,7 +172,7 @@ impl Opened {
             t.column_extents.iter().take(COLS).filter(|e| e.hidden()).count(),
         );
         let width = |c: usize| if c < t.columns { (t.column_width(c) as f32).max(MIN_COL) } else { WIDTH };
-        Raw { id: self.id(at), name: self.names[at].clone(), widths: std::array::from_fn(width), cells }
+        Raw { id: self.ids[at], name: self.names[at].clone(), widths: std::array::from_fn(width), cells }
     }
 
     /// Формула нашей записью. `None`, если в ней есть то, чего у нас не бывает.
@@ -197,7 +231,7 @@ impl Opened {
             return Some("#REF!".into());
         }
         let target = match r.table {
-            Some(uid) if uid != Uuid::default() => self.tables.iter().position(|t| t.base_uid == uid)?,
+            Some(uid) if uid != Uuid::default() => *self.by_uid.get(&uid)?,
             _ => at,
         };
         let t = &self.tables[target];
@@ -391,7 +425,10 @@ pub fn is(bytes: &[u8]) -> bool {
 pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
     let file = Opened::new(&bytes)?;
     let mut notes = Losses::default();
-    let sheet = file.read(&mut notes);
+    let mut sheet = file.read(&mut notes);
+    for (at, source) in file.sources.into_iter().enumerate() {
+        sheet.set_numbers_table(at, source);
+    }
     Ok(vec![Imported { name: None, place: String::new(), body: Book { loose: true, ..Book::new(sheet) }, notes }])
 }
 
@@ -403,11 +440,14 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         return Err(unsafe_edit());
     }
     let mut was = file.read(&mut Losses::default());
-    let same = |(a, b): (&Page, &Page)| a.id == b.id && a.name == b.name;
+    // У старых локальных копий есть только короткие имена и номера вкладок.
+    let same = |(i, (a, b)): (usize, (&Page, &Page))| {
+        a.id == b.id && a.name == b.name && b.numbers.as_ref().is_none_or(|source| *source == file.sources[i])
+    };
     if !now.whole && now.grade < 2 {
         return Err(unsafe_edit());
     }
-    if was.pages().len() != now.sheet.pages().len() || !was.pages().iter().zip(now.sheet.pages()).all(same) {
+    if was.pages().len() != now.sheet.pages().len() || !was.pages().iter().zip(now.sheet.pages()).enumerate().all(same) {
         return Err(tr!("Sheets of a Numbers file can only be added, renamed, moved or removed in Numbers.").into());
     }
     let before = problems(&file.doc);
@@ -444,8 +484,9 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
     let now = full.as_ref().unwrap_or(now);
     let names = Names::of(&now.sheet);
     for (i, page) in now.sheet.pages().iter().enumerate() {
-        let table = file.tables[i].identifier.get();
-        Editor { doc: &mut file.doc, table, now: page, was: &was.pages()[i], names: &names }.run()?;
+        let info = &file.tables[i];
+        let table = info.identifier.get();
+        Editor { doc: &mut file.doc, table, now: page, was: &was.pages()[i], names: &names }.run(info)?;
     }
     // Крейт сам умеет сверить файл с правилами Numbers. Испорченный файл записывать нельзя.
     if let Some(new) = problems(&file.doc).into_iter().find(|p| !before.contains(p)) {
@@ -601,7 +642,9 @@ struct Editor<'a> {
 }
 
 impl Editor<'_> {
-    fn run(&mut self) -> Result<(), String> {
+    // До первой правки этой таблицы годится уже прочитанная версия. Повторный
+    // вызов Document::tables для каждой вкладки заново разбирал всю книгу.
+    fn run(&mut self, info: &TableInfo) -> Result<(), String> {
         let (now, was, names) = (self.now, self.was, self.names);
         let all = positions(now, was);
         let moved: Vec<Pos> =
@@ -628,10 +671,9 @@ impl Editor<'_> {
                 restyled.push(p);
             }
         }
-        let info = self.info()?;
         let (from, to) = (&was.layout, &now.layout);
         if from.frozen != to.frozen {
-            self.freeze(&info, to.frozen)?;
+            self.freeze(info, to.frozen)?;
         }
         // Крейт не пишет под объединением. Снимаем старые до правок, ставим новые после
         // очистки значений и формул. Нетронутые объединения крейту не отдаём.

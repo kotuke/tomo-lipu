@@ -36,8 +36,12 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 
 Leko reads and edits Numbers files by itself, Apple's app isn't needed. Both single
 files and **Numbers packages** (folders ending in `.numbers`) open as one workbook.
-Each table gets its own tab, in the order of the original sheets. When a sheet has
-several tables, the tab shows both names.
+For a newly opened Numbers workbook, the sidebar lists sheets that contain tables
+under the current file. Select a sheet to see its table tabs. The table menu below
+the grid lists all sheets and tables with their original names, even when the
+sidebar is hidden. Search covers the whole workbook. Saving keeps one file and
+uses the original sheet and table identifiers. Older local copies without these
+identifiers keep their previous tabs. Open the original again for the grouped view.
 
 Import opens a local copy. From the iCloud sidebar, Leko keeps the package format
 and puts the original package in `Originals` on the first save. Download the whole

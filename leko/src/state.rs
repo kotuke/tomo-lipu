@@ -128,6 +128,7 @@ pub enum Menu {
     Cells,
     Data,
     Chart,
+    Numbers,
     More,
 }
 
@@ -203,6 +204,9 @@ pub struct Editor {
     shown: PageId,
     /// Где остановились на других листах.
     spots: HashMap<PageId, Spot>,
+    /// В Numbers для каждого листа запоминаем последнюю открытую таблицу.
+    pub(crate) last_table: HashMap<u64, PageId>,
+    pub(crate) sheets_folded: bool,
     /// Строки и столбцы, по которым расставлены выделение и правка.
     shape: Shape,
     /// Ссылка, которую только что вписали мышью.
@@ -234,6 +238,8 @@ impl Default for Editor {
             copied: None,
             shown: 0,
             spots: HashMap::new(),
+            last_table: HashMap::new(),
+            sheets_folded: false,
             shape: Shape::default(),
             pointed: None,
             naming: None,
@@ -669,6 +675,8 @@ impl Desk<'_> {
     /// Открыта другая таблица.
     pub fn enter(&mut self, tx: &mut Tx) {
         self.spots.clear();
+        self.last_table.clear();
+        self.sheets_folded = false;
         self.naming = None;
         self.editor.shape = Shape::of(self.book);
         self.arrive(tx);
@@ -705,6 +713,11 @@ impl Desk<'_> {
     fn arrive(&mut self, tx: &mut Tx) {
         let id = self.sheet().here_id();
         self.shown = id;
+        if let Some(table) = &self.book.sheet.pages()[self.book.sheet.here()].numbers {
+            self.editor.last_table.insert(table.sheet_id, id);
+            tx.scroll_into_view_in("documents", format!("numbers-sheet-{}", table.sheet_id));
+            tx.scroll_into_view_in("sheet-tabs", format!("sheet-{id}"));
+        }
         self.graphs.leave();
         let spot = self.spots.get(&id).copied().unwrap_or_default();
         (self.anchor, self.head) = (spot.anchor, spot.head);

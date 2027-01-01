@@ -283,11 +283,22 @@ impl Cell {
     }
 }
 
+/// Исходное место сетки в Numbers. Имена вкладок для формул могут быть
+/// сокращены или пронумерованы, поэтому по ним нельзя восстанавливать лист.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumbersTable {
+    pub sheet_id: u64,
+    pub sheet_name: String,
+    pub table_id: u64,
+    pub table_name: String,
+}
+
 /// Лист книги.
 #[derive(Clone)]
 pub struct Page {
     pub id: PageId,
     pub name: String,
+    pub numbers: Option<NumbersTable>,
     pub widths: [f32; COLS],
     pub layout: Layout,
     /// Диаграммы поверх ячеек, нижняя первой.
@@ -348,6 +359,7 @@ impl Page {
         Self {
             id,
             name: name.into(),
+            numbers: None,
             widths: [WIDTH; COLS],
             charts: Vec::new(),
             old_colors: HashMap::new(),
@@ -566,13 +578,21 @@ impl Sheet {
     }
 
     pub fn contains_text(&self, lower: &str) -> bool {
-        self.pages.iter().any(|p| p.name.to_lowercase().contains(lower) || p.contains_text(lower))
+        self.pages.iter().any(|p| {
+            p.name.to_lowercase().contains(lower)
+                || p.numbers.as_ref().is_some_and(|t| t.sheet_name.to_lowercase().contains(lower) || t.table_name.to_lowercase().contains(lower))
+                || p.contains_text(lower)
+        })
     }
 
     // --- Листы ----------------------------------------------------------------------------------
 
     pub fn pages(&self) -> &[Page] {
         &self.pages
+    }
+
+    pub(crate) fn set_numbers_table(&mut self, at: usize, table: NumbersTable) {
+        self.pages[at].numbers = Some(table);
     }
 
     /// Место открытого листа.

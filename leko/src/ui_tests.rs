@@ -888,6 +888,62 @@ fn insert_drag_resize_delete_and_undo_a_chart() {
     assert_eq!(rect(&ui), old);
 }
 
+#[test]
+fn numbers_sheets_and_table_tabs_share_one_document() {
+    use leko::sheet::{NumbersTable, Page, Sheet};
+
+    let pages = (1..=18).map(|i| {
+        let mut p = Page::new(i, format!("Alias{i}"));
+        p.numbers = Some(NumbersTable {
+            sheet_id: if i < 3 { 101 } else { 202 },
+            sheet_name: if i < 3 { "Income".into() } else { "Expenses and reimbursements for the entire year".into() },
+            table_id: i.into(),
+            table_name: format!("Detailed summary for period {i}"),
+        });
+        p
+    });
+    let mut sheet = Sheet::from_pages(pages.collect());
+    sheet.on(17, |s| s.set(Pos::parse("B2").unwrap(), "needle"));
+    let book = shelf::Doc::new("workbook", "Plan", 1, leko::Book::new(sheet));
+    let mut ui = Ui::new();
+    ui.0.state = App::new(shelf::Library::new(vec![book]));
+    ui.0.update(shelf::Shell::enter);
+    ui.settle();
+    let here = |ui: &Ui| ui.0.state.library.doc().sheet.here();
+    assert!(ui.0.find("add-sheet").is_none());
+    assert!(ui.0.find("sheet-3").is_none());
+    ui.click_key("sheet-2");
+    ui.click_key("numbers-fold");
+    assert!(ui.0.find("numbers-sheet-202").is_none());
+    ui.click_key("numbers-fold");
+    ui.click_key("numbers-sheet-202");
+    assert_eq!(here(&ui), 2);
+    assert!(ui.0.find("sheet-1").is_none());
+    ui.click_key("sheet-4");
+    assert_eq!(here(&ui), 3);
+    ui.click_key("numbers-sheet-101");
+    assert_eq!(here(&ui), 1);
+
+    // Поиск перескакивает на последнюю таблицу другого листа и раскрывает её вкладку.
+    ui.click_key("menu-more");
+    ui.click_key("item-Find…");
+    ui.type_text("needle");
+    ui.settle();
+    assert_eq!((here(&ui), ui.selection().as_str()), (17, "B2"));
+    let last = ui.0.find("sheet-18").unwrap();
+    assert!(last.0 > SIDEBAR && last.0 < 1180.0);
+    ui.click_key("find-close");
+    ui.click_key("hide-sidebar");
+    ui.click_key("numbers-list");
+    let (x, y) = ui.0.find("numbers-pick-18").unwrap();
+    assert!(y > 0.0 && y < 696.0);
+    ui.0.wheel(x, y - 40.0, 1000.0);
+    ui.settle();
+    ui.click_key("numbers-pick-1");
+    assert_eq!(here(&ui), 0);
+    assert_eq!(ui.0.state.library.docs.len(), 1);
+}
+
 /// В книге по две таблицы на каждой странице. Проверяем весь путь:
 /// с полки в редактор и обратно, а затем локальный импорт с диска.
 #[cfg(target_os = "macos")]
@@ -929,7 +985,16 @@ fn numbers_package_keeps_every_sheet_and_table() {
     }
     let pages = ui.0.state.library.doc().sheet.pages();
     assert_eq!(pages.len(), 24);
-    assert_eq!(pages[23].name, "Page 12 – Total 12");
+    let last_sheet = pages[23].numbers.as_ref().unwrap();
+    assert_eq!(last_sheet.sheet_name, "Page 12");
+    assert_eq!(last_sheet.table_name, "Total 12");
+    let sheet_row = format!("numbers-sheet-{}", last_sheet.sheet_id);
+    let tab = format!("sheet-{}", pages[23].id);
+    ui.0.update(|_: &mut App, tx| tx.scroll_into_view(sheet_row.clone()));
+    ui.settle();
+    ui.click_key(&sheet_row);
+    ui.click_key(&tab);
+    assert_eq!(ui.0.state.library.doc().sheet.here(), 23);
     let pos = Pos::parse("B2").unwrap();
     ui.0.update(move |s: &mut App, _| {
         for i in 0..12 {
