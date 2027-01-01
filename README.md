@@ -282,6 +282,8 @@ in collapsed folders. The initial scan reads metadata, not document content. Whi
 the app is running, Refresh and periodic checks use the Drive change log. A restart
 normally loads the cached tree and starts a new scan. By default the list and opened files are stored
 locally; tokens stay in the system credential store. Rename files in Google Drive.
+If a document fetch first reports a listed file as missing, the app checks the catalog
+for permission changes. A file still listed as view-only shows “Google Drive: read only”.
 If the catalog marks a file as view-only or a refresh removes it from the list,
 the next edit makes a local copy. All changes in that copy stay on this computer,
 even if access returns. If you make no further edits, earlier unsent changes can
