@@ -364,6 +364,12 @@ impl<B: Body> Doc<B> {
         Ok(())
     }
 
+    /// Проверка незавершённой записи перед восстановлением тем же декодером,
+    /// которым полка будет открывать документ.
+    pub fn is_record(id: &str, bytes: &[u8]) -> bool {
+        std::str::from_utf8(bytes).ok().and_then(|text| Self::from_text(id, text)).is_some()
+    }
+
     fn from_text(id: &str, text: &str) -> Option<Self> {
         let v = rune_json::parse_owned(text).ok()?;
         // Файл из будущей версии приложения не трогаем: перезапись потеряла бы новые поля.

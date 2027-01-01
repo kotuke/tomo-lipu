@@ -1274,7 +1274,19 @@ fn privacy_link<S: Shell>() -> El {
 
 fn cleanup_dialog<S: Shell>(s: &S) -> Option<El> {
     let lib = s.library();
-    if !lib.controls.reviewing { return None; }
+    if !lib.controls.reviewing || lib.controls.check_later { return None; }
+    if let Some(warning) = &lib.controls.sign_out_warning {
+        return Some(dialog("google-cleanup", tr!("Check Google access").into(), vec![
+            warning.clone(),
+            tr!("After checking Google and removing the saved sign-in, confirm below. You can keep working locally and return to Google in Settings.").into(),
+        ], |s: &mut S| s.library_mut().controls.check_later = true, vec![
+            dialog_button::<S>("check-later", "Later", Color::srgb(0xEDEDF0), ink(), |s, _| s.library_mut().controls.check_later = true),
+            dialog_button::<S>("confirm-google-check", "I checked access", S::theme().accent, white(), |s, tx| {
+                s.library_mut().acknowledge_sign_out(tx.unix_ms());
+                tx.request_poll();
+            }),
+        ]));
+    }
     let cancel = |s: &mut S| s.library_mut().cancel_cleanup();
     let mut buttons = Vec::new();
     if !lib.controls.expired && !lib.controls.committed {

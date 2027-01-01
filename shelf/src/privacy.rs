@@ -54,6 +54,9 @@ pub(crate) struct Controls {
     revoked: bool,
     /// После начала удаления нельзя отменой снова включить синхронизацию.
     pub committed: bool,
+    /// Отзыв не подтверждён. При перезапуске восстанавливаем только общий текст.
+    pub sign_out_warning: Option<String>,
+    pub check_later: bool,
     /// Не удалось прочесть отметки. Нельзя считать это ни выходом, ни действующим входом.
     pub blocked: bool,
     /// Сначала окно должно завершить ввод, в частности в активной ячейке.
@@ -67,6 +70,19 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
+}
+
+// Защищённое хранилище разбирает остатки при prepare_google_cleanup.
+// Для обычных файлов удаляем лишь точный дубликат, не единственную правку.
+fn remove_copy(path: &Path, id: &str) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(".{id}.tmp"));
+    match tmp.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(m) if m.is_file() && fs::read(&tmp)? == fs::read(path)? => remove(&tmp)?,
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    remove(path)
 }
 
 impl<B: Body> Doc<B> {
@@ -132,10 +148,18 @@ impl<B: Body> Library<B> {
                 let warning = self.google.as_ref().and_then(|g| g.forget_revoked_login().err());
                 self.access_ended(warning);
             }
+            Ok(Some((false, true))) if !self.docs.iter().any(Doc::google_origin) => {
+                // После удаления копий неизвестно, завершился ли сетевой запрос.
+                // Новый вход мог заменить старый ключ. Повторять отзыв нельзя.
+                let app = self.google.as_ref().map_or("", |g| g.app());
+                self.review_sign_out(tr!(
+                    "Sign-out was interrupted. Check myaccount.google.com/connections and remove this app’s access if needed. Check the “{} – Google” entry in your computer’s credential store.",
+                    app
+                ));
+            }
             Ok(Some((false, true))) => {
                 self.controls.reviewing = true;
                 self.controls.committed = true;
-                self.controls.settle = !self.docs.iter().any(Doc::google_origin);
                 self.notice = Some(Notice {
                     title: tr!("Finish signing out of Google").into(),
                     lines: vec![tr!("Cleanup was interrupted. Copies already removed cannot be restored. Check the remaining copies before continuing.").into()],
@@ -210,6 +234,35 @@ impl<B: Body> Library<B> {
         self.notice = Some(Notice { title: tr!("Can’t finish Google cleanup").into(), lines });
     }
 
+    pub(crate) fn review_sign_out(&mut self, warning: String) {
+        self.drive = None;
+        self.drive_dirty = true;
+        self.due = Some(0.0);
+        self.controls.reviewing = true;
+        self.controls.committed = true;
+        self.controls.sign_out_warning = Some(warning);
+        self.controls.check_later = false;
+    }
+
+    pub(crate) fn acknowledge_sign_out(&mut self, now: i64) {
+        if self.controls.sign_out_warning.is_none() || self.controls.check_later || self.docs.iter().any(Doc::google_origin) {
+            return;
+        }
+        if !self.google.as_ref().is_some_and(|g| g.login_removed()) {
+            self.notice = Some(Notice {
+                title: tr!("Check Google access").into(),
+                lines: vec![tr!("The Google sign-in is still saved or the credential store is unavailable. Check the entry and try again.").into()],
+            });
+            return;
+        }
+        self.save_now(now);
+        if self.unsaved() {
+            self.cleanup_error(tr!("Check the library folder and try again."));
+            return;
+        }
+        self.finish_cleanup();
+    }
+
     /// Снять отметки можно только после сохранения полки и завершения выхода.
     pub(crate) fn finish_cleanup(&mut self) {
         if let Some(root) = &self.folder {
@@ -232,7 +285,7 @@ impl<B: Body> Library<B> {
     /// Без явного решения удаляем только заведомо синхронизированные загрузки, не исходники.
     /// При ошибке не включаем синхронизацию между частичным удалением и повтором.
     pub(crate) fn clean_copies(&mut self, now: i64, confirmed: bool) -> bool {
-        if !self.controls.reviewing || confirmed && self.next_copy().is_some() {
+        if !self.controls.reviewing || self.controls.sign_out_warning.is_some() || confirmed && self.next_copy().is_some() {
             return false;
         }
         let expired = self.controls.expired;
@@ -266,12 +319,9 @@ impl<B: Body> Library<B> {
         let ids: Vec<_> = self.docs.iter().filter(|d| d.google_origin() && (confirmed || !self.needs_decision(d))).map(|d| d.id.clone()).collect();
         let removed = ids.len();
         for id in ids {
-            if let Some(path) = self.file(&id) {
-                let result = remove(&path.with_file_name(format!(".{id}.tmp"))).and_then(|()| remove(&path));
-                if result.is_err() {
-                    self.cleanup_error(retry);
-                    return switched;
-                }
+            if let Some(path) = self.file(&id) && remove_copy(&path, &id).is_err() {
+                self.cleanup_error(retry);
+                return switched;
             }
             switched |= self.remove(&id, now);
         }
@@ -348,6 +398,25 @@ mod tests {
         assert!(!lib.controls.reviewing && !dir.0.join(REVOKED).exists());
         assert!(lib.notice.as_ref().unwrap().lines.iter().any(|s| s == "Synced downloads removed this time: 1. Copies left for review: 0."));
         assert_eq!(lib.doc().0, "one");
+    }
+
+    #[test]
+    fn an_interrupted_edit_is_not_a_disposable_copy() {
+        let dir = Temp::new("pending-edit");
+        let id = download(&dir);
+        let path = dir.0.join(format!("{id}.json"));
+        let tmp = dir.0.join(format!(".{id}.tmp"));
+        let original = fs::read(&path).unwrap();
+        fs::write(&tmp, b"different").unwrap();
+        mark_revoked(&dir.0).unwrap();
+        let mut lib = dir.open().with_google_controls();
+        lib.clean_copies(11, false);
+        assert!(lib.controls.reviewing && lib.position(&id).is_some());
+        assert_eq!(fs::read(&tmp).unwrap(), b"different");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&tmp, original).unwrap();
+        lib.clean_copies(12, false);
+        assert!(!tmp.exists() && !path.exists() && lib.position(&id).is_none());
     }
 
     #[test]

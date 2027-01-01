@@ -309,7 +309,8 @@ Before downloading or syncing content, the worker checks the individual file’s
 `canDownload` and `canCopy` capabilities. A missing or negative flag stops the
 operation. When importing a shared file, the user must also confirm that its owner
 allows offline storage. The worker checks the flags again after confirmation.
-The worker rechecks both capabilities before exporting a linked download. A detached working
+The worker rechecks both capabilities before exporting any linked copy, including
+older records and files first created locally and later synced. A detached working
 copy has no live link to check. The user must confirm permission to export it.
 The check does not retroactively erase existing offline data or external exports.
 
@@ -323,7 +324,8 @@ decision before reconnecting. An unconfirmed rename alone counts as an edit.
 Cancelling an export never authorizes deletion. After a restart, only a download
 marked as synced in the saved record and still matching its saved base qualifies
 for automatic cleanup. Older records without that confirmation are handled
-conservatively. Cleanup never doubles as a successful network sync.
+conservatively. A temporary file from an interrupted save is removed only if its
+contents match the saved document. Cleanup never doubles as a successful network sync.
 The notice reports the number of synced downloads removed in this pass and
 the number of copies left for review after the library is saved.
 
@@ -344,6 +346,12 @@ about copies already removed. A missing connection alone does not authorize
 deletion. A host with staged writes can implement
 `LibraryStorage::prepare_google_cleanup` to check them before deletion; an
 error stops cleanup. Keep the whole library together during recovery.
+
+With Google controls enabled, an interrupted or unconfirmed sign-out with no
+copies left requires a manual check of Google connections and the credential
+store. **Later** postpones this step. **I checked access** also verifies that
+the saved sign-in is absent before clearing the marker. Restarting the app
+does not retry revocation against a replacement login.
 
 ## Build
 

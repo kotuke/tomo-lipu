@@ -478,6 +478,10 @@ impl<C> Google<C> {
         self.client.is_some()
     }
 
+    pub(crate) fn login_removed(&self) -> bool {
+        self.keys.absent()
+    }
+
     pub(crate) fn forget_revoked_login(&self) -> Result<(), String> {
         self.keys.delete()
     }
