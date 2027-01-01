@@ -167,7 +167,7 @@ impl<B: Body> Library<B> {
         // Не удаляем google.state до проверки незавершённых записей хранилища.
         self.drive_dirty = false;
         self.due = Some(0.0);
-        let mut lines = vec![tr!("Google access ended. Only confirmed downloads can be removed automatically. Review any remaining copies before reconnecting.").into()];
+        let mut lines = vec![tr!("Google access ended.").into()];
         lines.extend(warning);
         self.notice = Some(Notice { title: tr!("Check Google access").into(), lines });
     }
@@ -264,6 +264,7 @@ impl<B: Body> Library<B> {
         self.controls.committed = true;
         let mut switched = false;
         let ids: Vec<_> = self.docs.iter().filter(|d| d.google_origin() && (confirmed || !self.needs_decision(d))).map(|d| d.id.clone()).collect();
+        let removed = ids.len();
         for id in ids {
             if let Some(path) = self.file(&id) {
                 let result = remove(&path.with_file_name(format!(".{id}.tmp"))).and_then(|()| remove(&path));
@@ -282,14 +283,22 @@ impl<B: Body> Library<B> {
                 d.dirty = true;
             }
         }
-        if !self.docs.iter().any(Doc::google_origin) {
+        let remaining = self.docs.iter().filter(|d| d.google_origin()).count();
+        if remaining == 0 {
             self.drive = None;
             self.drive_dirty = true;
         }
         self.save_now(now);
         if self.unsaved() {
             self.cleanup_error(retry);
-        } else if !self.docs.iter().any(Doc::google_origin) {
+            return switched;
+        }
+        // Считаем только этот проход. При возобновлении после сбоя прежнее число неизвестно.
+        if expired && self.controls.revoked && !confirmed {
+            let notice = self.notice.get_or_insert_with(|| Notice { title: tr!("Check Google access").into(), lines: vec![] });
+            notice.lines.push(tr!("Synced downloads removed this time: {}. Copies left for review: {}.", removed, remaining));
+        }
+        if remaining == 0 {
             if expired {
                 self.finish_cleanup();
             } else {
@@ -337,6 +346,7 @@ mod tests {
         lib.clean_copies(11, false);
         assert!(lib.position(&id).is_none() && !dir.0.join(format!("{id}.json")).exists());
         assert!(!lib.controls.reviewing && !dir.0.join(REVOKED).exists());
+        assert!(lib.notice.as_ref().unwrap().lines.iter().any(|s| s == "Synced downloads removed this time: 1. Copies left for review: 0."));
         assert_eq!(lib.doc().0, "one");
     }
 

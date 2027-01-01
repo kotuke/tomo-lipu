@@ -305,7 +305,7 @@ Before downloading or syncing content, the worker checks the individual file’s
 `canDownload` and `canCopy` capabilities. A missing or negative flag stops the
 operation. When importing a shared file, the user must also confirm that its owner
 allows offline storage. The worker checks the flags again after confirmation.
-The same checks apply before exporting a linked download. A detached working
+The worker rechecks both capabilities before exporting a linked download. A detached working
 copy has no live link to check. The user must confirm permission to export it.
 The check does not retroactively erase existing offline data or external exports.
 
@@ -320,6 +320,8 @@ Cancelling an export never authorizes deletion. After a restart, only a download
 marked as synced in the saved record and still matching its saved base qualifies
 for automatic cleanup. Older records without that confirmation are handled
 conservatively. Cleanup never doubles as a successful network sync.
+The notice reports the number of synced downloads removed in this pass and
+the number of copies left for review after the library is saved.
 
 Exports are staged under a random name beside the destination and then renamed.
 A failed write leaves the destination intact. A crash may leave the staging file

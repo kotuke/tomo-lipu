@@ -1364,6 +1364,9 @@ pub(crate) mod tests {
         assert!(lib.notice.as_ref().unwrap().lines.iter().any(|s| s == "remove key manually"));
         assert!(lib.controls.settle);
         lib.clean_copies(13, false);
+        let lines = &lib.notice.as_ref().unwrap().lines;
+        assert!(lines.iter().any(|s| s == "remove key manually"));
+        assert!(lines.iter().any(|s| s == "Synced downloads removed this time: 1. Copies left for review: 4."));
         assert!(!lib.can_connect() && lib.drive().is_none() && !dir.0.join("google.state").exists());
         assert!(lib.position(&synced).is_none() && !dir.0.join(format!("{synced}.json")).exists());
         assert!(lib.docs.iter().all(|d| d.link.is_none()));
