@@ -37,6 +37,7 @@ fn update(root: &Path, bytes: &[u8]) -> io::Result<()> {
     if zip.len() != names.len() {
         return Err(invalid());
     }
+    let protected = names.iter().any(|n| n == ".iwpv2");
     let mut remaining = MAX_BYTES;
     for name in names {
         let part = zip.get_by_raw_name(name.as_bytes()).map_err(|_| invalid())?;
@@ -53,7 +54,7 @@ fn update(root: &Path, bytes: &[u8]) -> io::Result<()> {
         let mut current = Vec::new();
         open(&path, false)?.take(len + 1).read_to_end(&mut current)?;
         if data != current {
-            if !name.starts_with("Index/") || !name.ends_with(".iwa") {
+            if !(name.starts_with("Index/") && name.ends_with(".iwa") || protected && name == "Index.zip") {
                 return Err(invalid());
             }
             let mut file = open(&path, true)?;

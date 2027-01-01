@@ -520,7 +520,7 @@ impl<B: Body> Library<B> {
     }
 
     fn create(&mut self, g: &mut Google<Cl<B>>, id: &str) {
-        let Some(d) = self.docs.iter().find(|d| d.id == id && !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none()) else { return };
+        let Some(d) = self.docs.iter().find(|d| d.id == id && !d.password_protected() && !d.held() && d.link.is_none() && d.file.is_none() && d.upload.is_none()) else { return };
         if !self.creating.iter().any(|c| c == id) {
             self.creating.push(id.to_owned());
             g.send::<B>(Job::Create { doc: id.to_owned(), title: d.title.clone(), kind: d.body.kind() });
@@ -581,7 +581,7 @@ impl<B: Body> Library<B> {
     }
 
     pub(crate) fn can_rename_google(&self, i: usize) -> bool {
-        !self.catalog() || self.docs[i].link.is_none()
+        !self.docs[i].password_protected() && (!self.catalog() || self.docs[i].link.is_none())
     }
 
     pub(crate) fn google_read_only(&self, i: usize) -> bool {
@@ -781,7 +781,7 @@ impl<B: Body> Library<B> {
 
     /// Осталось ли что отправить или дождаться, пока приложение закрывается.
     pub(crate) fn is_unsent(&self) -> bool {
-        self.is_file_unsent() || (0..self.docs.len()).any(|i| {
+        self.pending_books() || self.is_file_unsent() || (0..self.docs.len()).any(|i| {
             let l = self.docs[i].link.as_ref();
             !self.docs[i].held() && self.is_ahead(i) && !self.google_read_only(i) && l.is_some_and(|l| l.trouble.is_none() && l.fails == 0 && l.held.is_none())
         })

@@ -23,7 +23,7 @@ fn file() -> Vec<u8> {
     }
     doc.add_sheet("Notes", "Left", 3, 2).unwrap();
     doc.sheet_mut("Notes").unwrap().add(iwork::Table::new("Right", 3, 2).at(400.0, 0.0)).unwrap();
-    saved(&doc).unwrap()
+    saved(&mut doc).unwrap()
 }
 
 fn open(bytes: &[u8]) -> Book {
@@ -44,6 +44,22 @@ fn edit(bytes: &[u8], f: impl FnOnce(&mut Sheet)) -> Result<Vec<u8>, String> {
     }
     assert!(shelf::Body::is_same(&b, &back));
     Ok(out)
+}
+
+#[test]
+fn memory_save_preserves_unedited_parts_and_declares_references() {
+    let bytes = file();
+    let mut original = Opened::new(&bytes).unwrap().doc;
+    let reloaded = Opened::new(&saved(&mut original).unwrap()).unwrap().doc;
+    let parts = |doc: &Document| doc.package().names().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(parts(&original), parts(&reloaded));
+    for name in original.package().names() {
+        assert_eq!(original.package().get(name), reloaded.package().get(name), "{name}");
+    }
+    original.table_mut("Right").unwrap().set("B2", "Правка").unwrap();
+    let mut edited = Opened::new(&saved(&mut original).unwrap()).unwrap().doc;
+    assert_eq!(edited.declare_object_references(), 0);
+    assert_eq!(edited.tables().iter().find(|t| t.name == "Right").unwrap().value(1, 1), CellValue::Text("Правка".into()));
 }
 
 #[test]
@@ -71,7 +87,7 @@ fn many_tables_keep_their_identity_after_local_and_file_saves() {
     for n in 2..=32 {
         doc.sheet_mut(name).unwrap().add(iwork::Table::new(format!("Период {n}"), 3, 3).at(0.0, 200.0 * n as f32)).unwrap();
     }
-    let bytes = saved(&doc).unwrap();
+    let bytes = saved(&mut doc).unwrap();
     let mut b = open(&bytes);
     let native = &doc.sheets()[0];
     assert_eq!(b.sheet.pages().len(), 32);
@@ -191,7 +207,7 @@ fn heights_merges_and_frozen_headers_follow_edits() {
         t.row_height(2, Some(52.0)).unwrap();
         t.merge("B3:C3").unwrap();
     }
-    let bytes = saved(&doc).unwrap();
+    let bytes = saved(&mut doc).unwrap();
     let b = open(&bytes);
     let l = b.sheet.layout();
     assert_eq!(l.frozen, (1, 1));
@@ -227,7 +243,7 @@ fn heights_merges_and_frozen_headers_follow_edits() {
 fn text_flow_does_not_change_a_shared_cell_style() {
     let mut doc = Opened::new(&file()).unwrap().doc;
     doc.table_mut("Costs").unwrap().fill("B2:B3", color(0x1278FA)).unwrap();
-    let bytes = saved(&doc).unwrap();
+    let bytes = saved(&mut doc).unwrap();
     let old = open(&bytes).sheet.style(at("B3"));
     assert!(old.wrap);
     assert_eq!(old.valign, Some(VAlign::Top));
@@ -276,7 +292,7 @@ fn text_flow_preserves_an_area_fill_even_when_it_is_explicitly_empty() {
             set_path(&mut style, &[11, 1], Some(Pb::Bytes(Vec::new()))).unwrap();
             doc.set_archive_for(variant, &style).unwrap();
         }
-        let bytes = saved(&doc).unwrap();
+        let bytes = saved(&mut doc).unwrap();
         let before = open(&bytes).sheet.style(at("B1"));
         assert_eq!(before.fill, fill);
         let out = edit(&bytes, |s| s.restyle(Range::new(at("B1"), at("C1")), |st| st.wrap = !st.wrap)).unwrap();
@@ -329,7 +345,7 @@ fn older_books_leave_new_properties_in_place() {
         }
     }
     doc.set_archive_for(id, &bucket).unwrap();
-    let bytes = saved(&doc).unwrap();
+    let bytes = saved(&mut doc).unwrap();
     let original = open(&bytes);
     assert!(original.sheet.layout().hidden.contains(&2));
     for grade in [0, 1] {
@@ -631,7 +647,7 @@ fn unmaterialized_numbers_data_is_not_a_blank_sheet() {
         let mut props = plist::parse(pkg.get(PROPERTIES).unwrap()).unwrap();
         props.set(key, Plist::Bool(true));
         pkg.set(PROPERTIES, plist::write(&props));
-        saved(&Document::from_package(pkg).unwrap()).unwrap()
+        saved(&mut Document::from_package(pkg).unwrap()).unwrap()
     };
     assert!(read(marked(key::HAS_UNMATERIALIZED_REMOTE_DATA)).is_err());
     let bytes = marked(key::HAS_EXTERNAL_REFERENCE);

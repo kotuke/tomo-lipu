@@ -1,5 +1,7 @@
 //! Чтение защищённой книги с паролем владельца. Ни пароль, ни содержимое
 //! внутреннего Index.zip не передаются файловой системе.
+mod write;
+pub(crate) use write::rewrite;
 use crate::tr;
 use aws_lc_rs::{
     cipher::{AES_128, DecryptingKey, DecryptionContext, PaddedBlockDecryptingKey, UnboundCipherKey},
@@ -80,7 +82,7 @@ impl Contents {
         for i in 0..z.len() {
             let mut f = z.by_index(i).map_err(|_| Problem::Format)?;
             if f.is_dir() { continue; }
-            let path = f.name().map_err(|_| Problem::Format)?.into_owned();
+            let path = std::str::from_utf8(f.name_raw()).map_err(|_| Problem::Format)?.to_owned();
             if !f.is_file() || f.enclosed_name().is_none() || path.contains(['\\', ':'])
                 || path.split('/').any(|p| matches!(p, "" | "." | "..")) || path.split('/').count() > 9
                 || (nested && !path.starts_with("Index/"))
@@ -130,17 +132,22 @@ use rune::{TextEdit, Tx, rune_json::Value};
 use std::sync::{Arc, mpsc::{Receiver, TryRecvError, channel}};
 use zeroize::Zeroize;
 
+use crate::icloud::locked::Source;
+
 struct Opened {
     book: Value,
     notes: Vec<String>,
 }
 
+type Unlock = Result<(Opened, Zeroizing<String>)>;
+
 pub(crate) struct Prompt {
     pub title: String,
     data: Arc<Vec<u8>>,
+    source: Source,
     pub input: TextEdit,
     pub error: Option<String>,
-    pending: Option<Receiver<Result<Opened>>>,
+    pending: Option<Receiver<Unlock>>,
     focus: bool,
 }
 
@@ -151,8 +158,8 @@ impl Drop for Prompt {
 }
 
 impl Prompt {
-    pub fn new(title: String, bytes: Vec<u8>) -> Self {
-        Self { title, data: Arc::new(bytes), input: Default::default(), error: None, pending: None, focus: true }
+    pub fn new(title: String, bytes: Vec<u8>, source: Source) -> Self {
+        Self { title, source, data: Arc::new(bytes), input: Default::default(), error: None, pending: None, focus: true }
     }
 
     pub fn busy(&self) -> bool { self.pending.is_some() }
@@ -183,8 +190,7 @@ pub(crate) fn submit<S: Shell>(s: &mut S, tx: &mut Tx) {
     std::thread::spawn(move || {
         let open = || parse::<S::Body>(&bytes, &password);
         let result = if ru { crate::lang::in_russian(open) } else { open() };
-        drop(password);
-        let _ = send.send(result);
+        let _ = send.send(result.map(|r| (r, password)));
         crate::google::wake();
     });
     tx.blur();
@@ -207,15 +213,17 @@ pub(crate) fn poll<S: Shell>(s: &mut S, tx: &mut Tx) -> bool {
         }
     };
     p.pending = None;
-    let opened = result.and_then(|r| S::Body::load(&r.book).map(|book| (book, r.notes)).ok_or(Problem::Format));
+    let opened = result.and_then(|(r, password)| S::Body::load(&r.book).map(|book| (book, r.notes, password)).ok_or(Problem::Format));
     match opened {
-        Ok((book, lines)) => {
-            let name = tr!("{} (local copy)", p.title);
+        Ok((book, lines, password)) => {
+            let name = p.title.clone();
+            let source = p.source.clone();
             cancel(s);
             s.settle(tx);
             tx.blur();
             let lib = s.library_mut();
             lib.insert(name, book, tx.unix_ms());
+            lib.doc_mut().unlock(source, password);
             if !lines.is_empty() {
                 lib.notice = Some(Notice { title: tr!("Some things didn’t carry over").into(), lines });
             }

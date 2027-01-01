@@ -214,6 +214,10 @@ pub trait Shell: Sized + 'static {
     fn ask_delete(&mut self, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
+        if lib.doc().password_protected() {
+            let id = lib.doc().id.clone();
+            return self.forget(&id, tx);
+        }
         lib.confirm_delete = Some(lib.doc().id.clone());
     }
 
@@ -221,6 +225,16 @@ pub trait Shell: Sized + 'static {
     /// поле с названием есть лишь у открытого.
     fn doc_menu(&mut self, id: &str, at: PointerPress, tx: &mut Tx) {
         let lib = self.library();
+        if lib.position(id).is_some_and(|i| lib.docs[i].password_protected()) {
+            let id = id.to_owned();
+            let menu = PopupMenu::new().item(PopupItem::new("close", tr!("Close")));
+            return tx.popup_menu(menu, at, move |s: &mut Self, picked, tx| {
+                if picked == Some("close") {
+                    s.settle(tx);
+                    s.forget(&id, tx);
+                }
+            });
+        }
         let mut menu = PopupMenu::new();
         if lib.position(id).is_some_and(|i| lib.can_rename_google(i)) {
             menu = menu.item(PopupItem::new("rename", tr!("Rename…")));
@@ -294,6 +308,14 @@ pub trait Shell: Sized + 'static {
     }
 
     fn forget(&mut self, id: &str, tx: &mut Tx) {
+        let lib = self.library_mut();
+        if lib.position(id).is_some_and(|i| lib.docs[i].pending_book()) {
+            if !lib.show_book_error() {
+                lib.notice = Some(failure(tr!("Saving protected spreadsheet…"), tr!("Wait for the protected spreadsheet to finish saving.")));
+            }
+            tx.request_poll();
+            return;
+        }
         if self.library_mut().remove(id, tx.unix_ms()) {
             tx.blur();
             self.enter(tx);
@@ -336,6 +358,10 @@ pub trait Shell: Sized + 'static {
     fn export_doc(&mut self, id: String, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
+        if lib.position(&id).is_some_and(|i| lib.docs[i].password_protected()) {
+            lib.notice = Some(failure(tr!("Can’t save the file"), tr!("Export is unavailable for password-protected spreadsheets.")));
+            return;
+        }
         // Даже исходно местный документ после синхронизации может содержать
         // правки из Google. Признак загрузки нужен только для автоудаления.
         if lib.controls.enabled && lib.docs.iter().any(|d| d.id == id && d.google_origin() && d.link.is_none()) {
@@ -600,6 +626,7 @@ pub trait Shell: Sized + 'static {
     fn upload_doc(&mut self, id: String, tx: &mut Tx) {
         self.settle(tx);
         let lib = self.library_mut();
+        if lib.position(&id).is_some_and(|i| lib.docs[i].password_protected()) { return; }
         if let Some(l) = lib.position(&id).and_then(|i| lib.docs[i].file.as_ref()) {
             let (title, line) = match l.spot() {
                 Spot::Icloud => (
@@ -684,7 +711,7 @@ pub trait Shell: Sized + 'static {
         let mut items: Vec<_> = lib.can_put(&lib.doc().id).then_some(put).into_iter().collect();
         if lib.doc().link.is_some() {
             items.push(("Open in Browser", Self::open_in_browser));
-        } else if lib.has_google() && lib.doc().file.is_none() && lib.doc().upload.is_none() && lib.doc().product().is_some() {
+        } else if !lib.doc().password_protected() && lib.has_google() && lib.doc().file.is_none() && lib.doc().upload.is_none() && lib.doc().product().is_some() {
             items.push(("Save to Google Drive", Self::save_to_google));
         }
         items
@@ -763,7 +790,8 @@ pub trait Shell: Sized + 'static {
         let lib = self.library_mut();
         if let Some(until) = &mut lib.closing {
             *until = until.min(t + FAREWELL);
-            if t >= *until || !lib.is_unsent() {
+            let expired = t >= *until;
+            if !lib.pending_books() && (expired || !lib.is_unsent()) {
                 lib.closing = None;
                 tx.quit();
             } else {
@@ -799,6 +827,10 @@ pub trait Shell: Sized + 'static {
         self.finish(tx);
         let lib = self.library_mut();
         if lib.unsaved() {
+            tx.request_poll();
+            return true;
+        }
+        if lib.show_book_error() || lib.closing.is_some() && lib.pending_books() {
             tx.request_poll();
             return true;
         }
@@ -898,7 +930,9 @@ pub trait Shell: Sized + 'static {
         }
         // При ошибке записи оставляем окно открытым и показываем причину вместо перезапуска.
         self.finish(tx);
-        if self.library().unsaved() {
+        if self.library().unsaved() || self.library().pending_books() {
+            self.library_mut().show_book_error();
+            tx.request_poll();
             if let Some(u) = &mut self.library_mut().updates {
                 u.shown = false;
             }
@@ -955,6 +989,7 @@ impl Export {
 }
 
 fn write_copy<B: Body>(doc: &Doc<B>, path: &Path) -> Result<(), String> {
+    if doc.password_protected() { return Err(tr!("Export is unavailable for password-protected spreadsheets.").into()); }
     let ext = path.extension().unwrap_or_default().to_string_lossy();
     let copy = B::KINDS[doc.kind()].copies.iter().any(|(e, _)| e.eq_ignore_ascii_case(&ext));
     let bytes = if copy { doc.export_copy(&ext)? } else { doc.export(&doc.title)? };

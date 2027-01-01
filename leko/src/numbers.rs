@@ -455,7 +455,7 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         for op in page.ops() {
             // После каждого шага таблицу читаем заново: и места, и формулы уже другие.
             if lines(&mut file.doc, &file.tables[i], &was.pages()[i], op)? {
-                file = Opened::new(&saved(&file.doc)?)?;
+                file = Opened::new(&saved(&mut file.doc)?)?;
                 was = file.read(&mut Losses::default());
             }
         }
@@ -477,7 +477,7 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
         grown |= grow(&mut file.doc, info, rows, cols)?;
     }
     if grown {
-        file = Opened::new(&saved(&file.doc)?)?;
+        file = Opened::new(&saved(&mut file.doc)?)?;
         was = file.read(&mut Losses::default());
         full = super::patch::learned(now, was.pages());
     }
@@ -492,7 +492,7 @@ pub fn patch(now: &Book, original: Vec<u8>) -> Result<Vec<u8>, String> {
     if let Some(new) = problems(&file.doc).into_iter().find(|p| !before.contains(p)) {
         return Err(tr!("This change would damage the Numbers file: {}", new));
     }
-    saved(&file.doc)
+    saved(&mut file.doc)
 }
 
 fn area_of(r: Range) -> CellRange {
@@ -614,22 +614,36 @@ fn problems(doc: &Document) -> BTreeSet<String> {
     doc.problems().into_iter().chain(doc.tables().iter().flat_map(TableInfo::audit)).collect()
 }
 
-/// Крейт пишет только в файл.
-fn saved(doc: &Document) -> Result<Vec<u8>, String> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    // Не открываем на запись существующий путь в общей временной папке:
-    // на его месте может оказаться и ссылка, и чужой документ.
-    let dir = std::env::temp_dir().join(format!("leko-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir).map_err(broken)?;
-    #[cfg(not(unix))]
-    std::fs::create_dir(&dir).map_err(broken)?;
-    let path = dir.join("book.numbers");
-    let done = doc.save(&path).map_err(broken).and_then(|()| std::fs::read(&path).map_err(broken));
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir(dir);
-    done
+/// Document::save у iwork 0.4.0 принимает только путь. Собираем тот же
+/// пакет в памяти: промежуточные данные защищённой книги нельзя писать на диск.
+fn saved(doc: &mut Document) -> Result<Vec<u8>, String> {
+    use iwork::iwa;
+    use std::io::{Cursor, Write};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    // Как при обычном сохранении, обновляем ссылки в заголовках объектов.
+    // Потоки, где ничего не изменилось, сохраняем с исходными границами Snappy.
+    doc.declare_object_references();
+    let mut package = doc.package().clone();
+    let mut objects = doc.objects().peekable();
+    for name in doc.stream_names() {
+        let mut stream = Vec::new();
+        while let Some((_, obj)) = objects.next_if(|(path, _)| *path == name) {
+            stream.push(obj.clone());
+        }
+        let framed = iwa::serialize_stream(&stream);
+        if !package.get(name).and_then(|src| iwa::decompress(src).ok()).is_some_and(|old| old == framed) {
+            package.set(name, iwa::compress(&framed));
+        }
+    }
+    if objects.next().is_some() { return Err(unsafe_edit()); }
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored).last_modified_time(zip::DateTime::default());
+    for name in package.names() {
+        out.start_file(name, options).map_err(broken)?;
+        out.write_all(package.get(name).ok_or_else(unsafe_edit)?).map_err(broken)?;
+    }
+    Ok(out.finish().map_err(broken)?.into_inner())
 }
 
 /// Правит одну таблицу.
