@@ -77,7 +77,7 @@ impl Body for Book {
             Value::Object(page.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
         };
         let pages: Vec<Value> = self.sheet.pages().iter().map(page).collect();
-        json!({
+        let mut saved = json!({
             "rows": self.rows as i64,
             "charted": self.charted,
             "accents": self.accents.map(|n| Value::from(i64::from(n))).to_vec(),
@@ -88,7 +88,21 @@ impl Body for Book {
             "open": self.sheet.here() as i64,
             "taken": i64::from(self.sheet.reserved()),
             "sheets": pages,
-        })
+        });
+        // Не размножаем фото по числу таблиц. Пустой список отличает прочитанный
+        // белый лист от старой копии, где вместо картинки оставался белый цвет.
+        if self.sheet.pages().iter().any(|p| p.numbers.is_some()) {
+            let mut papers = std::collections::BTreeMap::new();
+            for p in self.sheet.pages() {
+                if let (Some(source), Some(paper)) = (&p.numbers, &p.paper) {
+                    papers.entry(source.sheet_id.to_string()).or_insert_with(|| paper.save());
+                }
+            }
+            if let Value::Object(fields) = &mut saved {
+                fields.push(("numbersPapers".into(), Value::Object(papers.into_iter().collect())));
+            }
+        }
+        saved
     }
 
     fn load(v: &Value) -> Option<Self> {
@@ -96,6 +110,13 @@ impl Body for Book {
         // открыть до того, как станет доступен оригинал: не сдвигаем её даты второй раз.
         let old = v.get("serials").is_none();
         let currencies = v.get("currencies").and_then(Value::as_bool).unwrap_or(false);
+        let mut papers = std::collections::HashMap::new();
+        let modern = v.get("numbersPapers");
+        if let Some(all) = modern {
+            for (id, data) in all.as_object()? {
+                papers.insert(id.parse::<u64>().ok()?, crate::paper::Paper::load(data)?);
+            }
+        }
         let page = |v: &Value, id: PageId, name: String| {
             let mut cells = Vec::new();
             for c in v.get("cells")?.as_array()? {
@@ -124,11 +145,14 @@ impl Body for Book {
             }
             let mut page = Page::new(id, name);
             if let Some(source) = v.get("numbers") {
-                page.numbers = Some(NumbersTable::load(source)?);
+                let table = NumbersTable::load(source)?;
+                page.paper = papers.get(&table.sheet_id).cloned();
+                page.numbers = Some(table);
                 if let Some(rgb) = v.get("numbersBackground") {
                     let hex = rgb.as_str()?;
                     if hex.len() != 6 { return None; }
-                    page.numbers_background = Some(u32::from_str_radix(hex, 16).ok()?);
+                    let color = u32::from_str_radix(hex, 16).ok()?;
+                    if modern.is_some() || color != 0xFFFFFF { page.numbers_background = Some(color); }
                 }
             }
             page.fill(cells);
@@ -338,6 +362,7 @@ pub fn save_style(st: Style) -> Value {
     }
     if let Some(c) = st.fill {
         put("fill", format!("{c:06x}").into());
+        if let Some(a) = st.fill_alpha { put("fillAlpha", i64::from(a).into()); }
     }
     if let Some(a) = st.align {
         let name = match a {
@@ -393,6 +418,7 @@ pub fn load_style(v: &Value) -> Option<Style> {
             "italic" => st.italic = v.as_bool()?,
             "color" => st.color = Some(color(v)?),
             "fill" => st.fill = Some(color(v)?),
+            "fillAlpha" => st.fill_alpha = Some(v.as_u64()?.try_into().ok()?),
             "align" => {
                 st.align = Some(match v.as_str()? {
                     "left" => HAlign::Left,

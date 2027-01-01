@@ -16,6 +16,7 @@ mod hints;
 mod html;
 pub mod layout;
 mod lines;
+mod paper;
 pub mod samples;
 pub mod sheet;
 mod sheets;

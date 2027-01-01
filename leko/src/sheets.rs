@@ -189,6 +189,7 @@ fn read_cell(v: &Json) -> Option<Known> {
         italic: fmt(&["textFormat", "italic"]).and_then(Json::as_bool).unwrap_or(false),
         color: read_color(fmt(&["textFormat", "foregroundColorStyle"])),
         fill: read_color(fmt(&["backgroundColorStyle"])),
+        fill_alpha: None,
         align: match fmt(&["horizontalAlignment"]).and_then(Json::as_str) {
             Some("LEFT") => Some(HAlign::Left),
             Some("CENTER") => Some(HAlign::Center),

@@ -319,6 +319,7 @@ dependencies = [
  "fake-google",
  "iwork",
  "rune",
+ "rune-base64",
  "shelf",
  "zip 9.10.1",
 ]

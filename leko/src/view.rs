@@ -237,20 +237,32 @@ fn grid<H: Host>(h: &H) -> El {
         });
     let cells = el().w(width - GUTTER).child(rows).children(chart_view::layer::<H>(s));
     let scroll = s.scroll.clone();
+    let viewport = scroll.get().viewport;
+    let paper = s.sheet().paper();
+    let resize = paper.map(|_| scroll.get());
+    let (top, left) = s.sheet().layout().frozen;
     let view = col()
         .key(GRID)
         .w_full()
         .h_full()
         .scroll_xy()
         .on_scroll_offset(move |p| scroll.set(p))
-        .on_scroll_offset_state(|s: &mut H, p, tx| {
+        .on_scroll_offset_state(move |s: &mut H, p, tx| {
             let (cells, charts) = (s.desk().look(p), s.desk().look_at_charts(p));
-            if !cells && !charts {
+            let redraw = resize.is_some_and(|prev| prev.viewport != p.viewport
+                || top > 0 && prev.offset[0] != p.offset[0]
+                || left > 0 && prev.offset[1] != p.offset[1]);
+            if !cells && !charts && !redraw {
                 tx.live_only();
             }
         })
         .child(col().w(width).child(header::<H>(s, width)).child(row().w(width).child(numbers).child(cells)));
-    el().w_full().grow(1.0).min_h(0.0).child(view).children(stats(s))
+    // Все виртуальные строки лежат над одной подложкой, привязанной к окну сетки.
+    let layer = paper.map(|paper| {
+        let rect = el().key("sheet-paper").pin(Some(GUTTER), Some(HEADER), Some(0.0), Some(0.0));
+        paper.layer(rect, [(viewport[0] - GUTTER).max(1.0), (viewport[1] - HEADER).max(1.0)])
+    });
+    el().w_full().grow(1.0).min_h(0.0).children(layer).child(view).children(stats(s))
 }
 
 fn header<H: Host>(s: Sight, width: f32) -> El {
@@ -335,12 +347,15 @@ fn dark(rgb: u32) -> bool {
 }
 
 impl GridColors {
-    fn new(bg: Option<u32>) -> Self {
-        let dark = bg.is_some_and(dark);
+    fn new(bg: Option<u32>, rich: Option<&crate::paper::Paper>) -> Self {
+        let dark = rich.map_or_else(|| bg.is_some_and(dark), |p| p.dark());
         let paper = bg.map_or(white(), Color::srgb);
-        let line = match bg {
-            Some(c) if c != 0xFFFFFF => if dark { white().alpha(0.20) } else { ink().alpha(0.14) },
-            _ => grid_line(),
+        let line = if dark {
+            white().alpha(0.20)
+        } else if rich.is_some() || bg.is_some_and(|c| c != 0xFFFFFF) {
+            ink().alpha(0.14)
+        } else {
+            grid_line()
         };
         Self { paper, line, selection: if dark { white() } else { accent() }, dark }
     }
@@ -351,9 +366,23 @@ fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
     let s = s.sight();
     let sel = s.selection();
     let above = r == sel.hi.row || s.editing.is_some_and(|e| e.pos.row == r);
-    let (_, frozen) = s.pinned(g);
-    let colors = GridColors::new(s.sheet().numbers_background());
-    let mut line = row().w_full().h(g.row_h(r)).fill(colors.paper).paint_order(i16::from(above));
+    let (top, frozen) = s.pinned(g);
+    let paper = s.sheet().paper();
+    let colors = GridColors::new(s.sheet().numbers_background(), paper);
+    let mut line = row().w_full().h(g.row_h(r)).paint_order(i16::from(above));
+    // Под закреплённой полосой проходят прокручиваемые ячейки. Закрываем их
+    // тем же фрагментом подложки, иначе в прозрачной шапке видны два ряда.
+    let pinned = |part: El, fixed: bool| {
+        let Some(paper) = paper else { return part.fill(colors.paper) };
+        let pos = s.scroll.get();
+        let [w, h] = [(pos.viewport[0] - GUTTER).max(1.0), (pos.viewport[1] - HEADER).max(1.0)];
+        let x = if fixed { 0.0 } else { pos.offset[0] };
+        let y = g.row_y(r) - if r < top { 0.0 } else { pos.offset[1] };
+        let slice = paper.layer(el().size(w, h).absolute(x, -y), [w, h]);
+        part.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).clip_soft(0.0).child(slice))
+    };
+    if paper.is_none() || r < top { line = pinned(line, false); }
+
     let segment = |mut part: El, cols: std::ops::Range<usize>, fixed: bool| {
         let mut c = cols.start;
         while c < cols.end {
@@ -397,7 +426,7 @@ fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
     };
     line = segment(line, s.window.start.max(frozen)..s.window.end, false);
     if frozen != 0 {
-        let fixed = row().sticky_left(GUTTER).size(g.col_x(frozen), g.row_h(r)).fill(colors.paper).clip_x();
+        let fixed = pinned(row().sticky_left(GUTTER).size(g.col_x(frozen), g.row_h(r)).clip_x(), true);
         line = line.child(segment(fixed, 0..frozen, true).child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(1.5).fill(muted())));
     }
     line
@@ -451,7 +480,7 @@ fn cell(s: Sight, places: &[(PageId, Pos)], m: Range, sel: Range, w: f32, h: f32
     let st = sheet.style(p);
     let mut e = row().size(w, h).px(8.0).border_sides([0.0, 1.0, 1.0, 0.0], colors.line);
     if let Some(fill) = st.fill {
-        e = e.fill(Color::srgb(fill));
+        e = e.fill(Color::srgb(fill).alpha(f32::from(st.fill_alpha.unwrap_or(255)) / 255.0));
     }
     let mut edges = st.borders;
     if !m.is_single() {
@@ -1000,7 +1029,7 @@ fn menu<H: Host>(s: &H, compact: bool) -> Option<El> {
             for (name, c) in FILLS {
                 let dot = Color::srgb(c.unwrap_or(0xFFFFFF));
                 list = list.child(menu_item(name, st.fill == c, Some(dot), move |s: &mut H, tx| {
-                    s.desk().restyle(tx, |st| st.fill = c);
+                    s.desk().restyle(tx, |st| (st.fill, st.fill_alpha) = (c, None));
                 }));
             }
             "menu-fill"
