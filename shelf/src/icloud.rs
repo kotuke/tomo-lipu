@@ -270,6 +270,7 @@ enum Fail {
 
 enum Event {
     Listed { generation: usize, got: Result<Snapshot, NoList> },
+    Locked { path: String, bytes: Vec<u8> },
     Opened { path: String, copy: bool, got: Result<Found, String> },
     Looked { doc: String, got: Result<Look, Trouble> },
     /// `shape` это строение документа, каким оно ушло в файл.
@@ -871,11 +872,6 @@ fn merge<B: Body>(d: &mut Drive, deferred: &mut HashSet<String>, mut got: server
     d.fill(Listing::new(String::new(), items));
 }
 
-fn open<B: Body>(place: &Place, path: &str) -> Result<Found, String> {
-    let (stamp, bytes, _) = place.read(path).map_err(|e| e.text())?;
-    Ok(Found { stamp, docs: sheets::<B>(&extension(path), bytes)? })
-}
-
 fn look<B: Body>(place: &Place, path: &str, old: Stamp) -> Result<Look, Trouble> {
     if place.is_same(path, old)? {
         return Ok(Look::Same(old));
@@ -1344,6 +1340,14 @@ impl<B: Body> Library<B> {
                     self.due.get_or_insert(t);
                 }
                 afar || changed || was != c.trouble
+            }
+            Event::Locked { path, bytes } => {
+                c.opening.retain(|p| *p != path);
+                if c.wanted.as_ref().is_some_and(|(p, doc)| p == &path && *doc == self.doc().id) {
+                    self.protected.push_back(crate::numbers_lock::Prompt::new(stem(&path), bytes));
+                    c.wanted = None;
+                }
+                true
             }
             Event::Opened { path, copy, got } => {
                 c.opening.retain(|p| *p != path);
@@ -2029,7 +2033,13 @@ impl<B: Body> Library<B> {
                     .read(&path)
                     .map_err(|e| e.text())
                     .and_then(|(_, b, _)| Ok(Found { stamp: Stamp::default(), docs: sheets::<B>(&ext, b)? })),
-                None => open::<B>(&at, &path),
+                None => match at.read(&path) {
+                    Ok((_, bytes, _)) if ext == "numbers" && crate::numbers_lock::protected(&bytes) => {
+                        return Event::Locked { path, bytes };
+                    }
+                    Ok((stamp, bytes, _)) => sheets::<B>(&ext, bytes).map(|docs| Found { stamp, docs }),
+                    Err(e) => Err(e.text()),
+                },
             };
             // Без атомарного обмена двух каталогов пакет открывается как локальная копия.
             let package_copy = !cfg!(target_os = "macos") && got.as_ref().is_ok_and(|f| f.stamp.package);

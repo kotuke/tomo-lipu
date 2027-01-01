@@ -3,6 +3,13 @@
 
 #[rustfmt::skip]
 pub static WORDS: &[(&str, &str)] = &[
+    ("Password for Numbers spreadsheet", "Пароль книги Numbers"),
+    ("{} (local copy)", "{} (местная копия)"),
+    ("Open Copy", "Открыть копию"),
+    ("Opening spreadsheet…", "Открываем книгу…"),
+    ("A separate copy will stay in the library without the Numbers password. Changes won’t go back to the original.", "В библиотеке останется отдельная копия без пароля Numbers. Правки не попадут в оригинал."),
+    ("That password didn’t open this spreadsheet. Try again.", "Пароль не подошёл. Попробуйте ещё раз."),
+    ("This protected spreadsheet is incomplete, damaged or uses an unsupported format.", "Защищённая книга загружена не полностью, повреждена или имеет неподдерживаемый формат."),
     ("Nimi", "Ними"),
     ("Leko", "Леко"),
     ("Pona", "Пона"),

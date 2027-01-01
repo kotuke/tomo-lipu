@@ -699,6 +699,7 @@ pub trait Shell: Sized + 'static {
     fn poll(&mut self, t: f64, tx: &mut Tx) -> bool {
         let mut changed = self.tick(t, tx);
         changed |= self.library_mut().tick(t, tx);
+        changed |= crate::numbers_lock::poll(self, tx);
         if std::mem::take(&mut self.library_mut().controls.settle) {
             self.remove_google_copies(false, tx);
             changed = true;

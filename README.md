@@ -36,14 +36,22 @@ in Rust with [Rune](https://github.com/anomalyco/rune).
 
 Leko reads and edits Numbers files by itself, Apple's app isn't needed. Both single
 files and **Numbers packages** (folders ending in `.numbers`) open as one workbook.
-For a newly opened Numbers workbook, the sidebar lists sheets that contain tables
-under the current file. Select a sheet to see its table tabs. The table menu below
+Expand the workbook row in the sidebar to see its sheets. Select a sheet to see
+its table tabs. The table menu below
 the grid lists all sheets and tables with their original names, even when the
 sidebar is hidden. Search covers the whole workbook. Saving keeps one file and
 uses the original sheet and table identifiers. Older local copies without these
 identifiers keep their previous tabs. Open the original again for the grouped view.
 
-Import opens a local copy. From the iCloud sidebar, Leko keeps the package format
+For password-protected Numbers files, enter the password and choose **Open Copy**.
+This creates an independent, editable local copy without the Numbers password.
+Cancel to leave the library unchanged. The original stays protected and receives
+no edits. The password is not saved. Both a single-file archive and a package
+with an embedded `Index.zip` are supported for the `.iwpv2` format.
+The optional `numbers_password_opens_a_separate_copy` test reads the demo password,
+a NUL byte and the encrypted book from standard input. Use public test data only.
+
+For ordinary files, import opens a local copy. From the iCloud sidebar, Leko keeps the package format
 and puts the original package in `Originals` on the first save. Download the whole
 package first. It can contain up to 100 MiB of data, 20,000 items and eight levels
 of subfolders, without links. Saving in place requires a Mac and a volume that

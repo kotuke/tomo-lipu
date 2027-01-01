@@ -135,9 +135,28 @@ pub fn frame<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>) -> El 
     frame_with_outline(s, cx, main, menu, None)
 }
 
-/// Дополнительные строки навигации под открытым документом. Принадлежат редактору,
-/// поэтому действия с файлами (удаление, переименование) на них не распространяются.
-pub fn frame_with_outline<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>, outline: Option<El>) -> El {
+/// Вложенные строки открытого документа. Редактор управляет раскрытием,
+/// полка размещает стрелку в строке самого файла с учётом глубины папки.
+pub struct Outline {
+    pub toggle: El,
+    pub rows: Option<El>,
+}
+
+impl Outline {
+    fn attach(self, line: El, title: &str, indent: f32, top: f32) -> El {
+        let open = self.rows.is_some();
+        let label = if open { tr!("{}, expanded", title) } else { tr!("{}, collapsed", title) };
+        let toggle = self.toggle.absolute(indent, top).size(24.0, 24.0).center()
+            .role("button").label(label).child(chevron(open));
+        let line = line.child(toggle);
+        match self.rows {
+            Some(rows) => col().w_full().gap(2.0).child(line).child(rows.pl(indent + TREE_STEP)),
+            None => line,
+        }
+    }
+}
+
+pub fn frame_with_outline<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Option<El>, outline: Option<Outline>) -> El {
     // Без этого текст, которому не задан цвет, рисуется белым.
     cx.foreground(ink());
     cx.focus_ring(2.0, 1.0, S::theme().accent.alpha(0.6));
@@ -157,6 +176,7 @@ pub fn frame_with_outline<S: Shell>(s: &S, cx: &mut Cx<S>, main: El, menu: Optio
         .children(google_dialog(s))
         .children(copy_dialog(s))
         .children(server_dialog(s))
+        .children(protected_numbers(s, cx.window_size().0))
         .children(folder_dialog(s, cx.window_size().1))
         .children(cleanup_dialog(s))
         .children(export_dialog(s))
@@ -322,7 +342,7 @@ pub fn toolbar<S: Shell>(s: &S, cx: &Cx<S>) -> El {
 
 // --- Боковая панель -----------------------------------------------------------------------------
 
-fn sidebar<S: Shell>(s: &S, now: i64, outline: Option<El>) -> El {
+fn sidebar<S: Shell>(s: &S, now: i64, outline: Option<Outline>) -> El {
     let theme = S::theme();
     let lib = s.library();
     let head = row()
@@ -508,7 +528,7 @@ fn cloud_mark<B: Body>(lib: &Library<B>, spot: Spot) -> &'static Icon {
 }
 
 /// Плоский список: всё подряд, пока облака не подключены, и результаты поиска.
-fn found_list<S: Shell>(s: &S, now: i64, mut outline: Option<El>) -> El {
+fn found_list<S: Shell>(s: &S, now: i64, mut outline: Option<Outline>) -> El {
     /// Больше чужих строк за раз не просмотреть, а на диске могут быть тысячи файлов.
     const SHOWN: usize = 100;
     let lib = s.library();
@@ -520,10 +540,13 @@ fn found_list<S: Shell>(s: &S, now: i64, mut outline: Option<El>) -> El {
     for i in lib.found() {
         let d = &lib.docs[i];
         none = false;
-        list = list.child(doc_item::<S>(d, i, i == lib.current, lib.menu_for.as_ref() == Some(&d.id), marked, now));
-        if i == lib.current {
-            list = list.children(outline.take());
-        }
+        let on = i == lib.current;
+        let line = doc_item::<S>(d, i, on, lib.menu_for.as_ref() == Some(&d.id), marked, now);
+        list = list.child(if on && let Some(branch) = outline.take() {
+            branch.attach(line.pl(28.0), &d.title, 0.0, 3.0)
+        } else {
+            line
+        });
     }
     let q = lib.search.text.trim().to_lowercase();
     let mut more = false;
@@ -581,10 +604,10 @@ fn remote_item<S: Shell>(source: &Source<S>, f: &Item) -> El {
 
 // --- Дерево документов ----------------------------------------------------------------------------
 
-fn tree<S: Shell>(s: &S, mut outline: Option<El>) -> El {
+fn tree<S: Shell>(s: &S, mut outline: Option<Outline>) -> El {
     let lib = s.library();
     let mut rows = Vec::new();
-    let place = |spot, outline: &mut Option<El>| {
+    let place = |spot, outline: &mut Option<Outline>| {
         let mut rows = Vec::new();
         let Some(source) = files(s, spot) else { return rows };
         rows.push(files_section::<S>(source.name, spot));
@@ -625,7 +648,7 @@ fn tree<S: Shell>(s: &S, mut outline: Option<El>) -> El {
 }
 
 /// Верхний уровень диска.
-fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>, outline: &mut Option<El>) {
+fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>, outline: &mut Option<Outline>) {
     let lib = s.library();
     let before = rows.len();
     branch(s, source, ROOT, 0, rows, outline);
@@ -647,7 +670,7 @@ fn roots<S: Shell>(s: &S, source: &Source<S>, trouble: bool, rows: &mut Vec<El>,
     }
 }
 
-fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows: &mut Vec<El>, outline: &mut Option<El>) {
+fn branch<S: Shell>(s: &S, source: &Source<S>, folder: &str, level: usize, rows: &mut Vec<El>, outline: &mut Option<Outline>) {
     let lib = s.library();
     for f in source.drive.kids(folder) {
         let docs = source.shelved.get(f.id.as_str()).map_or(&[][..], Vec::as_slice);
@@ -727,10 +750,15 @@ fn chevron(open: bool) -> El {
     icon(if open { &ic::CHEVRON_DOWN } else { &ic::CHEVRON_RIGHT }, 12.0).color(muted())
 }
 
+const TREE_STEP: f32 = 14.0;
+
+fn tree_indent(level: usize) -> f32 {
+    // Дальше отступ не растёт: названию нужно место.
+    TREE_STEP * level.min(6) as f32
+}
+
 /// Строка дерева. `fold` это стрелка у того, что раскрывается.
 fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: Mark, ink: Color, on: bool) -> El {
-    /// Дальше отступ не растёт: названию нужно место.
-    const DEEPEST: usize = 6;
     let label = match fold {
         Some(true) => tr!("{}, expanded", name),
         Some(false) => tr!("{}, collapsed", name),
@@ -740,7 +768,7 @@ fn tree_row(key: String, name: &str, level: usize, fold: Option<bool>, i: Mark, 
         .key(key)
         .w_full()
         .h(28.0)
-        .pl(6.0 + 14.0 * level.min(DEEPEST) as f32)
+        .pl(6.0 + tree_indent(level))
         .pr(8.0)
         .gap(6.0)
         .items_center()
@@ -764,7 +792,7 @@ fn fold_row<S: Shell>(source: &Source<S>, f: &Item, i: Mark, ink: Color, open: b
 }
 
 /// Документ, который уже лежит на этом Mac.
-fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize, outline: &mut Option<El>) -> El {
+fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize, outline: &mut Option<Outline>) -> El {
     let lib = s.library();
     let theme = S::theme();
     let d = &lib.docs[i];
@@ -778,7 +806,7 @@ fn shelf_row<S: Shell>(s: &S, i: usize, title: String, level: usize, outline: &m
     if !on { return line; }
     let line = line.fill(theme.selected).hover(theme.selected);
     match outline.take() {
-        Some(children) => col().w_full().child(line).child(children),
+        Some(branch) => branch.attach(line, &title, tree_indent(level), 2.0),
         None => line,
     }
 }
@@ -1325,6 +1353,45 @@ fn cleanup_dialog<S: Shell>(s: &S) -> Option<El> {
         (title.to_owned(), lines)
     };
     Some(dialog("google-cleanup", title, lines, cancel, buttons))
+}
+
+fn protected_numbers<S: Shell>(s: &S, width: f32) -> Option<El> {
+    use crate::numbers_lock::{cancel, submit};
+    let prompt = s.library().protected.front()?;
+    let accent = S::theme().accent;
+    let mut body = vec![
+        text(prompt.title.clone()).font(font(13.0, 500.0)).w_full().truncate().help(prompt.title.clone()),
+        text(tr!("A separate copy will stay in the library without the Numbers password. Changes won’t go back to the original."))
+            .font(font(13.0, 400.0)).w_full().wrap_anywhere(),
+    ];
+    let mut buttons = vec![dialog_button("numbers-cancel", "Cancel", Color::srgb(0xEDEDF0), ink(), |s: &mut S, tx| {
+        cancel(s);
+        tx.blur();
+    })];
+    if prompt.busy() {
+        body.push(text(tr!("Opening spreadsheet…")).font(font(13.0, 400.0)).color(muted()));
+    } else {
+        let field = text_input(&prompt.input, font(14.0, 400.0))
+            .key("numbers-password").secure().single_line().grow(1.0).min_w(0.0)
+            .label(tr!("Password")).placeholder(tr!("Password"), muted())
+            .caret(accent, accent.alpha(0.25))
+            .on_edit(|s: &mut S| &mut s.library_mut().protected.front_mut().unwrap().input)
+            .on_input_key(|s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                match ev.key {
+                    rune::Key::Enter => submit(s, tx),
+                    rune::Key::Escape => { cancel(s); tx.blur(); }
+                    _ => return false,
+                }
+                true
+            });
+        body.push(row().w_full().h(34.0).px(9.0).items_center().radius(7.0).fill(white()).border(1.0, hairline()).child(field));
+        if let Some(error) = &prompt.error {
+            body.push(text(error.clone()).key("numbers-error").font(font(13.0, 400.0)).color(red()).w_full().wrap_anywhere());
+        }
+        buttons.push(dialog_button("numbers-open-copy", "Open Copy", accent, white(), submit::<S>));
+    }
+    Some(modal("numbers-unlock", (width - 28.0).clamp(260.0, 384.0),
+        tr!("Password for Numbers spreadsheet").into(), cancel::<S>, body, buttons))
 }
 
 fn notice_dialog<S: Shell>(s: &S) -> Option<El> {
