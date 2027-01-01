@@ -79,6 +79,7 @@ fn restore_colors(page: &mut Page, file: &Page) {
         let from = file.style(p);
         if style.fill == before.fill {
             style.fill = from.fill;
+            style.fill_alpha = from.fill_alpha;
         }
         if style.color == before.color {
             style.color = from.color;
@@ -153,6 +154,7 @@ pub(super) fn learned(now: &Book, was: &[Page]) -> Option<Book> {
         if now.grade < 4 || page.numbers_background.is_none() && file.numbers_background.is_some() {
             restore_colors(page, file);
             page.numbers_background = file.numbers_background;
+            page.paper.clone_from(&file.paper);
         }
         if now.grade >= 3 {
             continue;

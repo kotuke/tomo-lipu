@@ -70,6 +70,8 @@ pub struct Style {
     /// Цвет текста и заливка в виде `0xRRGGBB`.
     pub color: Option<u32>,
     pub fill: Option<u32>,
+    /// Для полупрозрачной заливки над переменным фоном Numbers.
+    pub fill_alpha: Option<u8>,
     pub align: Option<HAlign>,
     pub valign: Option<VAlign>,
     /// Переносить текст на новые строки.
@@ -152,7 +154,10 @@ impl Patch {
         st.bold = self.bold.unwrap_or(st.bold);
         st.italic = self.italic.unwrap_or(st.italic);
         st.color = self.color.unwrap_or(st.color);
-        st.fill = self.fill.unwrap_or(st.fill);
+        if let Some(fill) = self.fill {
+            st.fill = fill;
+            st.fill_alpha = None;
+        }
         st.align = self.align.unwrap_or(st.align);
         st.valign = self.valign.unwrap_or(st.valign);
         st.wrap = self.wrap.unwrap_or(st.wrap);
@@ -301,6 +306,7 @@ pub struct Page {
     pub numbers: Option<NumbersTable>,
     /// Фон под прозрачными ячейками. У прежних копий Numbers этих данных нет.
     pub(crate) numbers_background: Option<u32>,
+    pub(crate) paper: Option<Rc<crate::paper::Paper>>,
     pub widths: [f32; COLS],
     pub layout: Layout,
     /// Диаграммы поверх ячеек, нижняя первой.
@@ -363,6 +369,7 @@ impl Page {
             name: name.into(),
             numbers: None,
             numbers_background: None,
+            paper: None,
             widths: [WIDTH; COLS],
             charts: Vec::new(),
             old_colors: HashMap::new(),
@@ -597,6 +604,14 @@ impl Sheet {
     pub(crate) fn set_numbers_table(&mut self, at: usize, table: NumbersTable, background: u32) {
         self.pages[at].numbers = Some(table);
         self.pages[at].numbers_background = Some(background);
+    }
+
+    pub(crate) fn set_paper(&mut self, at: usize, paper: Rc<crate::paper::Paper>) {
+        self.pages[at].paper = Some(paper);
+    }
+
+    pub(crate) fn paper(&self) -> Option<&crate::paper::Paper> {
+        self.page().paper.as_deref()
     }
 
     pub(crate) fn numbers_background(&self) -> Option<u32> {
@@ -1063,7 +1078,10 @@ impl Sheet {
     pub fn restyle(&mut self, r: Range, f: impl Fn(&mut Style)) {
         self.checkpoint();
         for p in r.cells() {
-            f(&mut self.cell_mut(p).style);
+            let st = &mut self.cell_mut(p).style;
+            let fill = st.fill;
+            f(st);
+            if st.fill != fill { st.fill_alpha = None; }
         }
     }
 

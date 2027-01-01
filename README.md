@@ -43,9 +43,15 @@ sidebar is hidden. Search covers the whole workbook. Saving keeps one file and
 uses the original sheet and table identifiers. Older local copies without these
 identifiers keep their previous tabs. Open the original again for the grouped view.
 
-Tables show the solid background color of their Numbers sheet. Transparent
-cells let the sheet show through, while cells with their own fill keep it.
-Gradients and background images are not displayed.
+Tables show the background of their Numbers sheet behind transparent cells.
+Solid colors, linear and radial gradients, and embedded raster images are
+supported. The background spans the visible grid, including frozen cells.
+Pictures can use their original size, stretch, tile, cover, or fit. Gradients
+with more than 16 stops are approximated. Images over 16 MiB (64 MiB total),
+missing assets and unsupported formats fall back to white. Only the first
+frame is shown. Editing a cell keeps the original background in the file.
+To see backgrounds missing from an old imported copy, save your changes
+and reopen the original.
 
 For password-protected Numbers files, enter the password and choose **Unlock**.
 Edits go back to the original with the same password. The unlocked workbook

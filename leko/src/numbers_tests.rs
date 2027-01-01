@@ -128,6 +128,65 @@ fn old_local_colors_do_not_overwrite_numbers_fills() {
 }
 
 #[test]
+fn gradient_is_shared_and_preserves_alpha_across_local_and_file_saves() {
+    let mut doc = Opened::new(&dark_file()).unwrap().doc;
+    let sheet = doc.archive(doc.sheets()[1].identifier).unwrap();
+    let id = reference_at(&sheet, &[iwork::table::sheet_field::STYLE, 1]).unwrap();
+    let mut style = doc.archive(id).unwrap();
+    let mut gradient = Message::default();
+    gradient.set(1, Pb::Varint(0));
+    for v in [0.0f32, 0.5, 1.0] {
+        let mut rgb = Message::default();
+        rgb.set(1, Pb::Varint(1));
+        iwork::style::set_channels(&mut rgb, v, 0.25, 1.0 - v, 1.0);
+        let mut stop = Message::default();
+        stop.set(1, Pb::Bytes(rgb.encode()));
+        stop.set(2, Pb::Fixed32(v.to_le_bytes()));
+        gradient.append_in_order(2, Pb::Bytes(stop.encode()));
+    }
+    let mut fill = Message::default();
+    fill.set(2, Pb::Bytes(gradient.encode()));
+    set_path(&mut style, &[3, 1], Some(Pb::Bytes(fill.encode()))).unwrap();
+    doc.set_archive_for(id, &style).unwrap();
+    let bytes = saved(&mut doc).unwrap();
+    let b = open(&bytes);
+    let local = shelf::Body::save(&b);
+    assert_eq!(local.get("numbersPapers").unwrap().as_object().unwrap().len(), 1);
+    let mut restored = <Book as shelf::Body>::load(&local).unwrap();
+    restored.sheet.on(2, |s| s.set(at("B3"), "321"));
+    let out = shelf::Body::update(&restored, bytes.clone(), "").unwrap();
+    let back = open(&out);
+    assert_eq!(back.sheet.pages()[2].input(at("B3")), "321");
+    for book in [&b, &restored, &back] {
+        let p = book.sheet.pages();
+        assert!(p[0].paper.is_none());
+        assert!(Rc::ptr_eq(p[1].paper.as_ref().unwrap(), p[2].paper.as_ref().unwrap()));
+        assert_eq!(p[2].style(at("B2")).fill, Some(WHITE));
+        let st = p[2].style(at("B3"));
+        assert_eq!((st.fill, st.fill_alpha), (Some(0x204060), Some(128)));
+    }
+    assert_eq!(Opened::new(&out).unwrap().doc.archive(id).unwrap().encode(), style.encode());
+
+    // Старая копия видела только белый лист с уже смешанными цветами.
+    let mut legacy = open(&bytes);
+    legacy.sheet.on(2, |s| {
+        s.restyle(Range::new(at("B2"), at("B2")), |st| st.fill = None);
+        s.restyle(Range::new(at("B3"), at("B3")), |st| st.fill = Some(0x90A0B0));
+        s.set(at("B3"), "42");
+    });
+    let mut data = shelf::Body::save(&legacy);
+    let rune::rune_json::Value::Object(fields) = &mut data else { panic!() };
+    fields.retain(|(k, _)| k != "numbersPapers");
+    let old = <Book as shelf::Body>::load(&data).unwrap();
+    assert!(shelf::Body::is_outdated(&old));
+    let back = open(&shelf::Body::update(&old, bytes, "").unwrap());
+    let p = &back.sheet.pages()[2];
+    assert_eq!(p.input(at("B3")), "42");
+    assert_eq!(p.style(at("B3")).fill_alpha, Some(128));
+    assert_eq!(p.style(at("B2")).fill, Some(WHITE));
+}
+
+#[test]
 fn every_table_becomes_a_sheet() {
     let b = open(&file());
     let names: Vec<&str> = b.sheet.pages().iter().map(|p| p.name.as_str()).collect();
