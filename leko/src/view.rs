@@ -21,7 +21,6 @@ shelf::palette! {
     head_on = tone(0xE4F1E7, 0xE7E7EA);
     head = Color::srgb(0xFBFBFC);
     accent = tone(0x3F9B56, GRAPHITE);
-    tint = accent().alpha(0.1);
 }
 
 /// Цвета меню «текст» и «заливка»; `None` возвращает оформление по умолчанию.
@@ -320,13 +319,41 @@ fn row_number<H: Host>(s: &H, r: usize, g: &Geo) -> El {
         .child(grip)
 }
 
+/// У листа Numbers своя подложка. Заголовки и поле ввода остаются
+/// частью интерфейса, а в сетке на тёмном фоне нужны светлые линии и рамка.
+#[derive(Clone, Copy)]
+struct GridColors {
+    paper: Color,
+    line: Color,
+    selection: Color,
+    dark: bool,
+}
+
+fn dark(rgb: u32) -> bool {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) < 128_000
+}
+
+impl GridColors {
+    fn new(bg: Option<u32>) -> Self {
+        let dark = bg.is_some_and(dark);
+        let paper = bg.map_or(white(), Color::srgb);
+        let line = match bg {
+            Some(c) if c != 0xFFFFFF => if dark { white().alpha(0.20) } else { ink().alpha(0.14) },
+            _ => grid_line(),
+        };
+        Self { paper, line, selection: if dark { white() } else { accent() }, dark }
+    }
+}
+
 fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
     let places = places(s);
     let s = s.sight();
     let sel = s.selection();
     let above = r == sel.hi.row || s.editing.is_some_and(|e| e.pos.row == r);
     let (_, frozen) = s.pinned(g);
-    let mut line = row().w_full().h(g.row_h(r)).paint_order(i16::from(above));
+    let colors = GridColors::new(s.sheet().numbers_background());
+    let mut line = row().w_full().h(g.row_h(r)).fill(colors.paper).paint_order(i16::from(above));
     let segment = |mut part: El, cols: std::ops::Range<usize>, fixed: bool| {
         let mut c = cols.start;
         while c < cols.end {
@@ -335,7 +362,7 @@ fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
             c = m.hi.col + 1;
             let (w, h) = g.size(m);
             let x = g.col_x(m.lo.col);
-            let body = cell(s, &places, m, sel, w, h);
+            let body = cell(s, &places, m, sel, w, h, colors);
             // Каждая строка рисует свой срез объединения: верх мог уйти за край окна.
             let tile = if m.lo.row == m.hi.row {
                 body
@@ -351,12 +378,12 @@ fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
                 None
             }
         };
-        part = part.children(frame(sel, accent(), 2.0));
+        part = part.children(frame(sel, colors.selection, 2.0));
         if let Some(f) = s.filling {
-            part = part.children(frame(f, accent().alpha(0.6), 1.0));
+            part = part.children(frame(f, colors.selection.alpha(0.6), 1.0));
         }
         if let Some(p) = s.pointed.as_ref().filter(|p| p.page == s.sheet().here_id()) {
-            part = part.children(frame(p.range, accent().alpha(0.6), 1.5));
+            part = part.children(frame(p.range, colors.selection.alpha(0.6), 1.5));
         }
         if (sel.hi.col < frozen) == fixed && r == sel.hi.row && s.editing.is_none() && sel.hi != Pos::new(ROWS - 1, COLS - 1) {
             part = part.child(fill_handle::<H>(g, sel));
@@ -370,7 +397,7 @@ fn grid_row<H: Host>(s: &H, r: usize, g: &Geo) -> El {
     };
     line = segment(line, s.window.start.max(frozen)..s.window.end, false);
     if frozen != 0 {
-        let fixed = row().sticky_left(GUTTER).size(g.col_x(frozen), g.row_h(r)).fill(white()).clip_x();
+        let fixed = row().sticky_left(GUTTER).size(g.col_x(frozen), g.row_h(r)).fill(colors.paper).clip_x();
         line = line.child(segment(fixed, 0..frozen, true).child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(1.5).fill(muted())));
     }
     line
@@ -418,11 +445,11 @@ fn borders(mut e: El, lines: sheet::Borders, w: f32, h: f32) -> El {
     e
 }
 
-fn cell(s: Sight, places: &[(PageId, Pos)], m: Range, sel: Range, w: f32, h: f32) -> El {
+fn cell(s: Sight, places: &[(PageId, Pos)], m: Range, sel: Range, w: f32, h: f32, colors: GridColors) -> El {
     let p = m.lo;
     let sheet = s.sheet();
     let st = sheet.style(p);
-    let mut e = row().size(w, h).px(8.0).border_sides([0.0, 1.0, 1.0, 0.0], grid_line());
+    let mut e = row().size(w, h).px(8.0).border_sides([0.0, 1.0, 1.0, 0.0], colors.line);
     if let Some(fill) = st.fill {
         e = e.fill(Color::srgb(fill));
     }
@@ -441,9 +468,9 @@ fn cell(s: Sight, places: &[(PageId, Pos)], m: Range, sel: Range, w: f32, h: f32
         e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(color));
     }
     if sel.contains(p) && sel != m {
-        let mut shade = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(tint());
+        let mut shade = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(colors.selection.alpha(0.1));
         if p == s.anchor {
-            shade = shade.border(1.0, accent());
+            shade = shade.border(1.0, colors.selection);
         }
         e = e.child(shade);
     }
@@ -455,7 +482,15 @@ fn cell(s: Sight, places: &[(PageId, Pos)], m: Range, sel: Range, w: f32, h: f32
     if shown.is_empty() {
         return e;
     }
-    let color = if sheet.is_alert(p) { red() } else { st.color.map_or(ink(), Color::srgb) };
+    let color = if sheet.is_alert(p) {
+        red()
+    } else if let Some(rgb) = st.color {
+        Color::srgb(rgb)
+    } else if colors.dark && st.fill.is_none_or(dark) {
+        white()
+    } else {
+        ink()
+    };
     let align = match sheet.align(p) {
         HAlign::Left => Align::Start,
         HAlign::Center => Align::Center,

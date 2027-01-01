@@ -299,11 +299,13 @@ pub struct Page {
     pub id: PageId,
     pub name: String,
     pub numbers: Option<NumbersTable>,
+    /// Фон под прозрачными ячейками. У прежних копий Numbers этих данных нет.
+    pub(crate) numbers_background: Option<u32>,
     pub widths: [f32; COLS],
     pub layout: Layout,
     /// Диаграммы поверх ячеек, нижняя первой.
     pub charts: Vec<Chart>,
-    /// Только при чтении XLSX: как те же цвета выглядели в прежней версии. В документ не записываются.
+    /// Только при чтении исходника: как те же цвета выглядели в прежней версии. В документ не записываются.
     pub(crate) old_colors: HashMap<Pos, Rc<Style>>,
     cells: Cells,
     values: HashMap<Pos, Value>,
@@ -360,6 +362,7 @@ impl Page {
             id,
             name: name.into(),
             numbers: None,
+            numbers_background: None,
             widths: [WIDTH; COLS],
             charts: Vec::new(),
             old_colors: HashMap::new(),
@@ -591,8 +594,13 @@ impl Sheet {
         &self.pages
     }
 
-    pub(crate) fn set_numbers_table(&mut self, at: usize, table: NumbersTable) {
+    pub(crate) fn set_numbers_table(&mut self, at: usize, table: NumbersTable, background: u32) {
         self.pages[at].numbers = Some(table);
+        self.pages[at].numbers_background = Some(background);
+    }
+
+    pub(crate) fn numbers_background(&self) -> Option<u32> {
+        self.page().numbers_background
     }
 
     /// Место открытого листа.

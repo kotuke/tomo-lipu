@@ -43,6 +43,7 @@ struct Opened {
     tables: Vec<TableInfo>,
     names: Vec<String>,
     sources: Vec<NumbersTable>,
+    backgrounds: Vec<u32>,
     ids: Vec<PageId>,
     by_uid: HashMap<Uuid, usize>,
 }
@@ -83,16 +84,19 @@ impl Opened {
         let mut tables = Vec::new();
         let mut names = Vec::new();
         let mut sources = Vec::new();
+        let mut backgrounds = Vec::new();
         let mut by_uid = HashMap::new();
         for s in doc.sheets() {
             let on: Vec<_> = s.drawables.iter().filter_map(|id| found.remove(id)).collect();
             let sole = on.len() == 1;
+            let background = sheet_background(&doc, s.identifier).unwrap_or(WHITE);
             for t in on {
                 names.push(if sole { s.name.clone() } else { format!("{} – {}", s.name, t.name) });
                 sources.push(NumbersTable {
                     sheet_id: s.identifier, sheet_name: s.name.clone(),
                     table_id: t.identifier.get(), table_name: t.name.clone(),
                 });
+                backgrounds.push(background);
                 by_uid.entry(t.base_uid).or_insert(tables.len());
                 tables.push(t);
             }
@@ -102,26 +106,36 @@ impl Opened {
         }
         let names = unique(names.iter().map(String::as_str));
         let ids = page_ids(sources.iter().map(|t| t.table_id));
-        Ok(Self { doc, tables, names, sources, ids, by_uid })
+        Ok(Self { doc, tables, names, sources, backgrounds, ids, by_uid })
     }
 
     fn read(&self, lost: &mut Losses) -> Sheet {
         let looks = Looks { doc: &self.doc, fills: self.doc.cell_styles().into_iter().map(|s| (s.identifier, s.fill)).collect() };
-        let pages = self.tables.iter().enumerate().map(|(i, t)| self.page(i, t, &looks, lost)).collect();
+        let mut old = Vec::with_capacity(self.tables.len());
+        let pages = self.tables.iter().enumerate().map(|(i, t)| {
+            let mut colors = HashMap::new();
+            let page = self.page(i, t, &looks, lost, &mut colors);
+            old.push(colors);
+            page
+        }).collect();
         let layouts = self.tables.iter().map(layout).collect();
         let mut sheet = settle_with_layout(pages, layouts, &Context { strings: Vec::new(), styles: Styles::default(), since_1904: false, stale: false }, lost);
+        for (i, colors) in old.into_iter().enumerate() {
+            sheet.set_numbers_table(i, self.sources[i].clone(), self.backgrounds[i]);
+            sheet.remember_colors(i, colors);
+        }
         crate::charts::other::numbers(&self.doc, &self.tables, &mut sheet);
         sheet
     }
 
-    fn page(&self, at: usize, t: &TableInfo, looks: &Looks, lost: &mut Losses) -> Raw {
+    fn page(&self, at: usize, t: &TableInfo, looks: &Looks, lost: &mut Losses, old: &mut HashMap<Pos, Rc<Style>>) -> Raw {
         let mut cells = BTreeMap::new();
         // Номера стилей принадлежат таблице. Не разбираем цепочку наследования
         // многократно для одинаковых ячеек и не смешиваем стили разных таблиц.
         let mut styles = HashMap::new();
         let mut style_for = |row, col, record: Option<&CellRecord>| {
             let key = (area(t, row, col), record.and_then(|c| c.cell_style_id), record.and_then(|c| c.text_style_id));
-            *styles.entry(key).or_insert_with(|| looks.of(t, row, col, record))
+            styles.entry(key).or_insert_with(|| looks.of(t, row, col, record, self.backgrounds[at])).clone()
         };
         let mut outside = 0;
         for c in t.cells() {
@@ -146,8 +160,11 @@ impl Opened {
                 CellValue::Error => Saved::Err("#ERROR!".into()),
                 CellValue::Unknown(_) => Saved::Text("?".into()),
             };
-            let style = Style { format: kind.format(), ..style_for(c.row, c.column, Some(&c.record)) };
-            cells.insert(Pos::new(c.row, c.column), Cell { style, kind, formula, saved });
+            let p = Pos::new(c.row, c.column);
+            let (mut style, before) = style_for(c.row, c.column, Some(&c.record));
+            if let Some(before) = before { old.insert(p, before); }
+            style.format = kind.format();
+            cells.insert(p, Cell { style, kind, formula, saved });
         }
         // Пустые ячейки закрашены вместе со своей частью таблицы, а записи о них в файле нет.
         // В пределах строки стиль области меняется только на границе шапки.
@@ -156,11 +173,14 @@ impl Opened {
         for r in 0..t.rows.min(ROWS) {
             for cols in [0..header, header..end] {
                 if cols.is_empty() { continue; }
-                let style = style_for(r, cols.start, None);
-                if style == Style::default() { continue; }
+                let (style, before) = style_for(r, cols.start, None);
+                if style == Style::default() && before.is_none() { continue; }
                 for c in cols {
-                    let blank = || Cell { style, kind: Kind::default(), formula: None, saved: Saved::Nothing };
-                    cells.entry(Pos::new(r, c)).or_insert_with(blank);
+                    let p = Pos::new(r, c);
+                    cells.entry(p).or_insert_with(|| {
+                        if let Some(before) = &before { old.insert(p, before.clone()); }
+                        Cell { style, kind: Kind::default(), formula: None, saved: Saved::Nothing }
+                    });
                 }
             }
         }
@@ -345,7 +365,7 @@ struct Looks<'a> {
 }
 
 impl Looks<'_> {
-    fn of(&self, t: &TableInfo, row: usize, col: usize, record: Option<&CellRecord>) -> Style {
+    fn of(&self, t: &TableInfo, row: usize, col: usize, record: Option<&CellRecord>, background: u32) -> (Style, Option<Rc<Style>>) {
         let own = |id: Option<u32>| id.and_then(|id| t.side_tables().styles.entries.get(&id)?.reference);
         let area = |offset| area_style(self.doc, t, row, col, offset);
         let cell = own(record.and_then(|r| r.cell_style_id)).or_else(|| area(0));
@@ -366,7 +386,9 @@ impl Looks<'_> {
             Some(2) => Some(VAlign::Bottom),
             _ => None,
         };
-        let mut st = Style { fill: self.fill(cell), wrap: wrap == Some(1), valign, ..Style::default() };
+        let paint = self.fill(cell);
+        let fill = paint.and_then(|c| cell_fill(c, background));
+        let mut st = Style { fill, wrap: wrap == Some(1), valign, ..Style::default() };
         let chain: Vec<Message> = self.chain(text).filter_map(|id| self.doc.archive(id).ok()).collect();
         let find = |path: &[u32]| chain.iter().find_map(|m| get_path(m, path));
         let on = |path: &[u32]| matches!(find(path), Some(Pb::Varint(1)));
@@ -385,7 +407,10 @@ impl Looks<'_> {
             Some(Pb::Bytes(raw)) => decode_nested(&raw).and_then(|m| channels(&m)).filter(|c| *c != BLACK),
             _ => None,
         };
-        st
+        // В старой копии белая заливка исчезала, а полупрозрачная лежала на белом.
+        // При первой записи не принимаем эту разницу за правку пользователя.
+        let old = paint.and_then(|c| cell_fill(c, WHITE));
+        (st, (old != fill).then(|| Rc::new(Style { fill: old, ..st })))
     }
 
     /// Стиль и все, от кого он наследует.
@@ -394,26 +419,42 @@ impl Looks<'_> {
         std::iter::successors(first, parent).take(16)
     }
 
-    fn fill(&self, style: Option<u64>) -> Option<u32> {
+    fn fill(&self, style: Option<u64>) -> Option<Color> {
         let fill = self.chain(style).find_map(|id| self.fills.get(&id)?.as_ref())?;
         match fill {
-            Fill::Color(c) => Some(rgb(c.red, c.green, c.blue, c.alpha)).filter(|c| *c != 0xFFFFFF),
+            Fill::Color(c) => Some(*c),
             _ => None,
         }
     }
 }
 
-/// Полупрозрачный цвет смешивается с белым листом.
-fn rgb(r: f32, g: f32, b: f32, a: f32) -> u32 {
-    [r, g, b].iter().fold(0, |n, c| n << 8 | (((c * a + 1.0 - a) * 255.0).round().clamp(0.0, 255.0) as u32))
+const WHITE: u32 = 0xFFFFFF;
+
+fn sheet_background(doc: &Document, id: u64) -> Option<u32> {
+    let sheet = doc.archive(id).ok()?;
+    let style = reference_at(&sheet, &[iwork::table::sheet_field::STYLE, 1])?;
+    // TN.SheetStyleArchive → свойства листа → заливка → сплошной цвет.
+    let Pb::Bytes(raw) = get_path(&doc.archive(style).ok()?, &[3, 1, 1])? else { return None };
+    let c = Color::decode(&decode_nested(&raw)?)?;
+    Some(over(c, WHITE))
+}
+
+fn over(c: Color, background: u32) -> u32 {
+    let alpha = c.alpha.clamp(0.0, 1.0);
+    let channel = |v: f32, shift: u32| {
+        let base = ((background >> shift) & 255) as f32;
+        (base + (v.clamp(0.0, 1.0) * 255.0 - base) * alpha).round() as u32
+    };
+    channel(c.red, 16) << 16 | channel(c.green, 8) << 8 | channel(c.blue, 0)
+}
+
+fn cell_fill(c: Color, background: u32) -> Option<u32> {
+    let fill = over(c, background);
+    (c.alpha > 0.0 && (background != WHITE || fill != WHITE)).then_some(fill)
 }
 
 fn channels(m: &Message) -> Option<u32> {
-    let f = |n: u32| match m.get(n) {
-        Some(Pb::Fixed32(b)) => Some(f32::from_le_bytes(*b)),
-        _ => None,
-    };
-    Some(rgb(f(3)?, f(4)?, f(5)?, f(6).unwrap_or(1.0)))
+    Some(over(Color::decode(m)?, WHITE))
 }
 
 /// Файл Numbers узнаём по главной части: расширение у него могли и сменить.
@@ -425,10 +466,7 @@ pub fn is(bytes: &[u8]) -> bool {
 pub fn read(bytes: Vec<u8>) -> Result<Vec<Imported<Book>>, String> {
     let file = Opened::new(&bytes)?;
     let mut notes = Losses::default();
-    let mut sheet = file.read(&mut notes);
-    for (at, source) in file.sources.into_iter().enumerate() {
-        sheet.set_numbers_table(at, source);
-    }
+    let sheet = file.read(&mut notes);
     Ok(vec![Imported { name: None, place: String::new(), body: Book { loose: true, ..Book::new(sheet) }, notes }])
 }
 
@@ -870,7 +908,7 @@ impl Editor<'_> {
     /// стиля на весь прямоугольник, если у ячеек одна и та же основа.
     fn flows(&mut self, info: &TableInfo, mut pending: BTreeSet<Pos>) -> Result<(), String> {
         let used: BTreeSet<_> = self.doc.cell_styles().into_iter().filter_map(|s| match s.fill {
-            Some(Fill::Color(c)) => Some(rgb(c.red, c.green, c.blue, c.alpha)),
+            Some(Fill::Color(c)) => Some(over(c, WHITE)),
             _ => None,
         }).collect();
         let marker = (0..=0xFFFFFF).find(|n| !used.contains(n)).ok_or_else(unsafe_edit)?;
@@ -953,8 +991,12 @@ impl Editor<'_> {
         }
         let mut t = self.doc.table_mut(self.table).map_err(&refused)?;
         if from.fill != to.fill {
-            // Белый, а не «без заливки»: иначе у ячейки в шапке вернулся бы серый цвет.
-            t.fill(at, color(to.fill.unwrap_or(0xFFFFFF))).map_err(&refused)?;
+            // На цветном листе снятие заливки должно снова показать фон листа.
+            let fill = match to.fill {
+                None if self.was.numbers_background.is_some_and(|bg| bg != WHITE) => Fill::None,
+                other => Fill::Color(color(other.unwrap_or(WHITE))),
+            };
+            t.fill(at, fill).map_err(&refused)?;
         }
         let mut text = TextLook::new();
         text.bold = (from.bold != to.bold).then_some(to.bold);

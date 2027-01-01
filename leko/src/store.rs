@@ -64,6 +64,7 @@ impl Body for Book {
             let mut page =
                 vec![("id", i64::from(p.id).into()), ("name", p.name.as_str().into()), ("widths", widths.into()), ("cells", cells.into())];
             page.extend(p.numbers.as_ref().map(|t| ("numbers", t.save())));
+            page.extend(p.numbers_background.map(|rgb| ("numbersBackground", format!("{rgb:06x}").into())));
             page.extend(save_layout(&p.layout).map(|v| ("look", v)));
             if !p.charts.is_empty() {
                 page.push(("charts", p.charts.iter().map(crate::charts::Chart::save).collect::<Vec<_>>().into()));
@@ -124,6 +125,11 @@ impl Body for Book {
             let mut page = Page::new(id, name);
             if let Some(source) = v.get("numbers") {
                 page.numbers = Some(NumbersTable::load(source)?);
+                if let Some(rgb) = v.get("numbersBackground") {
+                    let hex = rgb.as_str()?;
+                    if hex.len() != 6 { return None; }
+                    page.numbers_background = Some(u32::from_str_radix(hex, 16).ok()?);
+                }
             }
             page.fill(cells);
             if let Some(v) = v.get("charts") {
@@ -186,6 +192,7 @@ impl Body for Book {
 
     fn is_outdated(&self) -> bool {
         self.rows < ROWS || self.grade < GRADE || !self.charted || !self.currencies || !self.whole
+            || self.sheet.pages().iter().any(|p| p.numbers.is_some() && p.numbers_background.is_none())
     }
 
     fn preview(&self) -> String {

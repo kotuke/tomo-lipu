@@ -43,6 +43,10 @@ sidebar is hidden. Search covers the whole workbook. Saving keeps one file and
 uses the original sheet and table identifiers. Older local copies without these
 identifiers keep their previous tabs. Open the original again for the grouped view.
 
+Tables show the solid background color of their Numbers sheet. Transparent
+cells let the sheet show through, while cells with their own fill keep it.
+Gradients and background images are not displayed.
+
 For password-protected Numbers files, enter the password and choose **Unlock**.
 Edits go back to the original with the same password. The unlocked workbook
 and its password stay in memory. Reopen the file after restarting and enter
