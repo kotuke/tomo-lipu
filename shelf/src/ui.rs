@@ -392,7 +392,12 @@ fn sidebar<S: Shell>(s: &S, now: i64, outline: Option<Outline>) -> El {
         None => match lib.status() {
             Some(st) => {
                 let place = lib.doc().file.as_ref().map(|l| l.spot()).or_else(|| lib.doc().upload.as_ref().map(|_| Spot::Server));
-                cloud_status::<S>(st, place.map_or(Mark::Drive, |spot| Mark::Symbol(cloud_mark(lib, spot))), foot)
+                let mark = match place {
+                    Some(spot) => Mark::Symbol(cloud_mark(lib, spot)),
+                    None if lib.doc().password_protected() && !lib.google.as_ref().is_some_and(|g| g.is_signing()) => Mark::Symbol(&ic::DEVICE_LAPTOP),
+                    None => Mark::Drive,
+                };
+                cloud_status::<S>(st, mark, foot)
             },
             None => foot
                 .child(icon(&ic::DEVICE_LAPTOP, 14.0).color(muted()))
