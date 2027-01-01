@@ -136,6 +136,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Sign out of Google to return to choosing individual files.", "Чтобы вернуться к выбору отдельных файлов, выйдите из аккаунта Google."),
     ("Allow all three permissions to connect the catalog, or choose individual files instead.", "Чтобы подключить каталог, дайте все три разрешения. Или выберите отдельные файлы."),
     ("Rename this file in Google Drive.", "Переименуйте этот файл на Google Диске."),
+    ("Couldn’t remove the temporary export {}. {}", "Не удалось удалить временный файл экспорта {}. {}"),
     ("Google Drive: read only", "Google Диск: только чтение"),
     ("Editing a local copy", "Вы редактируете локальную копию"),
     ("You can only view this file in Google. Your changes stay on this computer.", "В Google этот файл доступен только для чтения. Ваши изменения останутся на этом компьютере."),

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -457,18 +457,36 @@ pub fn build(parts: &[Part], rels: &str) -> Result<Vec<u8>, String> {
     Ok(zip.finish().map_err(|e| e.to_string())?.into_inner())
 }
 
-/// Записывает файл туда, куда указал пользователь. Сначала целиком во временную папку, чтобы
-/// нехватка места не испортила прежний файл; напрямую только если переименовать нельзя,
-/// например на другой диск.
-pub fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = std::env::temp_dir().join(format!("export-{}-{name}", std::process::id()));
-    let moved = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, path));
-    if moved.is_ok() {
-        return Ok(());
+/// Готовим экспорт рядом с целью, чтобы заменить файл целиком даже на другом диске.
+/// Если папка не разрешает создание или замену, прежний файл остаётся нетронутым.
+pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_export(path, |out| out.write_all(bytes))
+}
+
+fn write_export(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
+    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut nonce = [0_u8; 12];
+    rune_rand::fill_os_random(&mut nonce).map_err(|_| io::ErrorKind::Other)?;
+    let temp = folder.join(format!(".tomo-lipu-{}.tmp", rune_base64::URL_SAFE_NO_PAD.encode(nonce)));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+    let mut out = options.write(true).create_new(true).open(&temp)?;
+    let saved = write(&mut out).and_then(|()| out.sync_all());
+    // Windows не разрешает переименовать или удалить открытый без общего доступа файл.
+    drop(out);
+    if let Err(failed) = saved.and_then(|()| fs::rename(&temp, path)) {
+        if let Err(cleanup) = fs::remove_file(&temp)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            let detail = tr!("Couldn’t remove the temporary export {}. {}", temp.display(), cleanup);
+            return Err(io::Error::new(cleanup.kind(), format!("{failed}. {detail}")));
+        }
+        return Err(failed);
     }
-    let _ = fs::remove_file(&temp);
-    fs::write(path, bytes)
+    Ok(())
 }
 
 /// Что не перенеслось при импорте: одинаковые замечания складываются в одно со счётом.
@@ -544,6 +562,43 @@ pub fn by_id(rels: Vec<Rel>) -> RelMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_replaces_the_destination_only_after_a_complete_write() {
+        let dir = crate::library::tests::Temp::new("export-replace");
+        fs::create_dir(&dir.0).unwrap();
+        let target = dir.0.join("Budget.xlsx");
+        write_file(&target, b"old").unwrap();
+        let failed = write_export(&target, |out| {
+            out.write_all(b"partial")?;
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+            Err(io::ErrorKind::WriteZero.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+
+        write_file(&target, b"complete").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn export_cleans_up_when_the_destination_cannot_be_replaced() {
+        let dir = crate::library::tests::Temp::new("export-refused");
+        let target = dir.0.join("Plan.docx");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), b"old").unwrap();
+        assert!(write_file(&target, b"new").is_err());
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
 
     #[test]
     fn the_same_losses_of_many_sheets_are_told_once() {
