@@ -746,7 +746,9 @@ pub trait Shell: Sized + 'static {
                 lib.decide_copy(&export.doc, true);
             }
         }
-        changed |= self.library_mut().updates.as_mut().is_some_and(|u| u.tick(t, tx));
+        let lib = self.library_mut();
+        let account = if lib.updates.as_ref().is_some_and(|u| u.is_due(t)) { lib.account() } else { None };
+        changed |= lib.updates.as_mut().is_some_and(|u| u.tick(t, account, tx));
         let arrived = std::mem::take(&mut self.library_mut().arrived);
         for (file, found) in arrived {
             changed = true;
@@ -917,9 +919,10 @@ pub trait Shell: Sized + 'static {
     fn enter_language(&mut self) {}
 
     fn check_updates(&mut self, tx: &mut Tx) {
+        let account = self.library().account();
         if let Some(u) = &mut self.library_mut().updates {
             u.shown = true;
-            u.check();
+            u.check(account);
         }
         tx.request_poll();
     }

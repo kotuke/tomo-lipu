@@ -51,7 +51,7 @@ fn an_unsigned_update_is_refused() {
     let u = updates(&dir, serve(fs::read(zip).unwrap()));
     let s = u.source.unwrap();
     let version = Version([0, 1, 5]);
-    let why = s.download(&agent(&s.site), &Release { version, url: s.site.clone(), proof: None }).unwrap_err();
+    let why = s.download(&agent(&s.site), &Release { version, url: s.site.clone(), proof: None }, None).unwrap_err();
     assert!(why.contains("isn’t signed"), "{why}");
 }
 
@@ -59,7 +59,7 @@ fn an_unsigned_update_is_refused() {
 fn a_copy_built_here_does_not_ask_the_network() {
     let dir = Temp::new("update-local");
     let u = updates(&dir, "http://127.0.0.1:1".into());
-    assert_eq!(u.source.unwrap().fetch(&|_| panic!("ничего не скачивается")), Err(State::Local));
+    assert_eq!(u.source.unwrap().fetch(None, &|_| panic!("ничего не скачивается")), Err(State::Local));
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn turned_off_updates_stay_off_after_a_restart() {
     u.set_automatic(false).unwrap();
     let mut u = updates(&dir, String::new());
     assert!(!u.automatic);
-    assert!(!u.step(1e9));
+    assert!(!u.step(1e9, None));
     assert_eq!(u.state, State::Idle);
     u.set_automatic(true).unwrap();
     assert!(updates(&dir, String::new()).automatic);
@@ -104,10 +104,10 @@ fn turned_off_updates_stay_off_after_a_restart() {
 fn a_failed_check_is_repeated_later() {
     let dir = Temp::new("update-retry");
     let mut u = updates(&dir, String::new());
-    assert!(!u.step(FIRST - 1.0), "первые секунды заняты запуском");
+    assert!(!u.step(FIRST - 1.0, None), "первые секунды заняты запуском");
     u.due = f64::INFINITY;
     u.events.0.send(State::Failed("no".into())).unwrap();
-    assert!(u.step(100.0));
+    assert!(u.step(100.0, None));
     assert_eq!(u.due, 100.0 + RETRY);
 }
 
@@ -164,7 +164,7 @@ fn a_file_that_differs_from_the_list_is_refused() {
     let s = updates(&dir, serve(b"abd".to_vec())).source.unwrap();
     for (size, body) in [(3, b"abc"), (2, b"abd"), (4, b"abd")] {
         let proof = Some((size, digest::digest(&digest::SHA256, body).as_ref().to_vec()));
-        let why = s.download(&agent(&s.site), &Release { version: Version([0, 1, 5]), url: s.site.clone(), proof }).unwrap_err();
+        let why = s.download(&agent(&s.site), &Release { version: Version([0, 1, 5]), url: s.site.clone(), proof }, None).unwrap_err();
         assert!(why.contains("damaged"), "{why}");
     }
 }
@@ -194,4 +194,59 @@ fn installer_changed_while_waiting_for_exit() {
     fs::write(&file, b"fake").unwrap();
     assert!(check_installer(&file, Some(&proof)).is_err());
     assert!(check_installer(&file, None).is_err());
+}
+
+/// Отвечает `head` и запоминает запросы.
+fn listen(head: String) -> (String, Receiver<String>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", server.local_addr().unwrap());
+    let (to, asked) = channel();
+    thread::spawn(move || {
+        for c in server.incoming() {
+            let mut c = c.unwrap();
+            let mut got = [0; 4096];
+            let n = c.read(&mut got).unwrap();
+            let _ = to.send(String::from_utf8_lossy(&got[..n]).to_lowercase());
+            let _ = c.write_all(head.as_bytes());
+        }
+    });
+    (site, asked)
+}
+
+#[test]
+fn only_the_server_with_updates_sees_the_account() {
+    let dir = Temp::new("update-account");
+    let (store, at_store) = listen("HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabd".into());
+    let (site, at_site) = listen(format!("HTTP/1.1 302 Found\r\nLocation: {store}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+    let s = updates(&dir, site.clone()).source.unwrap();
+    let account = |address: &str| Account { address: format!("{address}/dav/"), user: "me".into(), password: "secret".into() };
+    let ask = |account: Option<&Account>| {
+        let proof = Some((3, digest::digest(&digest::SHA256, b"abc").as_ref().to_vec()));
+        let release = Release { version: Version([0, 1, 5]), url: format!("{site}/App.zip"), proof };
+        assert!(s.download(&agent(&s.site), &release, account).unwrap_err().contains("damaged"));
+        (at_site.recv().unwrap().contains("authorization: basic"), at_store.recv().unwrap().contains("authorization"))
+    };
+    assert_eq!(ask(Some(&account(&site))), (true, false), "хранилищу учётная запись не нужна");
+    assert_eq!(ask(Some(&account(&store))), (false, false), "учётная запись другого сервера");
+    assert_eq!(ask(None), (false, false));
+
+    let yes = |address: &str, url: &str| pass(url, Some(&account(address))).is_some();
+    assert!(yes("https://Example.com", "https://example.com/a/b"));
+    for other in ["http://example.com", "https://example.com:8443", "https://example.com.evil.org", "https://a.example.com"] {
+        assert!(!yes(other, "https://example.com/a/b"), "{other}");
+    }
+}
+
+#[test]
+fn a_refused_download_asks_to_sign_in() {
+    let dir = Temp::new("update-refused");
+    let (f, _) = feed("{}");
+    for (status, told) in [("401 Unauthorized", true), ("403 Forbidden", true), ("503 Service Unavailable", false)] {
+        let (site, _asked) = listen(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+        let mut s = updates(&dir, site.clone()).source.unwrap();
+        s.feed = Some(f);
+        let release = Release { version: Version([0, 1, 5]), url: format!("{site}/App.zip"), proof: None };
+        let why = s.download(&agent(&site), &release, None).unwrap_err();
+        assert_eq!(why.contains("0.1.5") && why.contains("Sign in") && why.contains(f.page), told, "{status}: {why}");
+    }
 }
