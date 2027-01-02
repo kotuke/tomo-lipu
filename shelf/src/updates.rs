@@ -18,6 +18,7 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use rune::rune_json::{self, Value};
 use rune::{Tx, WakeKey};
 
+use crate::browser::Account;
 use crate::google::wake;
 use crate::library::library_variable;
 use crate::tr;
@@ -71,6 +72,9 @@ impl std::fmt::Display for Version {
 /// Сами файлы сервер отдаёт по адресу `<site>/<file>`, можно и через перенаправление. На Mac это архив
 /// с `<имя приложения>.app`, в Windows установщик NSIS. Ему передаётся `/S`, а если приложение нужно
 /// открыть снова, то и `/RESTART`.
+///
+/// Описание сервер отдаёт всем, а файлы может только своим. Поэтому за файлом программа приходит
+/// с учётной записью подключённого сервера, но только если он и раздаёт выпуски ([`pass`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Feed {
     pub site: &'static str,
@@ -192,7 +196,7 @@ impl Updates {
     }
 
     /// Проверяет сейчас. Если проверка уже идёт или обновление готово, новой не начинает.
-    pub(crate) fn check(&mut self) {
+    pub(crate) fn check(&mut self, account: Option<Account>) {
         if matches!(self.state, State::Checking | State::Loading(_) | State::Ready(..) | State::Installed) {
             return;
         }
@@ -201,21 +205,26 @@ impl Updates {
         self.state = State::Checking;
         let to = self.events.0.clone();
         thread::spawn(move || {
-            let found = source.fetch(&|s| tell(&to, s)).unwrap_or_else(|s| s);
+            let found = source.fetch(account.as_ref(), &|s| tell(&to, s)).unwrap_or_else(|s| s);
             tell(&to, found);
         });
     }
 
-    /// `true`, если изменилось то, что видно в окне. `t` это время окна в секундах.
-    pub(crate) fn tick(&mut self, t: f64, tx: &mut Tx) -> bool {
-        let changed = self.step(t);
+    /// Пора ли проверять самим. `t` это время окна в секундах.
+    pub(crate) fn is_due(&self, t: f64) -> bool {
+        self.automatic && t >= self.due
+    }
+
+    /// `true`, если изменилось то, что видно в окне. Учётная запись нужна, только когда [`Self::is_due`].
+    pub(crate) fn tick(&mut self, t: f64, account: Option<Account>, tx: &mut Tx) -> bool {
+        let changed = self.step(t, account);
         if self.automatic && self.source.is_some() && self.due.is_finite() {
             tx.wake_after_key(WAKE, Duration::from_secs_f64((self.due - t).max(0.0) + 0.001));
         }
         changed
     }
 
-    fn step(&mut self, t: f64) -> bool {
+    fn step(&mut self, t: f64, account: Option<Account>) -> bool {
         let mut changed = false;
         while let Ok(s) = self.events.1.try_recv() {
             self.due = match &s {
@@ -226,9 +235,9 @@ impl Updates {
             self.state = s;
             changed = true;
         }
-        if self.automatic && t >= self.due {
+        if self.is_due(t) {
             self.due = f64::INFINITY;
-            self.check();
+            self.check(account);
             changed = true;
         }
         changed
@@ -314,7 +323,7 @@ impl Source {
         }
     }
 
-    fn fetch(&self, tell: &dyn Fn(State)) -> Result<State, State> {
+    fn fetch(&self, account: Option<&Account>, tell: &dyn Fn(State)) -> Result<State, State> {
         // Здесь же лежит версия, которую сменило прошлое обновление.
         let _ = fs::remove_dir_all(&self.dir);
         if !cfg!(windows) && self.verify(&self.app).is_err() {
@@ -326,7 +335,7 @@ impl Source {
             return Ok(State::Latest);
         };
         tell(State::Loading(release.version));
-        let app = self.download(&web, &release);
+        let app = self.download(&web, &release, account);
         if app.is_err() {
             let _ = fs::remove_dir_all(&self.dir);
         }
@@ -339,7 +348,7 @@ impl Source {
             Some(_) => self.site.clone(),
             None => format!("{}/releases/latest/download/update.json", self.site),
         };
-        let mut body = get(web, &list)?;
+        let mut body = web.get(&list).call().map_err(|_| offline())?.into_body();
         let text = body.with_config().limit(1 << 16).read_to_string().map_err(|_| offline())?;
         let strange = || tr!("The list of versions makes no sense. Try again later.").to_owned();
         let v = rune_json::parse_owned(&text).map_err(|_| strange())?;
@@ -352,12 +361,22 @@ impl Source {
     }
 
     /// Скачивает и проверяет выпуск. Отдаёт бандл, который встанет на место прежнего, или установщик.
-    fn download(&self, web: &ureq::Agent, r: &Release) -> Result<PathBuf, String> {
+    fn download(&self, web: &ureq::Agent, r: &Release, account: Option<&Account>) -> Result<PathBuf, String> {
         let said = |e: io::Error| e.to_string();
         fs::create_dir_all(&self.dir).map_err(said)?;
         let file = self.dir.join(if cfg!(windows) { "setup.exe" } else { "app.zip" });
         let limit = r.proof.as_ref().map_or(LARGEST, |(size, _)| *size);
-        let mut from = get(web, &r.url)?.into_with_config().limit(limit.saturating_add(1)).reader();
+        let mut ask = web.get(&r.url);
+        if let Some(key) = pass(&r.url, account) {
+            ask = ask.header("Authorization", key);
+        }
+        let answer = ask.call().map_err(|e| match (e, &self.feed) {
+            (ureq::Error::StatusCode(401 | 403), Some(feed)) => {
+                tr!("Version {} is out, but the server didn’t let this app download it. Sign in to your account in the app or download it from {}", r.version, feed.page)
+            }
+            _ => offline(),
+        })?;
+        let mut from = answer.into_body().into_with_config().limit(limit.saturating_add(1)).reader();
         let mut to = fs::File::create(&file).map_err(said)?;
         let mut sum = digest::Context::new(&digest::SHA256);
         let mut chunk = vec![0; 64 << 10];
@@ -458,19 +477,28 @@ fn offline() -> String {
     tr!("Can’t reach the server with updates. Check the connection and try again.").to_owned()
 }
 
+/// Заголовок с учётной записью, если её выдал тот же сервер, что раздаёт выпуски. Другому пароль
+/// не показываем.
+fn pass(url: &str, account: Option<&Account>) -> Option<String> {
+    account.filter(|a| origin_of(&a.address).eq_ignore_ascii_case(origin_of(url))).map(Account::authorization)
+}
+
+/// `https://example.com` из адреса `https://example.com/a/b`.
+fn origin_of(url: &str) -> &str {
+    &url[..url.len() - path_of(url).len()]
+}
+
 fn agent(site: &str) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(site.starts_with("https:"))
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(1800)))
         .max_redirects(5)
+        // Сам файл часто лежит в хранилище: туда учётная запись уйти не должна.
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
         .user_agent("shelf")
         .build()
         .new_agent()
-}
-
-fn get(web: &ureq::Agent, url: &str) -> Result<ureq::Body, String> {
-    web.get(url).call().map(|r| r.into_body()).map_err(|_| offline())
 }
 
 fn bundle_id(name: &str, feed: Option<Feed>) -> String {

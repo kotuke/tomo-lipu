@@ -415,6 +415,7 @@ pub static WORDS: &[(&str, &str)] = &[
     ("Version {} didn’t install. Try again later or download it from {}", "Версия {} не установилась. Попробуйте позже или скачайте её на странице {}"),
     ("The downloaded update is a different version, so it wasn’t installed.", "Загрузилась другая версия, поэтому обновление не установлено."),
     ("Can’t reach the server with updates. Check the connection and try again.", "Сервер обновлений не отвечает. Проверьте интернет и попробуйте ещё раз."),
+    ("Version {} is out, but the server didn’t let this app download it. Sign in to your account in the app or download it from {}", "Вышла версия {}, но сервер не разрешил программе её скачать. Войдите в программе в свою учётную запись или скачайте версию на странице {}"),
     ("“{}” isn’t a version.", "«{}» не похоже на номер версии."),
 
     // Оформление
